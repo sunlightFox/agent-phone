@@ -42,8 +42,22 @@ public class IWifiManagerProxy extends BinderInvocationStub {
         
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            // Real platform result only; redaction follows host permissions.
-            return method.invoke(who, args);
+            // Real platform result only; redaction follows host permissions
+            // (SSID/BSSID need a location grant to the host, as natively).
+            Object result = IPackageManagerProxy.invokeReal(who, method, args);
+            if (result instanceof WifiInfo) {
+                WifiInfo info = (WifiInfo) result;
+                String ssid = info.getSSID();
+                String bssid = info.getBSSID();
+                Log.d(TAG, "SignalDiag wifi ssidState="
+                        + (ssid == null ? "null" : ssid.contains("unknown") ? "redacted" : "present")
+                        + " bssidState=" + (bssid == null ? "null"
+                                : "02:00:00:00:00:00".equals(bssid) ? "redacted" : "present")
+                        + " ipPresent=" + (info.getIpAddress() != 0)
+                        + " macState=" + ("02:00:00:00:00:00".equals(info.getMacAddress())
+                                ? "redacted" : "present"));
+            }
+            return result;
         }
 
         public static String intIP2StringIP(int ip) {

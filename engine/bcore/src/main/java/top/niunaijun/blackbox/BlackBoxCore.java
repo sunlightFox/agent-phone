@@ -206,6 +206,10 @@ public class BlackBoxCore extends ClientConfiguration {
         String process = Application.getProcessName();
         if (process.equals(getHostPkg())) {
             mProcessType = ProcessType.Main;
+            // Previous process's VirtualDisplays are gone; a stale
+            // offscreen config would redirect guest windows to a dead
+            // display. Only the host main process clears it.
+            top.niunaijun.blackbox.fake.service.OffscreenDisplay.clearStaleConfig(context);
         } else if (process.equals(getHostPkg() + context.getString(R.string.black_box_service_name))) {
             mProcessType = ProcessType.Server;
         } else {

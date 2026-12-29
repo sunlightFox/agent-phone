@@ -26,4 +26,8 @@ interface IBActivityThread {
 
     void scheduleReceiver(in ReceiverData data);
     android.os.Bundle guestActivity();
+    // Offscreen control channel + window migration (old container route).
+    IBinder guestUiBinder();
+    boolean recreateTopActivity();
+    boolean moveTopTaskToBack();
 }

@@ -21,6 +21,12 @@ public class PkgMethodProxy extends MethodHook {
 	@Override
 	protected Object hook(Object who, Method method, Object[] args) throws Throwable {
 		MethodParameterUtils.replaceFirstAppPkg(args);
-		return method.invoke(who, args);
+		try {
+			return method.invoke(who, args);
+		} catch (java.lang.reflect.InvocationTargetException e) {
+			// Surface the platform exception (e.g. SecurityException) as a
+			// native caller would see it, not a reflection wrapper.
+			throw e.getCause() != null ? e.getCause() : e;
+		}
 	}
 }

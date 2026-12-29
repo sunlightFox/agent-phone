@@ -14,10 +14,17 @@ data class EngineCapabilities(
 
 enum class OpenMode { MANUAL_FOREGROUND, AGENT_OFFSCREEN }
 
-data class DisplayLease(val appId: AppId, val generation: Long, val displayId: Int, val leaseEpoch: Long) {
+data class DisplayLease(
+    val appId: AppId, val generation: Long, val displayId: Int, val leaseEpoch: Long,
+    /** Bridge session id, written into the guest offscreen config so the
+     *  guest control endpoint can prove the exact lease. Null only for
+     *  probes that do not drive the control channel. */
+    val sessionId: String? = null,
+) {
     init {
         require(displayId > 0) { "A private display is required" }
         require(generation > 0 && leaseEpoch > 0) { "Invalid display lease generation or epoch" }
+        require(sessionId == null || sessionId.isNotBlank()) { "Invalid session id" }
     }
 }
 

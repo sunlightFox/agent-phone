@@ -10,6 +10,7 @@ import dev.agentphone.engine.api.EngineCapabilities
 import dev.agentphone.engine.api.EngineResult
 import dev.agentphone.engine.api.InstallErrorCode
 import dev.agentphone.engine.api.InstalledPackage
+import dev.agentphone.engine.api.DisplayLease
 import dev.agentphone.engine.api.OpenMode
 import dev.agentphone.engine.api.OpenResult
 import dev.agentphone.engine.api.PackageSource
@@ -18,6 +19,7 @@ import top.niunaijun.blackbox.BcoreDiagnostics
 import top.niunaijun.blackbox.EngineDiag
 import top.niunaijun.blackbox.BlackBoxCore
 import top.niunaijun.blackbox.proxy.ProxyManifest
+import top.niunaijun.blackbox.fake.service.OffscreenDisplay
 import java.io.File
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -106,6 +108,38 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
         if (existing == null && service.isInstalled(pkg, USER)) {
             return EngineResult.Failed(InstallErrorCode.INVALID_PACKAGE, "Unclaimed Bcore package")
         }
+        // Re-registering an unchanged package must not reinstall it: Bcore
+        // install kills the running guest (install_replace), so every repeat
+        // tap after a host-process restart used to fork a fresh guest pid.
+        // The registry above this bridge is process-local; this check is what
+        // makes re-registration after a restart reuse the live guest.
+        val fingerprint = installFingerprint(installed)
+        if (existing == owner && service.isInstalled(pkg, USER)) {
+            val bcoreVersion = runCatching {
+                service.getPackageInfo(pkg, 0, USER)?.longVersionCode
+            }.getOrNull()
+            val stored = owners.getString("fingerprint/$pkg", null)
+            val legacyHostPaths = stored == null && source == PackageSource.HOST_REFERENCE &&
+                runCatching {
+                    val info = service.getApplicationInfo(pkg, 0, USER)
+                    info != null && matchesHostPaths(
+                        installed, info.sourceDir, info.splitSourceDirs.orEmpty().toList())
+                }.getOrDefault(false)
+            if (bcoreVersion == installed.identity.versionCode &&
+                (stored == fingerprint || legacyHostPaths)
+            ) {
+                if (stored != fingerprint) {
+                    owners.edit().putString("fingerprint/$pkg", fingerprint).commit()
+                }
+                packages[installed.appId] = installed
+                EngineDiag.log("bridge",
+                    "install stage=reuse pkg=$pkg source=$source version=${installed.identity.versionCode}")
+                return EngineResult.Completed
+            }
+            EngineDiag.log("bridge", "install stage=reinstall pkg=$pkg source=$source " +
+                "bcoreVersion=$bcoreVersion version=${installed.identity.versionCode} " +
+                "fingerprintMatch=${stored == fingerprint}")
+        }
         if (existing == null && !owners.edit().putString("owner/$pkg", owner)
                 .putString("package/$id", pkg).commit()) {
             return EngineResult.Failed(InstallErrorCode.IO_FAILURE, "Could not persist Bcore owner")
@@ -120,6 +154,7 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
                 return EngineResult.Failed(InstallErrorCode.INVALID_PACKAGE, result?.msg ?: "Bcore install rejected")
             }
             packages[installed.appId] = installed
+            owners.edit().putString("fingerprint/$pkg", fingerprint).commit()
             EngineDiag.log("bridge", "install ok pkg=$pkg source=$source splits=${installed.splits.size}")
             return EngineResult.Completed
         } finally {
@@ -130,20 +165,57 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
         }
     }
 
-    override fun launch(appId: AppId, mode: OpenMode, displayId: Int?): OpenResult {
+    override fun launch(appId: AppId, mode: OpenMode, displayLease: DisplayLease?): OpenResult {
         val installed = packages[appId]
             ?: return OpenResult.Failed(appId, InstallErrorCode.NOT_REGISTERED, "Missing Bcore binding")
-        if (!validLaunchDisplay(mode, displayId)) {
+        if (!validLaunchDisplay(mode, displayLease)) {
             return OpenResult.Failed(appId, InstallErrorCode.UNSUPPORTED_MODE, "Invalid Bcore display")
         }
         val pkg = installed.identity.packageName
+        val displayId = displayLease?.displayId
+        val core = ready.join()
+            ?: return OpenResult.Failed(appId, InstallErrorCode.ENGINE_UNAVAILABLE, failure)
+        // Offscreen route (old container): write the redirect config
+        // BEFORE launch, launch on the default display, and let the
+        // guest-process window proxy move the window to the VD. Never
+        // launchDisplayId (SecurityException on real devices).
+        val evidenceBefore = guestActivity(appId)
+        val appliedBefore = evidenceBefore?.getInt("appliedDisplayId", -1) ?: -1
+        val hadConfig = OffscreenDisplay.entryFor(pkg) != null
+        if (mode == OpenMode.AGENT_OFFSCREEN) {
+            val lease = requireNotNull(displayLease)
+            if (!OffscreenDisplay.writeConfig(app, pkg, lease.displayId, lease.leaseEpoch,
+                    lease.sessionId ?: "probe-${lease.leaseEpoch}", appId.value)) {
+                return OpenResult.Failed(appId, InstallErrorCode.IO_FAILURE,
+                    "Bcore offscreen config write failed [stage=config_write] pkg=$pkg，诊断日志 logs/engine.log")
+            }
+        } else if (hadConfig) {
+            // Manual takeover of an offscreen guest: clear redirect so
+            // the recreated window lands back on the physical screen.
+            OffscreenDisplay.clearConfig(app, pkg)
+        }
         val start = SystemClock.elapsedRealtime()
-        val stage = ready.join()?.launchApkStage(pkg, USER, displayId) ?: "engine_unavailable"
+        val stage = core.launchApkStage(pkg, USER, displayId)
         Log.i(TAG, "launchMs=${SystemClock.elapsedRealtime() - start} mode=$mode display=$displayId stage=$stage")
         EngineDiag.log("bridge", "launch pkg=$pkg mode=$mode display=$displayId stage=$stage")
-        if (stage.startsWith("ok")) return OpenResult.Accepted(appId, installed.generation, displayId)
-        return OpenResult.Failed(appId, InstallErrorCode.IO_FAILURE,
-            "Bcore guest launch failed [stage=$stage] pkg=$pkg display=$displayId，诊断日志 logs/engine.log")
+        if (!stage.startsWith("ok")) {
+            if (mode == OpenMode.AGENT_OFFSCREEN) OffscreenDisplay.clearConfig(app, pkg)
+            return OpenResult.Failed(appId, InstallErrorCode.IO_FAILURE,
+                "Bcore guest launch failed [stage=$stage] pkg=$pkg display=$displayId，诊断日志 logs/engine.log")
+        }
+        // MIGRATE: guest already running with its window on the other
+        // display. Recreate asynchronously so the window re-adds under
+        // the new config; readiness is polled by the session manager
+        // (window declaration + VD frames), not by blocking here.
+        val targetApplied = displayId ?: 0
+        if (evidenceBefore != null && appliedBefore != targetApplied) {
+            val recreated = runCatching {
+                BlackBoxCore.getBActivityManager().service?.recreateGuest(pkg, USER) == true
+            }.getOrDefault(false)
+            EngineDiag.log("offscreen", "stage=migrate_recreate pkg=$pkg mode=$mode" +
+                " appliedBefore=$appliedBefore target=$targetApplied recreated=$recreated")
+        }
+        return OpenResult.Accepted(appId, installed.generation, displayId)
     }
 
     override fun stop(appId: AppId) = stopGuest(appId, remove = false)
@@ -157,6 +229,7 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
         val pkg = installed.identity.packageName
         // Use the actual Binder. The upstream convenience methods swallow RemoteException.
         val service = BlackBoxCore.getBPackageManager().service ?: return unavailable()
+        OffscreenDisplay.clearConfig(app, pkg)
         service.stopPackage(pkg, USER)
         if (remove) {
             service.uninstallPackageAsUser(pkg, USER)
@@ -173,8 +246,26 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
         return BlackBoxCore.getBActivityManager().service?.guestActivity(pkg, USER)
     }
 
+    /** Guest-process offscreen control binder (null until guest registers). */
+    fun guestUiBinder(appId: AppId): android.os.IBinder? {
+        val pkg = packages[appId]?.identity?.packageName ?: return null
+        return runCatching { BlackBoxCore.getBActivityManager().service?.guestUiBinder(pkg, USER) }
+            .getOrNull()
+    }
+
+    /** Restore the user's screen after offscreen launch (shortest flash). */
+    fun moveGuestTaskToBack(appId: AppId): Boolean {
+        val pkg = packages[appId]?.identity?.packageName ?: return false
+        val ok = runCatching {
+            BlackBoxCore.getBActivityManager().service?.moveGuestTaskToBack(pkg, USER) == true
+        }.getOrDefault(false)
+        EngineDiag.log("offscreen", "stage=move_task_to_back pkg=$pkg ok=$ok")
+        return ok
+    }
+
     private fun release(pkg: String, id: String) =
-        owners.edit().remove("owner/$pkg").remove("package/$id").commit()
+        owners.edit().remove("owner/$pkg").remove("package/$id")
+            .remove("fingerprint/$pkg").commit()
 
     private fun unavailable() =
         EngineResult.Failed(InstallErrorCode.ENGINE_UNAVAILABLE, failure)
@@ -202,11 +293,24 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
     }
 }
 
-internal fun validLaunchDisplay(mode: OpenMode, displayId: Int?): Boolean = when (mode) {
-    OpenMode.MANUAL_FOREGROUND -> displayId == null
-    OpenMode.AGENT_OFFSCREEN -> displayId != null && displayId > 0
+internal fun validLaunchDisplay(mode: OpenMode, lease: DisplayLease?): Boolean = when (mode) {
+    OpenMode.MANUAL_FOREGROUND -> lease == null
+    OpenMode.AGENT_OFFSCREEN -> lease != null && lease.displayId > 0 && lease.leaseEpoch > 0
 }
 
 internal fun matchesHostPaths(installed: InstalledPackage, base: String?, splits: List<String>) =
     installed.base.path == base && installed.splits.size == splits.size &&
         installed.splits.map { it.path }.toSet() == splits.toSet()
+
+/**
+ * Identity of the exact code Bcore was asked to register. Any change here
+ * (version, source, APK path/size/digest, split set) requires a real
+ * reinstall; an unchanged fingerprint reuses the installed guest as-is.
+ */
+internal fun installFingerprint(installed: InstalledPackage): String = buildString {
+    append(installed.source).append('|').append(installed.identity.versionCode)
+    for (artifact in installed.artifacts.sortedBy { it.path }) {
+        append('|').append(artifact.path).append(':').append(artifact.sizeBytes)
+            .append(':').append(artifact.sha256 ?: "-")
+    }
+}

@@ -76,7 +76,7 @@ class NewBlackboxKernel(
         val previous = slots.find(appId)
         val slot = slots.allocate(appId, current.generation)
             ?: return OpenResult.Failed(appId, InstallErrorCode.ENGINE_UNAVAILABLE, "No available guest process slot")
-        val result = runCatching { bridge.launch(appId, mode, displayId) }
+        val result = runCatching { bridge.launch(appId, mode, displayLease) }
             .getOrElse {
                 if (previous == null) slots.release(slot)
                 return OpenResult.Failed(

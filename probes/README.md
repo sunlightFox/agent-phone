@@ -21,6 +21,9 @@ clearly labelled examples and are not device evidence.
 | `../probe-collector/` | Android SDK collector module, pure logic and unit tests |
 | `docs/collection-wiring.md` | Integration, adb commands, and outstanding real-device work |
 | `net/record-format.md` | Network client/server record schema |
+| `signal/signal_probe.py` | Compare paired native/container environment-signal JSONL item by item |
+| `signal/record-format.md` | Signal record schema, field classes, collector wiring |
+| `signal/collector/SignalCollector.kt` | Reference Android signal collector (hashes identifiers on-device) |
 | `docs/network-probe-design.md` | Controlled endpoint and Android collection design |
 | `docs/native-baseline-collection.md` | Same-device native/container baseline protocol |
 
@@ -32,6 +35,7 @@ From the repository root, run the unit tests with
 python3 -B -m unittest discover -s probes/perf -p 'test_*.py' -v
 python3 -B -m unittest discover -s probes/net -p 'test_*.py' -v
 python3 -B -m unittest discover -s probes/collect -p 'test_*.py' -v
+python3 -B -m unittest discover -s probes/signal -p 'test_*.py' -v
 ```
 
 Summarise a performance CSV and retain machine-readable output with
@@ -39,6 +43,13 @@ Summarise a performance CSV and retain machine-readable output with
 ```sh
 python3 probes/perf/perf_probe.py probes/perf/example_synthetic.csv \
   --json /tmp/perf-report.json --text
+```
+
+Compare environment-signal JSONL observations (egress/DNS/Wi-Fi/telephony/
+OAID/Android ID/package visibility/permission state, item by item) with
+
+```sh
+python3 probes/signal/signal_probe.py probes/signal/example_synthetic.jsonl --text
 ```
 
 Compare network JSONL observations with

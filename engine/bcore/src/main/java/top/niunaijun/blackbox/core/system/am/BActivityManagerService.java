@@ -48,6 +48,39 @@ public class BActivityManagerService extends IBActivityManagerService.Stub imple
         return null;
     }
 
+    /** Offscreen guest control binder from the guest process, if registered. */
+    public IBinder guestUiBinder(String packageName, int userId) {
+        for (ProcessRecord process : BProcessManagerService.get().getPackageProcessAsUser(packageName, userId)) {
+            if (!packageName.equals(process.getPackageName()) || process.bActivityThread == null) continue;
+            try {
+                IBinder binder = process.bActivityThread.guestUiBinder();
+                if (binder != null && binder.isBinderAlive()) return binder;
+            } catch (RemoteException ignored) {}
+        }
+        return null;
+    }
+
+    /** Async MIGRATE step: recreate top guest Activity so its window re-adds. */
+    public boolean recreateGuest(String packageName, int userId) {
+        for (ProcessRecord process : BProcessManagerService.get().getPackageProcessAsUser(packageName, userId)) {
+            if (!packageName.equals(process.getPackageName()) || process.bActivityThread == null) continue;
+            try {
+                if (process.bActivityThread.recreateTopActivity()) return true;
+            } catch (RemoteException ignored) {}
+        }
+        return false;
+    }
+
+    public boolean moveGuestTaskToBack(String packageName, int userId) {
+        for (ProcessRecord process : BProcessManagerService.get().getPackageProcessAsUser(packageName, userId)) {
+            if (!packageName.equals(process.getPackageName()) || process.bActivityThread == null) continue;
+            try {
+                if (process.bActivityThread.moveTopTaskToBack()) return true;
+            } catch (RemoteException ignored) {}
+        }
+        return false;
+    }
+
     public static final String TAG = "BActivityManagerService";
     private static final BActivityManagerService sService = new BActivityManagerService();
     private final Map<Integer, UserSpace> mUserSpace = new HashMap<>();

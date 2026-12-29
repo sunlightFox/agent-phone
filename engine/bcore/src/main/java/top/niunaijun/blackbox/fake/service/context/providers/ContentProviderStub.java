@@ -8,6 +8,7 @@ import black.android.content.BRAttributionSource;
 import top.niunaijun.blackbox.app.BActivityThread;
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.fake.hook.ClassInvocationStub;
+import top.niunaijun.blackbox.fake.service.GuestSsaid;
 import top.niunaijun.blackbox.utils.compat.ContextCompat;
 import top.niunaijun.blackbox.utils.Slog;
 import android.os.Bundle;
@@ -49,6 +50,15 @@ public class ContentProviderStub extends ClassInvocationStub implements BContent
         
         
         String methodName = method.getName();
+
+        // Guest-scoped SSAID: settings reads must not return the host value.
+        if ("call".equals(methodName)) {
+            Object ssaid = GuestSsaid.interceptCall(args);
+            if (ssaid != null) return ssaid;
+        } else if ("query".equals(methodName)) {
+            Object ssaid = GuestSsaid.interceptQuery(args);
+            if (ssaid != null) return ssaid;
+        }
         
         
         
@@ -82,7 +92,11 @@ public class ContentProviderStub extends ClassInvocationStub implements BContent
             
             
             try {
-                return method.invoke(mBase, args);
+                Object result = method.invoke(mBase, args);
+                if ("query".equals(methodName)) {
+                    result = GuestSsaid.rewriteCursor(args, result);
+                }
+                return result;
             } catch (Throwable e) {
                 
                 Throwable cause = e.getCause();

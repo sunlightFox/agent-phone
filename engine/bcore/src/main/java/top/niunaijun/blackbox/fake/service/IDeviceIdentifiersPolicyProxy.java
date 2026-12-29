@@ -1,17 +1,19 @@
 package top.niunaijun.blackbox.fake.service;
 
-
 import java.lang.reflect.Method;
 
 import black.android.os.BRIDeviceIdentifiersPolicyServiceStub;
 import black.android.os.BRServiceManager;
-import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.fake.hook.BinderInvocationStub;
 import top.niunaijun.blackbox.fake.hook.MethodHook;
 import top.niunaijun.blackbox.fake.hook.ProxyMethod;
-import top.niunaijun.blackbox.utils.Md5Utils;
+import top.niunaijun.blackbox.utils.MethodParameterUtils;
 
-
+/**
+ * Device-identifier policy passthrough: the real service decides based on
+ * the host UID's privileges (a normal app gets no serial). No fabricated
+ * serial is ever returned.
+ */
 public class IDeviceIdentifiersPolicyProxy extends BinderInvocationStub {
 
     public IDeviceIdentifiersPolicyProxy() {
@@ -34,12 +36,11 @@ public class IDeviceIdentifiersPolicyProxy extends BinderInvocationStub {
     }
 
     @ProxyMethod("getSerialForPackage")
-    public static class x extends MethodHook {
+    public static class GetSerialForPackage extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-
-
-            return null; // no fabricated device identifiers
+            MethodParameterUtils.replaceAllAppPkg(args);
+            return IPackageManagerProxy.invokeReal(who, method, args);
         }
     }
 }

@@ -61,6 +61,7 @@ import black.android.security.net.config.BRNetworkSecurityConfigProvider;
 import black.com.android.internal.content.BRReferrerIntent;
 import black.dalvik.system.BRVMRuntime;
 import top.niunaijun.blackbox.BlackBoxCore;
+import top.niunaijun.blackbox.EngineDiag;
 import top.niunaijun.blackbox.app.configuration.AppLifecycleCallback;
 import top.niunaijun.blackbox.app.dispatcher.AppServiceDispatcher;
 import top.niunaijun.blackbox.core.IBActivityThread;
@@ -90,6 +91,29 @@ import top.niunaijun.blackbox.core.system.JarManager;
 public class BActivityThread extends IBActivityThread.Stub {
     @Override public android.os.Bundle guestActivity() {
         return GuestActivityEvidence.current;
+    }
+
+    @Override public android.os.IBinder guestUiBinder() {
+        Object binder = GuestActivityEvidence.callAgent("binder", new Class<?>[0]);
+        return binder instanceof android.os.IBinder ? (android.os.IBinder) binder : null;
+    }
+
+    @Override public boolean recreateTopActivity() {
+        Object ok = GuestActivityEvidence.callAgent("recreateTopActivity", new Class<?>[0]);
+        if (Boolean.TRUE.equals(ok)) return true;
+        // No offscreen agent (manual guest): recreate directly so the
+        // window re-adds under the new offscreen config (MIGRATE).
+        android.app.Activity a = GuestActivityEvidence.currentActivity();
+        if (a == null) return false;
+        a.runOnUiThread(a::recreate);
+        return true;
+    }
+
+    @Override public boolean moveTopTaskToBack() {
+        Object ok = GuestActivityEvidence.callAgent("moveTopTaskToBack", new Class<?>[0]);
+        if (Boolean.TRUE.equals(ok)) return true;
+        android.app.Activity a = GuestActivityEvidence.currentActivity();
+        return a != null && a.moveTaskToBack(true);
     }
 
     public static final String TAG = "BActivityThread";
@@ -184,6 +208,7 @@ public class BActivityThread extends IBActivityThread.Stub {
                 throw new RuntimeException("reject init process: " + appConfig.processName + ", this process is : " + this.mAppConfig.processName);
             }
             this.mAppConfig = appConfig;
+            installGuestCrashHandler(appConfig);
             IBinder iBinder = asBinder();
             try {
                 iBinder.linkToDeath(new DeathRecipient() {
@@ -198,6 +223,36 @@ public class BActivityThread extends IBActivityThread.Stub {
                 e.printStackTrace();
             }
         }
+    }
+
+    private static volatile boolean sCrashHandlerInstalled;
+
+    /**
+     * Records guest crashes to logs/engine.log before the process dies, so a
+     * restart can be attributed (crash vs system kill vs intentional stop).
+     * Chains the previous handler; the guest may still replace it later.
+     */
+    private static void installGuestCrashHandler(AppConfig appConfig) {
+        if (sCrashHandlerInstalled) return;
+        sCrashHandlerInstalled = true;
+        Thread.UncaughtExceptionHandler previous =
+                Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+            try {
+                EngineDiag.log("process", "stage=guest_crash pkg=" + appConfig.packageName
+                        + " process=" + appConfig.processName
+                        + " pid=" + android.os.Process.myPid()
+                        + " bpid=" + appConfig.bpid
+                        + " thread=" + thread.getName(), error);
+            } catch (Throwable ignored) {
+            }
+            if (previous != null) {
+                previous.uncaughtException(thread, error);
+            } else {
+                android.os.Process.killProcess(android.os.Process.myPid());
+                System.exit(10);
+            }
+        });
     }
 
     public boolean isInit() {

@@ -5,6 +5,10 @@ import android.app.ActivityManager;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.os.Binder;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Process;
@@ -13,6 +17,8 @@ import android.util.Log;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -65,15 +71,39 @@ public class BProcessManagerService implements ISystemService {
             if (bProcess == null) {
                 bProcess = new HashMap<>();
             }
-            if (bpid == -1) {
-                app = bProcess.get(processName);
-                if (app != null) {
-                    boolean initialized = app.initLock == null || app.initLock.block(5000);
-                    if (initialized && app.bActivityThread != null
-                            && app.bActivityThread.asBinder().isBinderAlive()) return app;
-                    stopIfCurrent(app);
+            ProcessRecord existing = bProcess.get(processName);
+            if (existing != null) {
+                boolean initialized = existing.initLock == null || existing.initLock.block(5000);
+                boolean binderAlive = existing.bActivityThread != null
+                        && existing.bActivityThread.asBinder().isBinderAlive();
+                // Reuse the running guest whenever it is actually alive: a repeat
+                // tap / repeat launch must never fork a replacement process.
+                if (initialized && binderAlive && (bpid == -1 || existing.bpid == bpid)) {
+                    EngineDiag.log("process", "stage=reuse pkg=" + packageName
+                            + " process=" + processName + " pid=" + existing.pid
+                            + " bpid=" + existing.bpid + " uptimeMs="
+                            + (SystemClock.elapsedRealtime() - existing.startedAtElapsedMs));
+                    return existing;
                 }
-                bpid = getUsingBPidL();
+                EngineDiag.log("process", "stage=reuse_rejected pkg=" + packageName
+                        + " process=" + processName + " pid=" + existing.pid
+                        + " bpid=" + existing.bpid + " reason="
+                        + (!initialized ? "init_timeout" : !binderAlive ? "binder_dead" : "slot_mismatch")
+                        + " requestedBpid=" + bpid);
+                stopIfCurrent(existing, "reuse_rejected");
+            }
+            boolean orphanReattach = false;
+            if (bpid == -1) {
+                // The server (:black) may have died while the guest stub stayed
+                // alive; its slot still looks occupied, so a naive allocation
+                // forks a second guest and leaks the first. Reattach instead.
+                int orphanSlot = findOrphanSlot(packageName, processName, userId);
+                if (orphanSlot >= 0) {
+                    bpid = orphanSlot;
+                    orphanReattach = true;
+                } else {
+                    bpid = getUsingBPidL();
+                }
                 Slog.d(TAG, "init bUid = " + buid + ", bPid = " + bpid);
             }
             if (bpid == -1) {
@@ -94,17 +124,98 @@ public class BProcessManagerService implements ISystemService {
             try {
                 attached = initAppProcessL(app);
                 if (!attached) return null;
+                if (orphanReattach) {
+                    EngineDiag.log("process", "stage=orphan_reattached pkg=" + packageName
+                            + " process=" + processName + " pid=" + app.pid + " bpid=" + bpid);
+                }
                 if (onCreated != null) onCreated.accept(app);
             } finally {
                 if (!attached) {
                     bProcess.remove(processName);
                     mPidsSelfLocked.remove(app);
                     if (bProcess.isEmpty()) mProcessMap.remove(buid);
-                    app.kill();
+                    app.kill(orphanReattach ? "orphan_reattach_failed" : "init_failed");
                 }
             }
         }
         return app;
+    }
+
+    /**
+     * Finds a still-running guest stub left behind by a previous server
+     * process, using the persisted proc record. Returns its slot, or -1.
+     * Caller must hold mProcessLock.
+     */
+    private int findOrphanSlot(String packageName, String processName, int userId) {
+        Map<Integer, String> running = runningProcessesByPid();
+        File[] slots = BEnvironment.getProcDir().listFiles();
+        if (slots == null) return -1;
+        for (File slotDir : slots) {
+            int slot;
+            try {
+                slot = Integer.parseInt(slotDir.getName());
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            Map<String, String> record = readProcRecord(slotDir);
+            if (record == null) continue;
+            if (!packageName.equals(record.get("pkg"))
+                    || !processName.equals(record.get("process"))
+                    || !String.valueOf(userId).equals(record.get("userId"))) continue;
+            int pid = parseIntOr(record.get("pid"), -1);
+            String runningName = running.get(pid);
+            boolean slotClaimed = false;
+            for (ProcessRecord live : mPidsSelfLocked) {
+                if (live.bpid == slot) { slotClaimed = true; break; }
+            }
+            if (pid > 0 && (BlackBoxCore.getHostPkg() + ":p" + slot).equals(runningName)
+                    && !slotClaimed) {
+                EngineDiag.log("process", "stage=orphan_found pkg=" + packageName
+                        + " process=" + processName + " pid=" + pid + " bpid=" + slot);
+                return slot;
+            }
+            EngineDiag.log("process", "stage=orphan_pruned pkg=" + packageName
+                    + " process=" + processName + " pid=" + pid + " bpid=" + slot
+                    + " runningName=" + runningName + " slotClaimed=" + slotClaimed);
+            FileUtils.deleteDir(slotDir);
+        }
+        return -1;
+    }
+
+    private Map<Integer, String> runningProcessesByPid() {
+        Map<Integer, String> running = new HashMap<>();
+        ActivityManager manager = (ActivityManager) BlackBoxCore.getContext()
+                .getSystemService(Context.ACTIVITY_SERVICE);
+        List<ActivityManager.RunningAppProcessInfo> processes = manager.getRunningAppProcesses();
+        if (processes != null) {
+            for (ActivityManager.RunningAppProcessInfo info : processes) {
+                running.put(info.pid, info.processName);
+            }
+        }
+        return running;
+    }
+
+    private static int parseIntOr(String value, int fallback) {
+        try {
+            return value == null ? fallback : Integer.parseInt(value.trim());
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private static Map<String, String> readProcRecord(File slotDir) {
+        File file = new File(slotDir, "record");
+        if (!file.isFile()) return null;
+        try {
+            Map<String, String> record = new HashMap<>();
+            for (String line : Files.readAllLines(file.toPath(), StandardCharsets.UTF_8)) {
+                int eq = line.indexOf('=');
+                if (eq > 0) record.put(line.substring(0, eq), line.substring(eq + 1));
+            }
+            return record.isEmpty() ? null : record;
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     private int getUsingBPidL() {
@@ -194,6 +305,11 @@ public class BProcessManagerService implements ISystemService {
                 @Override
                 public void binderDied() {
                     Log.d(TAG, "App Died: " + app.processName);
+                    EngineDiag.log("process", "stage=process_died pkg=" + app.getPackageName()
+                            + " process=" + app.processName + " pid=" + app.pid
+                            + " bpid=" + app.bpid + " killReason=" + app.killReason
+                            + " uptimeMs=" + (SystemClock.elapsedRealtime() - app.startedAtElapsedMs));
+                    logExitReasonLater(app);
                     onProcessDie(app);
                 }
             }, 0);
@@ -223,10 +339,17 @@ public class BProcessManagerService implements ISystemService {
     }
 
     public void stopIfCurrent(ProcessRecord record) {
+        stopIfCurrent(record, "unspecified");
+    }
+
+    public void stopIfCurrent(ProcessRecord record, String reason) {
         synchronized (mProcessLock) {
             Map<String, ProcessRecord> process = mProcessMap.get(record.buid);
             if (process != null && process.get(record.processName) == record) {
-                record.kill();
+                EngineDiag.log("process", "stage=kill pkg=" + record.getPackageName()
+                        + " process=" + record.processName + " pid=" + record.pid
+                        + " bpid=" + record.bpid + " reason=" + reason);
+                record.kill(reason);
                 onProcessDie(record);
             }
         }
@@ -244,17 +367,25 @@ public class BProcessManagerService implements ISystemService {
     }
 
     public void killAllByPackageName(String packageName) {
+        killAllByPackageName(packageName, "unspecified");
+    }
+
+    public void killAllByPackageName(String packageName, String reason) {
         synchronized (mProcessLock) {
             for (ProcessRecord record : mPidsSelfLocked) {
-                if (packageName.equals(record.getPackageName())) stopIfCurrent(record);
+                if (packageName.equals(record.getPackageName())) stopIfCurrent(record, reason);
             }
         }
     }
 
     public void killPackageAsUser(String packageName, int userId) {
+        killPackageAsUser(packageName, userId, "unspecified");
+    }
+
+    public void killPackageAsUser(String packageName, int userId, String reason) {
         synchronized (mProcessLock) {
             for (ProcessRecord record : getPackageProcessAsUser(packageName, userId)) {
-                if (packageName.equals(record.getPackageName())) stopIfCurrent(record);
+                if (packageName.equals(record.getPackageName())) stopIfCurrent(record, reason);
             }
         }
     }
@@ -309,10 +440,80 @@ public class BProcessManagerService implements ISystemService {
     }
 
     private static void createProc(ProcessRecord record) {
-        File cmdline = new File(BEnvironment.getProcDir(record.bpid), "cmdline");
+        File dir = BEnvironment.getProcDir(record.bpid);
         try {
-            FileUtils.writeToFile(record.processName.getBytes(), cmdline);
+            FileUtils.writeToFile(record.processName.getBytes(StandardCharsets.UTF_8),
+                    new File(dir, "cmdline"));
+            String identity = "pkg=" + record.getPackageName() + "\n"
+                    + "process=" + record.processName + "\n"
+                    + "userId=" + record.userId + "\n"
+                    + "buid=" + record.buid + "\n"
+                    + "pid=" + record.pid + "\n";
+            FileUtils.writeToFile(identity.getBytes(StandardCharsets.UTF_8),
+                    new File(dir, "record"));
         } catch (IOException ignored) {
+        }
+    }
+
+    /**
+     * Attributes a guest death via ApplicationExitInfo (API 30+): crash,
+     * native crash, ANR, low-memory/system kill, user-requested, signal.
+     * Delayed because the exit record may not be visible at binder death.
+     */
+    private void logExitReasonLater(ProcessRecord record) {
+        if (Build.VERSION.SDK_INT < 30 || record.pid <= 0) return;
+        final int pid = record.pid;
+        final String pkg = record.getPackageName();
+        final String process = record.processName;
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            try {
+                ActivityManager manager = (ActivityManager) BlackBoxCore.getContext()
+                        .getSystemService(Context.ACTIVITY_SERVICE);
+                List<android.app.ApplicationExitInfo> exits =
+                        manager.getHistoricalProcessExitReasons(
+                                BlackBoxCore.getHostPkg(), pid, 1);
+                if (exits == null || exits.isEmpty()) {
+                    EngineDiag.log("process", "stage=exit_reason pkg=" + pkg
+                            + " process=" + process + " pid=" + pid + " reason=unavailable");
+                    return;
+                }
+                android.app.ApplicationExitInfo exit = exits.get(0);
+                EngineDiag.log("process", "stage=exit_reason pkg=" + pkg
+                        + " process=" + process + " pid=" + pid
+                        + " reason=" + exitReasonLabel(exit.getReason())
+                        + " status=" + exit.getStatus()
+                        + " importance=" + exit.getImportance()
+                        + " pssKb=" + exit.getPss()
+                        + " description=" + exit.getDescription());
+            } catch (Throwable error) {
+                EngineDiag.log("process", "stage=exit_reason_failed pkg=" + pkg
+                        + " process=" + process + " pid=" + pid, error);
+            }
+        }, 1500);
+    }
+
+    // ApplicationExitInfo reason constants (API 30), spelled out so this
+    // class still loads on API 28/29.
+    static String exitReasonLabel(int reason) {
+        switch (reason) {
+            case 0: return "unknown";
+            case 1: return "exit_self";
+            case 2: return "signaled";
+            case 3: return "low_memory";
+            case 4: return "crash";
+            case 5: return "crash_native";
+            case 6: return "anr";
+            case 7: return "initialization_failure";
+            case 8: return "permission_change";
+            case 9: return "excessive_resource_usage";
+            case 10: return "user_requested";
+            case 11: return "user_stopped";
+            case 12: return "dependency_died";
+            case 13: return "other";
+            case 14: return "freezer";
+            case 15: return "package_state_change";
+            case 16: return "package_updated";
+            default: return "reason_" + reason;
         }
     }
 
@@ -322,6 +523,34 @@ public class BProcessManagerService implements ISystemService {
 
     @Override
     public void systemReady() {
-        FileUtils.deleteDir(BEnvironment.getProcDir());
+        // Do not wipe proc records: after a server (:black) restart they are
+        // the only evidence linking a still-running guest stub to its guest,
+        // and findOrphanSlot uses them to reattach instead of forking a
+        // duplicate. Prune only slots whose stub process is gone.
+        synchronized (mProcessLock) {
+            Map<Integer, String> running = runningProcessesByPid();
+            File[] slots = BEnvironment.getProcDir().listFiles();
+            if (slots == null) return;
+            for (File slotDir : slots) {
+                int slot;
+                try {
+                    slot = Integer.parseInt(slotDir.getName());
+                } catch (NumberFormatException e) {
+                    continue;
+                }
+                Map<String, String> record = readProcRecord(slotDir);
+                if (record == null) {
+                    FileUtils.deleteDir(slotDir);
+                    continue;
+                }
+                int pid = parseIntOr(record.get("pid"), -1);
+                boolean alive = (BlackBoxCore.getHostPkg() + ":p" + slot)
+                        .equals(running.get(pid));
+                EngineDiag.log("process", "stage=" + (alive ? "orphan_found" : "orphan_pruned")
+                        + " pkg=" + record.get("pkg") + " process=" + record.get("process")
+                        + " pid=" + pid + " bpid=" + slot + " at=system_ready");
+                if (!alive) FileUtils.deleteDir(slotDir);
+            }
+        }
     }
 }

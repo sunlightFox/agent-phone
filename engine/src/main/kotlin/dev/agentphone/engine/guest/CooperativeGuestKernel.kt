@@ -1,6 +1,5 @@
 package dev.agentphone.engine.guest
 
-import android.app.ActivityOptions
 import android.content.Context
 import android.content.Intent
 import dev.agentphone.contracts.AppId
@@ -74,16 +73,16 @@ class CooperativeGuestKernel(
             .putExtra(ProxyGuestActivity.EXTRA_ENTRY_CLASS, launch.entryClassName)
             .putExtra(ProxyGuestActivity.EXTRA_DATA_DIR, launch.dataDir)
             .putExtra(ProxyGuestActivity.EXTRA_GENERATION, launch.generation)
+        // Offscreen needs the bcore guest-process window redirect;
+        // launchDisplayId to an untrusted VD is SecurityException on
+        // real devices and a default-display launch here would leak
+        // onto the user's screen, so fail closed instead.
+        if (mode == OpenMode.AGENT_OFFSCREEN) {
+            return OpenResult.Failed(installed.appId, InstallErrorCode.UNSUPPORTED_MODE,
+                "Cooperative kernel has no offscreen window redirect; use the bcore kernel")
+        }
         return try {
-            if (mode == OpenMode.AGENT_OFFSCREEN) {
-                intent.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
-                    .putExtra(ProxyGuestActivity.EXTRA_DISPLAY_ID, requireNotNull(displayLease).displayId)
-                    .putExtra(ProxyGuestActivity.EXTRA_LEASE_EPOCH, displayLease.leaseEpoch)
-                val options = ActivityOptions.makeBasic().setLaunchDisplayId(requireNotNull(launch.displayId))
-                appContext.startActivity(intent, options.toBundle())
-            } else {
-                appContext.startActivity(intent)
-            }
+            appContext.startActivity(intent)
             OpenResult.Accepted(installed.appId, installed.generation, displayId)
         } catch (failure: RuntimeException) {
             val message = failure.message ?: "System rejected cooperative guest Activity launch"

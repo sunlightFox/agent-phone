@@ -28,6 +28,8 @@ object GuestWireCodec {
         val sel=readBoolean(); val foc=readBoolean(); val actions=buildSet { repeat(readInt()) { add(UiActionKind.entries[readInt()]) } }; val pass=readBoolean()
         return UiNode(h,p,role,c,if(pass)null else t,d,r,b,vis,en,edit,checked,sel,foc,actions,pass)
     }
+    fun encodeWindowInfo(v: GuestWindowInfo?)=write { writeBoolean(v!=null); if(v!=null){writeUTF(v.declaration.appId.value);lease(v.declaration.lease);writeInt(v.declaration.displayId);writeUTF(v.declaration.windowId);writeUTF(v.declaration.processId);writeInt(v.appliedDisplayId);writeInt(v.decorDisplayId);writeBoolean(v.attached)} }
+    fun decodeWindowInfo(b: ByteArray)=read(b){ if(!readBoolean()) null else GuestWindowInfo(GuestWindowDeclaration(AppId(readUTF()),lease(),readInt(),readUTF(),readUTF()),readInt(),readInt(),readBoolean()) }
     fun encodeLease(v: SessionLease)=write { lease(v) }
     fun decodeLease(b: ByteArray)=read(b) { lease() }
     fun encodeGone(sessionLease: SessionLease, windowId: String, processId: String)=write { lease(sessionLease); writeUTF(windowId); writeUTF(processId) }

@@ -7,6 +7,7 @@ import java.lang.reflect.Method;
 import black.android.content.BRAttributionSource;
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.fake.hook.ClassInvocationStub;
+import top.niunaijun.blackbox.fake.service.GuestSsaid;
 import top.niunaijun.blackbox.utils.compat.ContextCompat;
 
 
@@ -51,6 +52,8 @@ public class SystemProviderStub extends ClassInvocationStub implements BContentP
         
         
         if ("call".equals(methodName)) {
+            Object ssaid = GuestSsaid.interceptCall(args);
+            if (ssaid != null) return ssaid;
             
             if (args != null) {
                 Class<?> attributionSourceClass = BRAttributionSource.getRealClass();
@@ -67,6 +70,10 @@ public class SystemProviderStub extends ClassInvocationStub implements BContentP
         }
         
         
+        if ("query".equals(methodName)) {
+            Object ssaid = GuestSsaid.interceptQuery(args);
+            if (ssaid != null) return ssaid;
+        }
         if (args != null && args.length > 0) {
             Object arg = args[0];
             if (arg instanceof String) {
@@ -83,7 +90,11 @@ public class SystemProviderStub extends ClassInvocationStub implements BContentP
                 }
             }
         }
-        return method.invoke(mBase, args);
+        Object result = method.invoke(mBase, args);
+        if ("query".equals(methodName)) {
+            result = GuestSsaid.rewriteCursor(args, result);
+        }
+        return result;
     }
 
     private boolean isSystemProviderAuthority(String authority) {

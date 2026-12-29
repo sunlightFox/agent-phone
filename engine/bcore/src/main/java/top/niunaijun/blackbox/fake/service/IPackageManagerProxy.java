@@ -12,7 +12,12 @@ import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.util.Log;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 import java.lang.reflect.Parameter;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -74,13 +79,182 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         return false;
     }
 
+    // ---- Real-signal passthrough helpers (net lane) ----
+    // Guest-visible package/permission answers must be real platform values:
+    // system packages come from the real PackageManager (subject to the host
+    // <queries> visibility), and a guest permission is granted only when the
+    // guest declares it AND the host UID actually holds it. Nothing here
+    // fabricates a package, installer, or grant.
+
+    private static final long CACHE_TTL_MS = 60_000L;
+    private static final long HOST_GRANT_TTL_MS = 5_000L;
+    private static Set<String> sSystemPackages;
+    private static long sSystemPackagesAt;
+    private static final Map<String, Set<String>> sGuestDeclared = new HashMap<>();
+    private static final Map<String, Boolean> sGuestInstalled = new HashMap<>();
+    private static final Map<String, int[]> sHostGrant = new HashMap<>(); // perm -> [result, atMs>>10]
+
+    /** Identifier-provider packages whose real info may pass through if installed. */
+    private static final Set<String> IDENTIFIER_PROVIDER_PACKAGES = new HashSet<>(Arrays.asList(
+            "com.google.android.gms", "com.android.vending", "com.android.creator",
+            "com.mdid.msa", "com.samsung.android.deviceidservice",
+            "com.coolpad.deviceidsupport", "com.heytap.openid",
+            "com.huawei.hwid", "com.huawei.hwid.tv", "com.huawei.hms",
+            "com.asus.msa.SupplementaryDID", "com.zui.deviceidservice",
+            "com.qiku.id", "com.miui.securitycenter", "com.vivo.vms"));
+
+    static Object invokeReal(Object who, Method method, Object[] args) throws Throwable {
+        try {
+            return method.invoke(who, args);
+        } catch (InvocationTargetException e) {
+            throw e.getCause() != null ? e.getCause() : e;
+        }
+    }
+
+    private static Object invokeRealByName(Object who, String name, Class<?>[] types, Object[] args)
+            throws Throwable {
+        Method method = who.getClass().getMethod(name, types);
+        return invokeReal(who, method, args);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> List<T> sliceToList(Object slice) {
+        if (slice == null) return new ArrayList<>();
+        if (slice instanceof List) return (List<T>) slice;
+        try {
+            Object list = slice.getClass().getMethod("getList").invoke(slice);
+            return list instanceof List ? (List<T>) list : new ArrayList<>();
+        } catch (Throwable t) {
+            return new ArrayList<>();
+        }
+    }
+
+    private static boolean isSystemApp(ApplicationInfo info) {
+        return info != null && (info.flags
+                & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
+    }
+
+    /** Real system packages visible to the host, cached briefly. */
+    private static synchronized Set<String> systemPackages(Object who) {
+        long now = System.currentTimeMillis();
+        if (sSystemPackages != null && now - sSystemPackagesAt < CACHE_TTL_MS) {
+            return sSystemPackages;
+        }
+        Set<String> result = new HashSet<>();
+        try {
+            Object slice;
+            try {
+                slice = invokeRealByName(who, "getInstalledApplications",
+                        new Class<?>[]{long.class, int.class},
+                        new Object[]{(long) PackageManager.MATCH_SYSTEM_ONLY, 0});
+            } catch (NoSuchMethodException e) {
+                slice = invokeRealByName(who, "getInstalledApplications",
+                        new Class<?>[]{int.class, int.class},
+                        new Object[]{PackageManager.MATCH_SYSTEM_ONLY, 0});
+            }
+            for (ApplicationInfo info : IPackageManagerProxy.<ApplicationInfo>sliceToList(slice)) {
+                if (info != null && info.packageName != null) result.add(info.packageName);
+            }
+        } catch (Throwable t) {
+            Slog.w(TAG, "systemPackages real query failed: " + t);
+            return sSystemPackages != null ? sSystemPackages : result;
+        }
+        sSystemPackages = result;
+        sSystemPackagesAt = now;
+        return result;
+    }
+
+    /** May the guest see real host-side info for this package? */
+    private static boolean mayPassThrough(Object who, String packageName) {
+        if (packageName == null || packageName.equals(BlackBoxCore.getHostPkg())) return false;
+        return AppSystemEnv.isOpenPackage(packageName)
+                || IDENTIFIER_PROVIDER_PACKAGES.contains(packageName)
+                || systemPackages(who).contains(packageName);
+    }
+
+    private static boolean isGuestPackage(String packageName) {
+        if (packageName == null) return false;
+        if (packageName.equals(BActivityThread.getAppPackageName())) return true;
+        synchronized (sGuestInstalled) {
+            Boolean cached = sGuestInstalled.get(packageName);
+            if (cached != null) return cached;
+            boolean installed = BlackBoxCore.get().isInstalled(packageName, BlackBoxCore.getUserId());
+            sGuestInstalled.put(packageName, installed);
+            return installed;
+        }
+    }
+
+    private static Set<String> guestDeclaredPermissions(String packageName) {
+        synchronized (sGuestDeclared) {
+            Set<String> cached = sGuestDeclared.get(packageName);
+            if (cached != null) return cached;
+            Set<String> declared = new HashSet<>();
+            PackageInfo info = BlackBoxCore.getBPackageManager().getPackageInfo(
+                    packageName, PackageManager.GET_PERMISSIONS, BlackBoxCore.getUserId());
+            if (info == null) {
+                // Do not cache a transient lookup failure as "declares
+                // nothing"; that would deny every permission for the process.
+                return declared;
+            }
+            if (info.requestedPermissions != null) {
+                declared.addAll(Arrays.asList(info.requestedPermissions));
+            }
+            sGuestDeclared.put(packageName, declared);
+            return declared;
+        }
+    }
+
+    /** Real grant state of the host UID for one permission (briefly cached). */
+    private static int hostCheckPermission(Object who, String permission) {
+        long now = System.currentTimeMillis();
+        synchronized (sHostGrant) {
+            int[] cached = sHostGrant.get(permission);
+            if (cached != null && now - ((long) cached[1] << 10) < HOST_GRANT_TTL_MS) {
+                return cached[0];
+            }
+        }
+        int result = PackageManager.PERMISSION_DENIED;
+        try {
+            Object value = invokeRealByName(who, "checkPermission",
+                    new Class<?>[]{String.class, String.class},
+                    new Object[]{permission, BlackBoxCore.getHostPkg()});
+            if (value instanceof Integer) result = (Integer) value;
+        } catch (Throwable t) {
+            Slog.w(TAG, "host checkPermission failed perm=" + permission + ": " + t);
+        }
+        synchronized (sHostGrant) {
+            sHostGrant.put(permission, new int[]{result, (int) (now >> 10)});
+        }
+        return result;
+    }
+
+    /**
+     * Converged permission answer: guest-declared AND host-held. The old code
+     * blanket-granted audio/storage/notification and otherwise asked the real
+     * PMS about the guest package (unknown to the host, so even INTERNET read
+     * as denied while the network worked). Both directions were inconsistent
+     * with the APIs the guest can actually use under the host UID.
+     */
+    private static int convergedCheckPermission(Object who, String permission, String packageName)
+            throws Throwable {
+        if (!isGuestPackage(packageName)) {
+            Object value = invokeRealByName(who, "checkPermission",
+                    new Class<?>[]{String.class, String.class},
+                    new Object[]{permission, packageName});
+            return value instanceof Integer ? (Integer) value : PackageManager.PERMISSION_DENIED;
+        }
+        if (!guestDeclaredPermissions(packageName).contains(permission)) {
+            return PackageManager.PERMISSION_DENIED;
+        }
+        return hostCheckPermission(who, permission);
+    }
+
     @Override
     protected void onBindMethod() {
         super.onBindMethod();
         addMethodHook(new ValueMethodProxy("addOnPermissionsChangeListener", 0));
         addMethodHook(new ValueMethodProxy("removeOnPermissionsChangeListener", 0));
-        addMethodHook(new SimpleAudioPermissionHook());
-        addMethodHook(new CheckSelfPermission());
+        addMethodHook(new CheckPermission());
         addMethodHook(new ShouldShowRequestPermissionRationale());
         addMethodHook(new RequestPermissions());
         addMethodHook(new DisableIconLoading());
@@ -132,49 +306,32 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             String packageName = (String) args[0];
             int flags = MethodParameterUtils.toInt(args[1]);
-            
-            
-            if ("com.android.vending".equals(packageName)) {
-                return createFakeGooglePlayServicesPackageInfo();
+            if (packageName != null && packageName.equals(BlackBoxCore.getHostPkg())) {
+                return null; // container itself is not a guest-visible package
             }
-            
             PackageInfo packageInfo = BlackBoxCore.getBPackageManager().getPackageInfo(packageName, flags, BlackBoxCore.getUserId());
             if (packageInfo != null) {
-                
+                // requestedPermissionsFlags follow the converged grant state
+                // (guest-declared and host-held), never a blanket grant.
                 if (packageInfo.requestedPermissions != null && packageInfo.requestedPermissionsFlags != null) {
                     for (int i = 0; i < packageInfo.requestedPermissions.length; i++) {
                         String perm = packageInfo.requestedPermissions[i];
-                        if (perm != null && (perm.equals(android.Manifest.permission.RECORD_AUDIO)
-                                || perm.equals("android.permission.FOREGROUND_SERVICE_MICROPHONE")
-                                || perm.equals(android.Manifest.permission.MODIFY_AUDIO_SETTINGS)
-                                || perm.equals(android.Manifest.permission.CAPTURE_AUDIO_OUTPUT))) {
+                        if (perm == null) continue;
+                        if (hostCheckPermission(who, perm) == PackageManager.PERMISSION_GRANTED) {
                             packageInfo.requestedPermissionsFlags[i] |= PackageInfo.REQUESTED_PERMISSION_GRANTED;
+                        } else {
+                            packageInfo.requestedPermissionsFlags[i] &= ~PackageInfo.REQUESTED_PERMISSION_GRANTED;
                         }
                     }
                 }
                 return packageInfo;
             }
-            if (AppSystemEnv.isOpenPackage(packageName)) {
-                return method.invoke(who, args);
+            // Real system / identifier-provider packages pass through as the
+            // platform reports them (e.g. Play only if really installed).
+            if (mayPassThrough(who, packageName)) {
+                return invokeReal(who, method, args);
             }
             return null;
-        }
-        
-        private PackageInfo createFakeGooglePlayServicesPackageInfo() {
-            PackageInfo packageInfo = new PackageInfo();
-            packageInfo.packageName = "com.android.vending";
-            packageInfo.versionName = "33.8.16-21";
-            packageInfo.versionCode = 83381621;
-            
-            ApplicationInfo appInfo = new ApplicationInfo();
-            appInfo.packageName = "com.android.vending";
-            appInfo.name = "Google Play Store";
-            appInfo.flags = ApplicationInfo.FLAG_SYSTEM;
-            appInfo.uid = 10001; 
-            packageInfo.applicationInfo = appInfo;
-            
-            Slog.d(TAG, "GetPackageInfo: Providing fake Google Play Services info");
-            return packageInfo;
         }
     }
 
@@ -196,8 +353,8 @@ public class IPackageManagerProxy extends BinderInvocationStub {
             ProviderInfo providerInfo = BlackBoxCore.getBPackageManager().getProviderInfo(componentName, flags, BlackBoxCore.getUserId());
             if (providerInfo != null)
                 return providerInfo;
-            if (AppSystemEnv.isOpenPackage(componentName)) {
-                return method.invoke(who, args);
+            if (mayPassThrough(who, componentName.getPackageName())) {
+                return invokeReal(who, method, args);
             }
             return null;
         }
@@ -212,8 +369,8 @@ public class IPackageManagerProxy extends BinderInvocationStub {
             ActivityInfo receiverInfo = BlackBoxCore.getBPackageManager().getReceiverInfo(componentName, flags, BlackBoxCore.getUserId());
             if (receiverInfo != null)
                 return receiverInfo;
-            if (AppSystemEnv.isOpenPackage(componentName)) {
-                return method.invoke(who, args);
+            if (mayPassThrough(who, componentName.getPackageName())) {
+                return invokeReal(who, method, args);
             }
             return null;
         }
@@ -228,8 +385,8 @@ public class IPackageManagerProxy extends BinderInvocationStub {
             ActivityInfo activityInfo = BlackBoxCore.getBPackageManager().getActivityInfo(componentName, flags, BlackBoxCore.getUserId());
             if (activityInfo != null)
                 return activityInfo;
-            if (AppSystemEnv.isOpenPackage(componentName)) {
-                return method.invoke(who, args);
+            if (mayPassThrough(who, componentName.getPackageName())) {
+                return invokeReal(who, method, args);
             }
             return null;
         }
@@ -245,8 +402,8 @@ public class IPackageManagerProxy extends BinderInvocationStub {
             ServiceInfo serviceInfo = BlackBoxCore.getBPackageManager().getServiceInfo(componentName, flags, BlackBoxCore.getUserId());
             if (serviceInfo != null)
                 return serviceInfo;
-            if (AppSystemEnv.isOpenPackage(componentName)) {
-                return method.invoke(who, args);
+            if (mayPassThrough(who, componentName.getPackageName())) {
+                return invokeReal(who, method, args);
             }
             return null;
         }
@@ -258,8 +415,12 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             int flags = MethodParameterUtils.toInt(args[0]);
-            List<ApplicationInfo> installedApplications = BlackBoxCore.getBPackageManager().getInstalledApplications(flags, BlackBoxCore.getUserId());
-            return ParceledListSliceCompat.create(installedApplications);
+            List<ApplicationInfo> guest = BlackBoxCore.getBPackageManager()
+                    .getInstalledApplications(flags, BlackBoxCore.getUserId());
+            List<ApplicationInfo> merged = mergeSystemApplications(who, method, args, guest);
+            Slog.d(TAG, "SignalDiag getInstalledApplications guest=" + guest.size()
+                    + " total=" + merged.size());
+            return ParceledListSliceCompat.create(merged);
         }
     }
 
@@ -269,9 +430,62 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             int flags = MethodParameterUtils.toInt(args[0]);
-            List<PackageInfo> installedPackages = BlackBoxCore.getBPackageManager().getInstalledPackages(flags, BlackBoxCore.getUserId());
-            return ParceledListSliceCompat.create(installedPackages);
+            List<PackageInfo> guest = BlackBoxCore.getBPackageManager()
+                    .getInstalledPackages(flags, BlackBoxCore.getUserId());
+            List<PackageInfo> merged = mergeSystemPackages(who, method, args, guest);
+            Slog.d(TAG, "SignalDiag getInstalledPackages guest=" + guest.size()
+                    + " total=" + merged.size());
+            return ParceledListSliceCompat.create(merged);
         }
+    }
+
+    /**
+     * Guest packages plus the real system packages visible to the host.
+     * Returning only the handful of guest packages (the old behaviour) makes
+     * the environment look empty next to a native install; returning every
+     * host-visible user app would leak the user's app list beyond what the
+     * guest's own <queries> would show natively. System packages are the
+     * converged middle ground. The host package itself is excluded.
+     */
+    private static List<ApplicationInfo> mergeSystemApplications(
+            Object who, Method method, Object[] args, List<ApplicationInfo> guest) {
+        Map<String, ApplicationInfo> byPackage = new HashMap<>();
+        for (ApplicationInfo info : guest) {
+            if (info != null && info.packageName != null) byPackage.put(info.packageName, info);
+        }
+        try {
+            List<ApplicationInfo> real = sliceToList(invokeReal(who, method, args));
+            for (ApplicationInfo info : real) {
+                if (info == null || info.packageName == null) continue;
+                if (info.packageName.equals(BlackBoxCore.getHostPkg())) continue;
+                if (!isSystemApp(info) && !IDENTIFIER_PROVIDER_PACKAGES.contains(info.packageName)) continue;
+                byPackage.putIfAbsent(info.packageName, info);
+            }
+        } catch (Throwable t) {
+            Slog.w(TAG, "mergeSystemApplications real query failed: " + t);
+        }
+        return new ArrayList<>(byPackage.values());
+    }
+
+    private static List<PackageInfo> mergeSystemPackages(
+            Object who, Method method, Object[] args, List<PackageInfo> guest) {
+        Map<String, PackageInfo> byPackage = new HashMap<>();
+        for (PackageInfo info : guest) {
+            if (info != null && info.packageName != null) byPackage.put(info.packageName, info);
+        }
+        try {
+            List<PackageInfo> real = sliceToList(invokeReal(who, method, args));
+            for (PackageInfo info : real) {
+                if (info == null || info.packageName == null) continue;
+                if (info.packageName.equals(BlackBoxCore.getHostPkg())) continue;
+                if (!isSystemApp(info.applicationInfo)
+                        && !IDENTIFIER_PROVIDER_PACKAGES.contains(info.packageName)) continue;
+                byPackage.putIfAbsent(info.packageName, info);
+            }
+        } catch (Throwable t) {
+            Slog.w(TAG, "mergeSystemPackages real query failed: " + t);
+        }
+        return new ArrayList<>(byPackage.values());
     }
 
     @ProxyMethod("getApplicationInfo")
@@ -288,8 +502,8 @@ public class IPackageManagerProxy extends BinderInvocationStub {
             if (applicationInfo != null) {
                 return applicationInfo;
             }
-            if (AppSystemEnv.isOpenPackage(packageName)) {
-                return method.invoke(who, args);
+            if (mayPassThrough(who, packageName)) {
+                return invokeReal(who, method, args);
             }
             return null;
         }
@@ -359,7 +573,15 @@ public class IPackageManagerProxy extends BinderInvocationStub {
                 uid = (int) args[0];
             }
             String[] packagesForUid = BlackBoxCore.getBPackageManager().getPackagesForUid(uid);
-            Slog.d(TAG, args[0] + " , " + BActivityThread.getAppProcessName() + " GetPackagesForUid: " + Arrays.toString(packagesForUid));
+            if ((packagesForUid == null || packagesForUid.length == 0)
+                    && uid != BActivityThread.getBUid()) {
+                // System / other real UIDs answer from the platform.
+                try {
+                    Object real = invokeReal(who, method, new Object[]{uid});
+                    if (real instanceof String[]) return real;
+                } catch (Throwable ignored) {
+                }
+            }
             return packagesForUid;
         }
     }
@@ -368,17 +590,48 @@ public class IPackageManagerProxy extends BinderInvocationStub {
     public static class GetInstallerPackageName extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            
-            return null; // installer unknown, never claim Play
+            String packageName = (String) args[0];
+            if (packageName != null && packageName.equals(BlackBoxCore.getHostPkg())) {
+                return null;
+            }
+            try {
+                // Real installer if this package is installed on the host
+                // (system app, or the guest's native copy); the platform
+                // returns null for a guest-only package, which is the
+                // truthful "installer unknown". Never claim a store.
+                Object real = invokeReal(who, method, args);
+                Slog.d(TAG, "SignalDiag getInstallerPackageName pkg=" + packageName
+                        + " installer=" + real);
+                return real;
+            } catch (Throwable t) {
+                return null;
+            }
         }
     }
 
-    @ProxyMethod("getSharedLibraries")
-    public static class GetSharedLibraries extends MethodHook {
+    @ProxyMethod("getInstallSourceInfo")
+    public static class GetInstallSourceInfo extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            
-            return ParceledListSliceCompat.create(new ArrayList<>());
+            String packageName = (String) args[0];
+            if (packageName == null || packageName.equals(BlackBoxCore.getHostPkg())) {
+                return null;
+            }
+            try {
+                return invokeReal(who, method, args);
+            } catch (PackageManager.NameNotFoundException e) {
+                // Guest-only package: source unknown, reported as such
+                // instead of a fabricated store identity.
+                try {
+                    Class<?> clazz = Class.forName("android.content.pm.InstallSourceInfo");
+                    java.lang.reflect.Constructor<?> ctor = clazz.getDeclaredConstructor(
+                            String.class, String.class, String.class, int.class);
+                    ctor.setAccessible(true);
+                    return ctor.newInstance(null, null, null, 0);
+                } catch (Throwable ignored) {
+                    throw e;
+                }
+            }
         }
     }
 
@@ -397,8 +650,8 @@ public class IPackageManagerProxy extends BinderInvocationStub {
             if(applicationInfo != null){
                 return PackageManager.COMPONENT_ENABLED_STATE_DEFAULT;
             }
-            if (AppSystemEnv.isOpenPackage(componentName)) {
-                return method.invoke(who, args);
+            if (mayPassThrough(who, componentName.getPackageName())) {
+                return invokeReal(who, method, args);
             }
             throw new IllegalArgumentException();
         }
@@ -409,32 +662,15 @@ public class IPackageManagerProxy extends BinderInvocationStub {
 
 
     @ProxyMethod("checkPermission")
-    public static class SimpleAudioPermissionHook extends MethodHook {
+    public static class CheckPermission extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             String permission = (String) args[0];
-            String packageName = (String) args[1];
-            
-            
-            if (isAudioPermission(permission)) {
-                Slog.d(TAG, "SimpleAudioPermissionHook: Granting audio permission: " + permission + " to " + packageName);
-                return PackageManager.PERMISSION_GRANTED;
-            }
-
-            
-            if (isStorageOrMediaPermission(permission)) {
-                Slog.d(TAG, "SimpleAudioPermissionHook: Granting storage/media permission: " + permission + " to " + packageName);
-                return PackageManager.PERMISSION_GRANTED;
-            }
-            
-            
-            if (isNotificationOrXiaomiPermission(permission)) {
-                Slog.d(TAG, "SimpleAudioPermissionHook: Granting notification/Xiaomi permission: " + permission + " to " + packageName);
-                return PackageManager.PERMISSION_GRANTED;
-            }
-            
-            
-            return method.invoke(who, args);
+            String packageName = args.length > 1 ? (String) args[1] : BActivityThread.getAppPackageName();
+            int result = convergedCheckPermission(who, permission, packageName);
+            Slog.d(TAG, "SignalDiag checkPermission perm=" + permission
+                    + " pkg=" + packageName + " result=" + result);
+            return result;
         }
     }
 
@@ -443,28 +679,9 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             String permission = (String) args[0];
-            String packageName = (String) args[1];
-            
-            
-            if (isAudioPermission(permission)) {
-                Slog.d(TAG, "CheckSelfPermission: Granting audio permission: " + permission + " to " + packageName);
-                return PackageManager.PERMISSION_GRANTED;
-            }
-
-            
-            if (isStorageOrMediaPermission(permission)) {
-                Slog.d(TAG, "CheckSelfPermission: Granting storage/media permission: " + permission + " to " + packageName);
-                return PackageManager.PERMISSION_GRANTED;
-            }
-            
-            
-            if (isNotificationOrXiaomiPermission(permission)) {
-                Slog.d(TAG, "CheckSelfPermission: Granting notification/Xiaomi permission: " + permission + " to " + packageName);
-                return PackageManager.PERMISSION_GRANTED;
-            }
-            
-            
-            return method.invoke(who, args);
+            String packageName = args.length > 1 && args[1] instanceof String
+                    ? (String) args[1] : BActivityThread.getAppPackageName();
+            return convergedCheckPermission(who, permission, packageName);
         }
     }
 
@@ -472,29 +689,13 @@ public class IPackageManagerProxy extends BinderInvocationStub {
     public static class ShouldShowRequestPermissionRationale extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            String permission = (String) args[0];
-            String packageName = (String) args[1];
-            
-            
-            if (isAudioPermission(permission)) {
-                Slog.d(TAG, "ShouldShowRequestPermissionRationale: Not showing rationale for audio permission: " + permission);
-                return false;
+            Object[] realArgs = args.clone();
+            if (realArgs.length > 1 && realArgs[1] instanceof String
+                    && isGuestPackage((String) realArgs[1])) {
+                // Rationale state belongs to the host UID that would be asked.
+                realArgs[1] = BlackBoxCore.getHostPkg();
             }
-
-            
-            if (isStorageOrMediaPermission(permission)) {
-                Slog.d(TAG, "ShouldShowRequestPermissionRationale: Not showing rationale for storage/media permission: " + permission);
-                return false;
-            }
-            
-            
-            if (isNotificationOrXiaomiPermission(permission)) {
-                Slog.d(TAG, "ShouldShowRequestPermissionRationale: Not showing rationale for notification/Xiaomi permission: " + permission);
-                return false;
-            }
-            
-            
-            return method.invoke(who, args);
+            return invokeReal(who, method, realArgs);
         }
     }
 
@@ -502,16 +703,7 @@ public class IPackageManagerProxy extends BinderInvocationStub {
     public static class RequestPermissions extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            String[] permissions = (String[]) args[0];
-            String packageName = (String) args[1];
-            
-            
-            
-            if (permissions != null) {
-                Slog.d(TAG, "RequestPermissions: Allowing permission request flow for: " + java.util.Arrays.toString(permissions));
-            }
-            
-            return method.invoke(who, args);
+            return invokeReal(who, method, args);
         }
     }
 
@@ -519,80 +711,8 @@ public class IPackageManagerProxy extends BinderInvocationStub {
     public static class DisableIconLoading extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            
-            Slog.d(TAG, "Blocking icon loading to prevent resource errors");
-            return null; 
+            return null;
         }
-    }
-
-    
-    private static boolean isStorageOrMediaPermission(String permission) {
-        if (permission == null) return false;
-        
-        if (permission.equals(android.Manifest.permission.READ_EXTERNAL_STORAGE)
-                || permission.equals(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)) {
-            return true;
-        }
-        
-        if (permission.equals(android.Manifest.permission.READ_MEDIA_AUDIO)
-                || permission.equals(android.Manifest.permission.READ_MEDIA_VIDEO)
-                || permission.equals(android.Manifest.permission.READ_MEDIA_IMAGES)
-                || permission.equals("android.permission.READ_MEDIA_VISUAL")
-                || permission.equals("android.permission.READ_MEDIA_AURAL")
-                || permission.equals(android.Manifest.permission.ACCESS_MEDIA_LOCATION)) {
-            return true;
-        }
-        
-        if (permission.equals("android.permission.READ_MEDIA_AUDIO_USER_SELECTED")
-                || permission.equals("android.permission.READ_MEDIA_VIDEO_USER_SELECTED")
-                || permission.equals("android.permission.READ_MEDIA_IMAGES_USER_SELECTED")
-                || permission.equals("android.permission.READ_MEDIA_VISUAL_USER_SELECTED")
-                || permission.equals("android.permission.READ_MEDIA_AURAL_USER_SELECTED")) {
-            return true;
-        }
-        return false;
-    }
-
-    
-    private static boolean isAudioPermission(String permission) {
-        if (permission == null) return false;
-        return permission.equals(android.Manifest.permission.RECORD_AUDIO)
-                || permission.equals(android.Manifest.permission.CAPTURE_AUDIO_OUTPUT)
-                || permission.equals(android.Manifest.permission.MODIFY_AUDIO_SETTINGS)
-                || permission.equals("android.permission.FOREGROUND_SERVICE_MICROPHONE")
-                || permission.equals("android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION")
-                || permission.equals("android.permission.FOREGROUND_SERVICE_CAMERA")
-                || permission.equals("android.permission.FOREGROUND_SERVICE_LOCATION")
-                || permission.equals("android.permission.FOREGROUND_SERVICE_HEALTH")
-                || permission.equals("android.permission.FOREGROUND_SERVICE_DATA_SYNC")
-                || permission.equals("android.permission.FOREGROUND_SERVICE_SPECIAL_USE")
-                || permission.equals("android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED")
-                || permission.equals("android.permission.FOREGROUND_SERVICE_PHONE_CALL")
-                || permission.equals("android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE");
-    }
-    
-    
-    private static boolean isNotificationOrXiaomiPermission(String permission) {
-        if (permission == null) return false;
-        
-        
-        if (permission.equals("android.permission.POST_NOTIFICATIONS")) {
-            return true;
-        }
-        
-        
-        if (permission.equals("miui.permission.USE_INTERNAL_GENERAL_API") ||
-            permission.equals("miui.permission.OPTIMIZE_POWER") ||
-            permission.equals("miui.permission.RUN_IN_BACKGROUND") ||
-            permission.equals("miui.permission.POST_NOTIFICATIONS") ||
-            permission.equals("miui.permission.AUTO_START") ||
-            permission.equals("miui.permission.BACKGROUND_POPUP_WINDOW") ||
-            permission.equals("miui.permission.SHOW_WHEN_LOCKED") ||
-            permission.equals("miui.permission.TURN_SCREEN_ON")) {
-            return true;
-        }
-        
-        return false;
     }
 
     @ProxyMethod("setSplashScreenTheme")

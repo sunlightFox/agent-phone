@@ -516,7 +516,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
                     return;
                 }
                 boolean removeApp = ps.getUserState().size() <= 1;
-                BProcessManagerService.get().killPackageAsUser(packageName, userId);
+                BProcessManagerService.get().killPackageAsUser(packageName, userId, "uninstall");
                 int i = BPackageInstallerService.get().uninstallPackageAsUser(ps, removeApp, userId);
                 if (i < 0) throw new IllegalStateException("Guest uninstall failed");
 
@@ -539,7 +539,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
                 BPackageSettings ps = mPackages.get(packageName);
                 if (ps == null)
                     return;
-                BProcessManagerService.get().killAllByPackageName(packageName);
+                BProcessManagerService.get().killAllByPackageName(packageName, "uninstall_all");
                     for (Integer userId : ps.getUserIds()) {
                         int i = BPackageInstallerService.get().uninstallPackageAsUser(ps, true, userId);
                         if (i < 0) {
@@ -558,7 +558,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
         if (!isInstalled(packageName, userId)) {
             return;
         }
-        BProcessManagerService.get().killPackageAsUser(packageName, userId);
+        BProcessManagerService.get().killPackageAsUser(packageName, userId, "clear_package");
         BPackageSettings ps = mPackages.get(packageName);
         if (ps == null)
             return;
@@ -567,7 +567,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
     @Override
     public void stopPackage(String packageName, int userId) {
-        BProcessManagerService.get().killPackageAsUser(packageName, userId);
+        BProcessManagerService.get().killPackageAsUser(packageName, userId, "stop_package");
     }
 
     @Override
@@ -692,7 +692,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
             BPackageSettings bPackageSettings = mSettings.getPackageLPw(aPackage.packageName, aPackage, option);
 
             
-            BProcessManagerService.get().killPackageAsUser(aPackage.packageName, userId);
+            BProcessManagerService.get().killPackageAsUser(aPackage.packageName, userId, "install_replace");
 
             return publishPackage(bPackageSettings, userId, result);
         } catch (Throwable t) {

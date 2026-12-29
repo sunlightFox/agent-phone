@@ -150,6 +150,17 @@ data class GuestWindowDeclaration(
     // with DISPLAY_REJECTED or a stale-window error instead of allowing it to become READY.
 }
 
+/** Guest-reported window state. appliedDisplayId is the display the
+ *  window-session redirect actually added the main window to (proof of
+ *  the relayout route); decorDisplayId may still report the default
+ *  display the Activity was launched on. */
+data class GuestWindowInfo(
+    val declaration: GuestWindowDeclaration,
+    val appliedDisplayId: Int,
+    val decorDisplayId: Int,
+    val attached: Boolean,
+)
+
 fun interface GuestUiChannelDeathListener {
     fun onTransportDied(lease: SessionLease)
 }

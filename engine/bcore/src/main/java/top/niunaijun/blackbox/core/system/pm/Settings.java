@@ -225,7 +225,7 @@ import top.niunaijun.blackbox.utils.compat.PackageParserCompat;
             
             FileUtils.deleteDir(app);
             removePackage(packageName);
-            BProcessManagerService.get().killAllByPackageName(packageName);
+            BProcessManagerService.get().killAllByPackageName(packageName, "bad_package_record");
             BPackageManagerService.get().onPackageUninstalled(packageName, true, BUserHandle.USER_ALL);
             Slog.d(TAG, "bad Package: " + packageName);
         } finally {

@@ -151,12 +151,7 @@ public class ActivityStack {
         if (options != null && options.containsKey(BlackBoxCore.LEASE_DISPLAY)) {
             int displayId = options.getInt(BlackBoxCore.LEASE_DISPLAY, -1);
             if (displayId < 0) return -3;
-            if (displayId == android.view.Display.DEFAULT_DISPLAY) {
-                // Manual launch after an offscreen run must create a default-display task.
-                if (taskRecord != null && !taskRecord.needNewTask() && taskRecord.displayId != displayId) {
-                    taskRecord = null;
-                }
-            } else {
+            if (displayId != android.view.Display.DEFAULT_DISPLAY) {
                 Context context = BlackBoxCore.getContext();
                 android.view.Display display = context.getSystemService(android.hardware.display.DisplayManager.class)
                         .getDisplay(displayId);
@@ -167,10 +162,20 @@ public class ActivityStack {
                             + " display=" + display);
                     return -3;
                 }
-                if (taskRecord != null && !taskRecord.needNewTask() && taskRecord.displayId != displayId) return -4;
             }
-            Bundle launchOptions = android.app.ActivityOptions.makeBasic()
-                    .setLaunchDisplayId(displayId).toBundle();
+            // Offscreen route (old container): ALWAYS launch on the
+            // default display. setLaunchDisplayId to our untrusted
+            // VirtualDisplay is rejected with SecurityException on real
+            // devices; the guest window is redirected to the VD in the
+            // guest process by IWindowSessionProxy instead. The lease
+            // displayId only tags task identity for migration checks.
+            if (taskRecord != null && !taskRecord.needNewTask()
+                    && taskRecord.displayId != displayId) {
+                EngineDiag.log("ams", "stage=task_migrate pkg=" + activityInfo.packageName
+                        + " fromDisplay=" + taskRecord.displayId + " toDisplay=" + displayId);
+                taskRecord.displayId = displayId;
+            }
+            Bundle launchOptions = new Bundle();
             launchOptions.putInt(BlackBoxCore.LEASE_DISPLAY, displayId);
             options = launchOptions;
         }
@@ -327,12 +332,13 @@ public class ActivityStack {
             Intent shadow = getStartStubActivityIntentInner(intent, target.bpid, userId, stub, activityInfo);
             shadow.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK | Intent.FLAG_ACTIVITY_NEW_DOCUMENT
                     | Intent.FLAG_ACTIVITY_NEW_TASK | launchMode);
-            BlackBoxCore.getContext().startActivity(shadow, options);
+            // Default display only; window redirect happens in-guest.
+            BlackBoxCore.getContext().startActivity(shadow);
             return 0;
         } catch (RuntimeException error) {
             synchronized (mLaunchingActivities) { mLaunchingActivities.remove(record); }
             mHandler.removeMessages(LAUNCH_TIME_OUT, record);
-            if (record.processRecord != null) processes.stopIfCurrent(record.processRecord);
+            if (record.processRecord != null) processes.stopIfCurrent(record.processRecord, "new_task_failed");
             Log.e(TAG, "Guest Activity rejected", error);
             EngineDiag.log("ams", "stage=new_task_failed pkg=" + activityInfo.packageName, error);
             return -5;
@@ -363,8 +369,9 @@ public class ActivityStack {
             flags &= ~ActivityManagerCompat.START_FLAG_NATIVE_DEBUGGING;
             flags &= ~ActivityManagerCompat.START_FLAG_TRACK_ALLOCATION;
 
+            // Never forward launch options: no launchDisplayId, ever.
             BRIActivityManager.get(BRActivityManagerNative.get().getDefault()).startActivity(appThread, BlackBoxCore.getHostPkg(), intent,
-                    resolvedType, resultTo, resultWho, requestCode, flags, null, options);
+                    resolvedType, resultTo, resultWho, requestCode, flags, null, null);
         } catch (Throwable e) {
             e.printStackTrace();
         }

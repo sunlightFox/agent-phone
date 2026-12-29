@@ -131,10 +131,10 @@ class NewBlackboxKernelTest {
         override fun isAvailable() = available
         override fun bridgeCapabilities() = EngineCapabilities(true, true, true, true, "fake")
         override fun install(installed: InstalledPackage) = EngineResult.Completed
-        override fun launch(appId: AppId, mode: OpenMode, displayId: Int?): OpenResult {
+        override fun launch(appId: AppId, mode: OpenMode, displayLease: dev.agentphone.engine.api.DisplayLease?): OpenResult {
             launchAttempted = true
             check(!failLaunch) { "launch failed" }
-            launched += Launch(appId, mode, displayId)
+            launched += Launch(appId, mode, displayLease?.displayId)
             return OpenResult.Accepted(appId, 1)
         }
         override fun stop(appId: AppId) = EngineResult.Completed

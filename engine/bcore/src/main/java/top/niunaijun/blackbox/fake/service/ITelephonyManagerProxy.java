@@ -2,10 +2,7 @@ package top.niunaijun.blackbox.fake.service;
 
 import android.content.Context;
 import android.os.IBinder;
-import android.telephony.TelephonyManager;
-import android.util.Log;
 
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.List;
 
@@ -18,9 +15,22 @@ import top.niunaijun.blackbox.fake.frameworks.BLocationManager;
 import top.niunaijun.blackbox.fake.hook.BinderInvocationStub;
 import top.niunaijun.blackbox.fake.hook.MethodHook;
 import top.niunaijun.blackbox.fake.hook.ProxyMethod;
-import top.niunaijun.blackbox.utils.Md5Utils;
+import top.niunaijun.blackbox.utils.MethodParameterUtils;
+import top.niunaijun.blackbox.utils.Slog;
 
-
+/**
+ * Telephony passthrough with host identity.
+ *
+ * <p>Identifier reads (IMEI/MEID/IMSI/line number) are answered by the real
+ * telephony service for the host UID. A normal app without privileged phone
+ * permission gets a SecurityException natively; the guest now gets exactly
+ * that, instead of a fabricated identifier (pre-final7) or a silent null
+ * that no native install would produce. Operator/country/network-type and
+ * other non-identifier signals are the real platform values, so the network
+ * identity the guest reports matches the host's actual carrier state.
+ *
+ * <p>Cell-location virtualization (fake-location feature) is unchanged.
+ */
 public class ITelephonyManagerProxy extends BinderInvocationStub {
     public static final String TAG = "ITelephonyManagerProxy";
 
@@ -40,86 +50,29 @@ public class ITelephonyManagerProxy extends BinderInvocationStub {
     }
 
     @Override
+    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+        // Calling-package arguments must name the host package that owns the
+        // calling UID, or the service rejects the call as a UID mismatch.
+        MethodParameterUtils.replaceAllAppPkg(args);
+        return super.invoke(proxy, method, args);
+    }
+
+    @Override
     public boolean isBadEnv() {
         return false;
-    }
-
-    @ProxyMethod("getDeviceId")
-    public static class GetDeviceId extends MethodHook {
-        @Override
-        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-
-
-            return null; // no fabricated device identifiers
-        }
-    }
-
-    @ProxyMethod("getImeiForSlot")
-    public static class getImeiForSlot extends MethodHook {
-        @Override
-        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-
-
-            return null; // no fabricated device identifiers
-        }
-    }
-
-    @ProxyMethod("getMeidForSlot")
-    public static class GetMeidForSlot extends MethodHook {
-        @Override
-        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-
-
-            return null; // no fabricated device identifiers
-        }
-    }
-
-    @ProxyMethod("isUserDataEnabled")
-    public static class IsUserDataEnabled extends MethodHook {
-        @Override
-        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            return true;
-        }
-    }
-
-
-    @ProxyMethod("getLine1NumberForDisplay")
-    public static class getLine1NumberForDisplay extends MethodHook {
-        @Override
-        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            return null;
-        }
-    }
-
-    @ProxyMethod("getSubscriberId")
-    public static class GetSubscriberId extends MethodHook {
-        @Override
-        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            return null; // no fabricated device identifiers
-        }
-    }
-
-    @ProxyMethod("getDeviceIdWithFeature")
-    public static class GetDeviceIdWithFeature extends MethodHook {
-        @Override
-        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            return null; // no fabricated device identifiers
-        }
     }
 
     @ProxyMethod("getCellLocation")
     public static class GetCellLocation extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            Log.d(TAG, "getCellLocation");
             if (BLocationManager.isFakeLocationEnable()) {
                 BCell cell = BLocationManager.get().getCell(BActivityThread.getUserId(), BActivityThread.getAppPackageName());
                 if (cell != null) {
-                    
                     return null;
                 }
             }
-            return method.invoke(who, args);
+            return IPackageManagerProxy.invokeReal(who, method, args);
         }
     }
 
@@ -129,35 +82,11 @@ public class ITelephonyManagerProxy extends BinderInvocationStub {
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             if (BLocationManager.isFakeLocationEnable()) {
                 List<BCell> cell = BLocationManager.get().getAllCell(BActivityThread.getUserId(), BActivityThread.getAppPackageName());
-                
                 return cell;
             }
-            try {
-                return method.invoke(who, args);
-            } catch (Throwable e) {
-                return null;
-            }
-        }
-    }
-
-    @ProxyMethod("getNetworkOperator")
-    public static class GetNetworkOperator extends MethodHook {
-        @Override
-        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            Log.d(TAG, "getNetworkOperator");
-            return method.invoke(who, args);
-        }
-    }
-
-    @ProxyMethod("getNetworkTypeForSubscriber")
-    public static class GetNetworkTypeForSubscriber extends MethodHook {
-        @Override
-        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            try {
-                return method.invoke(who, args);
-            } catch (Throwable e) {
-                return 0;
-            }
+            // Real result or the real exception (e.g. no location grant),
+            // matching a native app in the same permission state.
+            return IPackageManagerProxy.invokeReal(who, method, args);
         }
     }
 
@@ -165,13 +94,13 @@ public class ITelephonyManagerProxy extends BinderInvocationStub {
     public static class GetNeighboringCellInfo extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            Log.d(TAG, "getNeighboringCellInfo");
             if (BLocationManager.isFakeLocationEnable()) {
                 List<BCell> cell = BLocationManager.get().getNeighboringCell(BActivityThread.getUserId(), BActivityThread.getAppPackageName());
-                
-                return null;
+                if (cell != null) {
+                    return null;
+                }
             }
-            return method.invoke(who, args);
+            return IPackageManagerProxy.invokeReal(who, method, args);
         }
     }
 }

@@ -4,6 +4,7 @@ import dev.agentphone.contracts.AppId
 import dev.agentphone.engine.api.ApkArtifact
 import dev.agentphone.engine.api.ApkRole
 import dev.agentphone.engine.api.InstalledPackage
+import dev.agentphone.engine.api.DisplayLease
 import dev.agentphone.engine.api.OpenMode
 import dev.agentphone.engine.api.PackageIdentity
 import dev.agentphone.engine.api.PackageSource
@@ -24,10 +25,11 @@ class BcoreBridgeTest {
     )
 
     @Test fun onlyOffscreenAcceptsANonDefaultDisplay() {
+        val lease = DisplayLease(AppId("probe"), 1, 9, 1, "session")
         assertTrue(validLaunchDisplay(OpenMode.MANUAL_FOREGROUND, null))
-        assertFalse(validLaunchDisplay(OpenMode.MANUAL_FOREGROUND, 9))
-        for (bad in listOf(null, 0, -1)) assertFalse(validLaunchDisplay(OpenMode.AGENT_OFFSCREEN, bad))
-        assertTrue(validLaunchDisplay(OpenMode.AGENT_OFFSCREEN, 9))
+        assertFalse(validLaunchDisplay(OpenMode.MANUAL_FOREGROUND, lease))
+        assertFalse(validLaunchDisplay(OpenMode.AGENT_OFFSCREEN, null))
+        assertTrue(validLaunchDisplay(OpenMode.AGENT_OFFSCREEN, lease))
     }
 
     @Test fun hostReferenceRequiresTheSameBaseAndCompleteSplitSet() {
@@ -39,6 +41,24 @@ class BcoreBridgeTest {
         assertFalse(matchesHostPaths(host, "/base.apk", splits + "/new.apk"))
         assertFalse(matchesHostPaths(host, "/base.apk", listOf("/en.apk", "/en.apk")))
         assertTrue(matchesHostPaths(reference(emptyList()), "/base.apk", emptyList()))
+    }
+
+    @Test fun installFingerprintIsStableForUnchangedCodeAndChangesWithIt() {
+        val base = reference(listOf("en", "hdpi"))
+        // Same code re-registered after a host restart (new generation) reuses.
+        val reregistered = InstalledPackage(
+            base.appId, base.identity, base.base, base.splits.reversed(),
+            base.source, 7, 99, base.dataSpaceId,
+        )
+        assertEquals(installFingerprint(base), installFingerprint(reregistered))
+        val newVersion = InstalledPackage(
+            base.appId,
+            PackageIdentity("dev.probe", 2, null, setOf("a".repeat(64))),
+            base.base, base.splits, base.source, 8, 99, base.dataSpaceId,
+        )
+        assertFalse(installFingerprint(base) == installFingerprint(newVersion))
+        val newSplit = reference(listOf("en"))
+        assertFalse(installFingerprint(base) == installFingerprint(newSplit))
     }
 
     @Test fun bcoreReservationsCanHoldThreeGuests() {

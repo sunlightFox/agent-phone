@@ -53,9 +53,9 @@ internal class AndroidDesktopEntryRouter(
         return checked(request) { displayLease }
     }
 
-    fun openAgent(appId: AppId, displayId: Int, epoch: Long): LaunchResult =
+    fun openAgent(appId: AppId, displayId: Int, epoch: Long, sessionId: String? = null): LaunchResult =
         checked(LaunchRequest(appId, LaunchOrigin.AGENT_OFFSCREEN)) { generation ->
-            DisplayLease(appId, generation, displayId, epoch)
+            DisplayLease(appId, generation, displayId, epoch, sessionId)
         }
 
     private fun checked(request: LaunchRequest, lease: (Long) -> DisplayLease?): LaunchResult = try {

@@ -39,13 +39,17 @@ public class ProxyContentProvider extends ContentProvider {
             assert extras != null;
             extras.setClassLoader(AppConfig.class.getClassLoader());
             AppConfig appConfig = extras.getParcelable(AppConfig.KEY);
+            // process= distinguishes a multi-process guest starting another
+            // process from the same process restarting with a new pid.
             EngineDiag.log("process", "init_process pkg=" + appConfig.packageName
-                    + " pid=" + android.os.Process.myPid());
+                    + " process=" + appConfig.processName
+                    + " pid=" + android.os.Process.myPid()
+                    + " bpid=" + appConfig.bpid + " userId=" + appConfig.userId);
             try {
                 BlackBoxCore.currentActivityThread().initProcess(appConfig);
             } catch (Throwable error) {
                 EngineDiag.log("process", "stage=init_process_failed pkg="
-                        + appConfig.packageName, error);
+                        + appConfig.packageName + " process=" + appConfig.processName, error);
                 throw error instanceof RuntimeException ? (RuntimeException) error
                         : new RuntimeException(error);
             }

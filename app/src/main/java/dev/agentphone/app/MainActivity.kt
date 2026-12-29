@@ -31,6 +31,11 @@ class MainActivity : ComponentActivity() {
     private var launchDialogResult by mutableStateOf<LaunchResult?>(null)
     companion object {
         private var engineAdapter: SingleAdapterEngine? = null
+        private var bcoreBridge: BcoreBridge? = null
+
+        @Synchronized
+        internal fun bcoreBridgeFor(context: Context): BcoreBridge =
+            bcoreBridge ?: BcoreBridge(context.applicationContext).also { bcoreBridge = it }
         private var engineInstance: ManagedEngine? = null
 
         // 进程内共用一个队列，Activity 重建也不会让装入和打开并行执行。
@@ -42,7 +47,7 @@ class MainActivity : ComponentActivity() {
         internal fun engineAdapterFor(context: Context): SingleAdapterEngine =
             engineAdapter ?: SingleAdapterEngine(
                 context.applicationContext,
-                NewBlackboxKernel(BcoreBridge(context.applicationContext)),
+                NewBlackboxKernel(bcoreBridgeFor(context)),
             ).also { engineAdapter = it }
 
         @Synchronized

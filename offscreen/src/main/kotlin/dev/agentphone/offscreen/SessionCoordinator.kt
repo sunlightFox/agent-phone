@@ -65,10 +65,12 @@ class IntentGuestLauncher(
             ?: return PortResult(code = ErrorCode.NOT_READY, message = "No probe intent")
         if (displayId <= 0 || intent.component == null) return PortResult(code = ErrorCode.DISPLAY_REJECTED)
         return try {
-            val options = android.app.ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
+            // Default display only. launchDisplayId to an untrusted VD
+            // is SecurityException on real devices; offscreen placement
+            // is the guest window redirect's job, not the launch's.
             context.startActivity(android.content.Intent(intent).addFlags(
                 android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_MULTIPLE_TASK
-            ), options.toBundle())
+            ))
             PortResult(Unit)
         } catch (e: RuntimeException) {
             PortResult(code = ErrorCode.DISPLAY_REJECTED, message = e.message)
@@ -83,7 +85,7 @@ class AndroidOffscreenSessionManager(
     private val launcher: GuestLauncher,
     private val windowProbe: TargetWindowProbe,
     private val supportsSecondaryDisplay: () -> Boolean = { true },
-) : OffscreenSessionManager {
+) : OffscreenSessionManager, GuestBridge {
     private val machine = LeaseStateMachine()
     private var backend: DisplayBackend? = null
     @Volatile private var guestChannel: GuestUiChannel? = null
@@ -91,6 +93,18 @@ class AndroidOffscreenSessionManager(
     private var last = OpenStatistics()
 
     fun currentSession(): SessionInfo? = machine.current?.takeUnless { it.state == SessionState.CLOSED }
+
+    // Control channel forwarding: inspect/click/input execute in the
+    // guest process through the attached Binder channel.
+    override fun inspect(request: InspectRequest, timeoutMillis: Long): PortResult<TreeSnapshot> =
+        guestChannel?.inspect(request, timeoutMillis)
+            ?: PortResult(code = ErrorCode.ENGINE_UNAVAILABLE, message = "Guest control channel not attached; reopen the app")
+    override fun waitFor(request: WaitRequest): PortResult<TreeSnapshot> =
+        guestChannel?.waitFor(request)
+            ?: PortResult(code = ErrorCode.ENGINE_UNAVAILABLE, message = "Guest control channel not attached; reopen the app")
+    override fun perform(request: UiActionRequest): ActionResult =
+        guestChannel?.perform(request)
+            ?: ActionResult.Rejected(ErrorCode.ENGINE_UNAVAILABLE, "Guest control channel not attached; reopen the app")
     fun isLeaseValid(lease: SessionLease) = machine.valid(lease) && windowProbe.acceptsInput(lease)
     /** Connects the transport death signal after the host-side channel has been constructed. */
     fun attachGuestUiChannel(channel: GuestUiChannel) {
@@ -112,6 +126,7 @@ class AndroidOffscreenSessionManager(
         }
         val lease = session.lease
         fun failed(code: ErrorCode, message: String?): PortResult<SessionInfo> {
+            OffscreenDiag.log("offscreen", "stage=session_failed app=${request.appId} code=$code message=$message")
             revoke(lease)
             return PortResult(code = code, message = message)
         }
@@ -130,6 +145,8 @@ class AndroidOffscreenSessionManager(
                 id
             }
             if (!machine.matches(lease, SessionState.STARTING)) return failed(ErrorCode.SESSION_EXPIRED, "Display revoked")
+            val framesBefore = backend?.statistics()?.consumed ?: 0
+            OffscreenDiag.log("offscreen", "stage=launch app=${request.appId} display=$target epoch=${lease.epoch} framesBefore=$framesBefore")
             val launchTime = System.nanoTime()
             val launch = launcher.launch(request.appId, lease, target)
             if (!launch.isSuccess) return failed(launch.code ?: ErrorCode.NOT_READY, launch.message)
@@ -146,8 +163,26 @@ class AndroidOffscreenSessionManager(
                         windowProbe.windowIdFor(lease)?.let { it != observed.windowId } == true ->
                         failed(ErrorCode.SESSION_EXPIRED, "Window detached or replaced")
                     else -> {
+                        // True-visibility poll: VD frames prove the
+                        // redirected window is rendering offscreen.
+                        val frameDeadline = System.nanoTime() +
+                            minOf(2_000L, remaining().coerceAtLeast(0)) * 1_000_000L
+                        var frames = backend?.statistics()?.consumed ?: framesBefore
+                        while (frames <= framesBefore && System.nanoTime() < frameDeadline) {
+                            Thread.sleep(50)
+                            frames = backend?.statistics()?.consumed ?: frames
+                        }
+                        OffscreenDiag.log("offscreen", "stage=frame_check app=${request.appId}" +
+                            " framesBefore=$framesBefore framesNow=$frames" +
+                            if (frames > framesBefore) " ok=true" else " ok=false (window proof only)")
                         last = OpenStatistics((System.nanoTime() - launchTime) / 1_000_000)
                         machine.ready(lease, observed.windowId, target)
+                        // Restore the user's screen: guest task goes
+                        // behind, window stays on the VD.
+                        val backgrounded = runCatching { windowProbe.backgroundGuest(lease) }.getOrDefault(false)
+                        OffscreenDiag.log("offscreen", "stage=session_ready app=${request.appId}" +
+                            " display=$target window=${observed.windowId} backgrounded=$backgrounded" +
+                            " launchToReadyMs=${last.launchToWindowReadyMillis}")
                         PortResult(requireNotNull(machine.current))
                     }
                 }
@@ -238,6 +273,8 @@ interface TargetWindowProbe {
     fun blockInput(lease: SessionLease)
     fun detachBridge(lease: SessionLease)
     fun closeTargetWindow(lease: SessionLease)
+    /** Move the guest task behind the user's task; window stays offscreen. */
+    fun backgroundGuest(lease: SessionLease): Boolean = false
 }
 
 /** Verifies target-window ownership after launch. There is intentionally no foreground fallback. */

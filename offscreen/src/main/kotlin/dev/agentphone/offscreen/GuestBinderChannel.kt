@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 private const val DESCRIPTOR = "dev.agentphone.offscreen.GuestUi"
-private const val DECLARE=1; private const val INSPECT=2; private const val WAIT=3; private const val PERFORM=4; private const val GONE=5; private const val REVOKE=6
+private const val DECLARE=1; private const val INSPECT=2; private const val WAIT=3; private const val PERFORM=4; private const val GONE=5; private const val REVOKE=6; private const val WINDOW_INFO=7
 private val rpcExecutor=Executors.newCachedThreadPool { r -> Thread(r,"guest-ui-binder-rpc").apply{isDaemon=true} }
 
 /** Small boundary around Binder operations so host failure behavior can be tested without a device. */
@@ -41,7 +41,9 @@ class GuestEndpoint(
     private val guest: GuestBridge,
     private val activeWindow: () -> String?,
     private val isLeaseValid: (SessionLease) -> Boolean,
+    private val infoProvider: () -> GuestWindowInfo? = { null },
 ) {
+    fun windowInfo(): GuestWindowInfo? = infoProvider()?.takeIf { it.declaration.lease == lease }
     private val lock=Any(); private var window: String?=null
     fun declare(d: GuestWindowDeclaration): PortResult<Unit> = synchronized(lock) {
         if(!isLeaseValid(lease)||d.lease!=lease) return PortResult(code=ErrorCode.SESSION_EXPIRED,message="Lease expired")
@@ -86,7 +88,7 @@ class GuestUiBinderService : Service() {
     }
 }
 
-private class GuestBinder(private val endpoint:()->GuestEndpoint?):Binder() {
+internal class GuestBinder(private val endpoint:()->GuestEndpoint?):Binder() {
     override fun onTransact(code:Int,data:Parcel,reply:Parcel?,flags:Int):Boolean {
         reply ?: return false
         if(code==INTERFACE_TRANSACTION){reply.writeString(DESCRIPTOR);return true}
@@ -98,6 +100,7 @@ private class GuestBinder(private val endpoint:()->GuestEndpoint?):Binder() {
             PERFORM->GuestWireCodec.encodeActionResult(e.perform(GuestWireCodec.decodeAction(bytes)))
             GONE->{val (l,id,proc)=GuestWireCodec.decodeGone(bytes);GuestWireCodec.encodeUnitResult(e.gone(l,id,proc))}
             REVOKE->GuestWireCodec.encodeUnitResult(e.revoke(GuestWireCodec.decodeLease(bytes)))
+            WINDOW_INFO->GuestWireCodec.encodeWindowInfo(e.windowInfo())
             else->return false }
         reply.writeNoException();reply.writeByteArray(out);return true
     }
@@ -119,6 +122,10 @@ class BinderGuestUiChannel internal constructor(private val transport:GuestBinde
         return try {GuestWireCodec.decodeUnitResult(rpc(lease,GONE,GuestWireCodec.encodeGone(lease,windowId,processId),1000)).also{if(it.isSuccess)synchronized(windows){windows.remove(lease)}}}catch(e:Exception){died(lease);PortResult(code=ErrorCode.TRANSPORT_DIED,message=e.message)}
     }
     override fun revoke(lease:SessionLease,timeoutMillis:Long)=unit(lease,REVOKE,GuestWireCodec.encodeLease(lease),timeoutMillis)
+    /** Valid during STARTING too: host polls this for window readiness. */
+    fun queryWindowInfo(lease:SessionLease,timeoutMillis:Long):GuestWindowInfo? =
+        try { GuestWireCodec.decodeWindowInfo(rpc(lease,WINDOW_INFO,GuestWireCodec.encodeLease(lease),timeoutMillis)) }
+        catch(e:Exception){ if(e !is TimeoutException) died(lease); null }
     override fun inspect(request:InspectRequest,timeoutMillis:Long):PortResult<TreeSnapshot> { if(!ready(request.lease))return PortResult(code=ErrorCode.SESSION_EXPIRED);if(request.windowId!=null&&synchronized(windows){windows[request.lease]!=request.windowId})return PortResult(code=ErrorCode.STALE_TREE,message="Window changed; read current tree");return try{validateTree(request.lease,request.windowId,GuestWireCodec.decodeTreeResult(rpc(request.lease,INSPECT,GuestWireCodec.encodeInspect(request),timeoutMillis,timeoutMillis)))}catch(e:TimeoutException){PortResult(code=ErrorCode.TIMEOUT,message="Binder inspect timed out")}catch(e:Exception){died(request.lease);PortResult(code=ErrorCode.TRANSPORT_DIED,message=e.message)} }
     override fun waitFor(request:WaitRequest):PortResult<TreeSnapshot> {
         if(!ready(request.lease)) return PortResult(code=ErrorCode.SESSION_EXPIRED)

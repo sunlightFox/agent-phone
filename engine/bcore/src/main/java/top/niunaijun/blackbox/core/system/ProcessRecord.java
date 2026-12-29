@@ -5,6 +5,7 @@ import android.os.Binder;
 import android.os.ConditionVariable;
 import android.os.IInterface;
 import android.os.Process;
+import android.os.SystemClock;
 
 import java.util.Arrays;
 
@@ -25,6 +26,10 @@ public class ProcessRecord extends Binder {
     public int userId;
 
     public ConditionVariable initLock = new ConditionVariable();
+    /** Server-side creation time, for uptime in death attribution. */
+    public final long startedAtElapsedMs = SystemClock.elapsedRealtime();
+    /** Set before an intentional kill so binder death is not misread as a crash. */
+    public volatile String killReason;
 
     public ProcessRecord(ApplicationInfo info, String processName) {
         this.info = info;
@@ -58,6 +63,11 @@ public class ProcessRecord extends Binder {
     }
 
     public void kill() {
+        kill(killReason != null ? killReason : "unspecified");
+    }
+
+    public void kill(String reason) {
+        if (killReason == null) killReason = reason;
         if (pid > 0) {
             try {
                 Process.killProcess(pid);

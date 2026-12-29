@@ -5,6 +5,7 @@ import dev.agentphone.engine.UnavailableKernel
 import dev.agentphone.engine.api.EngineCapabilities
 import dev.agentphone.engine.api.EngineResult
 import dev.agentphone.engine.api.InstalledPackage
+import dev.agentphone.engine.api.DisplayLease
 import dev.agentphone.engine.api.OpenMode
 import dev.agentphone.engine.api.OpenResult
 
@@ -27,8 +28,8 @@ class ReflectiveBlackBoxBridge(
     override fun install(installed: InstalledPackage): EngineResult =
         dispatch { install(installed) } ?: UnavailableKernel.register(installed)
 
-    override fun launch(appId: AppId, mode: OpenMode, displayId: Int?): OpenResult =
-        dispatch { launch(appId, mode, displayId) } ?: UnavailableKernel.openFailure(appId)
+    override fun launch(appId: AppId, mode: OpenMode, displayLease: DisplayLease?): OpenResult =
+        dispatch { launch(appId, mode, displayLease) } ?: UnavailableKernel.openFailure(appId)
 
     override fun stop(appId: AppId): EngineResult =
         dispatch { stop(appId) } ?: UnavailableKernel.close(appId)

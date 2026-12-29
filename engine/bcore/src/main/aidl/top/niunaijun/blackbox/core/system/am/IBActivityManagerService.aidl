@@ -60,4 +60,7 @@ interface IBActivityManagerService {
     String getPackageForIntentSender(in IBinder target, int userId);
     int getUidForIntentSender(in IBinder target, int userId);
     Bundle guestActivity(String packageName, int userId);
+    IBinder guestUiBinder(String packageName, int userId);
+    boolean recreateGuest(String packageName, int userId);
+    boolean moveGuestTaskToBack(String packageName, int userId);
 }

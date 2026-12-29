@@ -57,31 +57,36 @@ internal class AppServices private constructor(private val context: Context) {
             }
         },
     )
+    // Offscreen control runs in the guest process: the probe polls the
+    // guest Binder endpoint for window proof, and the session manager
+    // forwards inspect/click/input through that channel.
+    private val guestProbe = BinderWindowProbe(
+        binderProvider = { id -> MainActivity.bcoreBridgeFor(context).guestUiBinder(id) },
+        filesDir = context.filesDir,
+        sessionProvider = { sessions.currentSession() },
+        onChannel = { channel -> sessions.attachGuestUiChannel(channel) },
+        backgroundGuest = { id -> MainActivity.bcoreBridgeFor(context).moveGuestTaskToBack(id) },
+    )
     val sessions: AndroidOffscreenSessionManager = AndroidOffscreenSessionManager(
         factory = DisplayBackendFactory {
             val metrics = context.resources.displayMetrics
             VirtualDisplayBackend(context, metrics.widthPixels, metrics.heightPixels, metrics.densityDpi)
         },
         launcher = GuestLauncher(::launch),
-        windowProbe = windows,
+        windowProbe = guestProbe,
         supportsSecondaryDisplay = {
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS)
         },
     )
-    val bridge = GuestViewBridge(
-        activityProvider = { sessions.currentSession()?.lease?.let(windows::activityFor) },
-        leaseProvider = { sessions.currentSession()?.lease },
-        isLeaseValid = sessions::isLeaseValid,
-        windowIdProvider = { sessions.currentSession()?.lease?.let(windows::windowIdFor) },
-        expectedDisplay = { sessions.currentSession()?.displayId },
-    )
+    val bridge: GuestBridge = sessions
     val catalogPort = object : AppCatalogPort {
         override fun listApps(timeoutMillis: Long) = PortResult(
             catalog.store.snapshot().entries.map { it.appId }.filterNot { it == BuiltInAppIds.DSH })
     }
 
     init {
-        windows.onDetach = bridge::detach
+        OffscreenDiag.init(context.filesDir)
+        windows.onDetach = { }
         GuestWindowHooks.onGuestResumed = { id, activity, display ->
             val epoch = activity.intent.getLongExtra(GuestWindowHooks.EXTRA_LEASE_EPOCH, 0)
             if (epoch <= 0) {
@@ -93,7 +98,6 @@ internal class AppServices private constructor(private val context: Context) {
         GuestWindowHooks.onGuestDestroyed = { id, activity, _ ->
             manualWindows.computeIfPresent(id) { _, ref -> ref.takeUnless { it.get() === activity } }
             windows.unregister(activity)?.let { lease ->
-                bridge.detach(lease)
                 catalog.installExecutor.execute {
                     if (windows.activityFor(lease) == null) sessions.onTransportDied(lease)
                 }
@@ -109,7 +113,7 @@ internal class AppServices private constructor(private val context: Context) {
     private fun launch(id: AppId, lease: SessionLease, displayId: Int): PortResult<Unit> {
         if (manualWindows[id]?.get() != null) return PortResult(code = ErrorCode.USER_ACTIVE, message = "手动窗口正在使用")
         if (sessions.currentSession()?.lease != lease) return PortResult(code = ErrorCode.SESSION_EXPIRED)
-        return when (val result = router.openAgent(id, displayId, lease.epoch)) {
+        return when (val result = router.openAgent(id, displayId, lease.epoch, lease.sessionId.value)) {
             is LaunchResult.Accepted -> PortResult(Unit)
             is LaunchResult.NotReady -> PortResult(code = ErrorCode.NOT_READY, message = result.reason)
             is LaunchResult.Unsupported -> PortResult(code = ErrorCode.UNSUPPORTED_SEMANTICS, message = result.reason)
