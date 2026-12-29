@@ -44,11 +44,19 @@ import top.niunaijun.blackbox.utils.provider.ProviderCall;
 
 public class BProcessManagerService implements ISystemService {
     public static final String TAG = "BProcessManager";
+    /** Stable bcore launch result for an open same-cause crash circuit. */
+    public static final int START_RESULT_GUEST_CRASHED = -1001;
 
     public static BProcessManagerService sBProcessManagerService = new BProcessManagerService();
     private final Map<Integer, Map<String, ProcessRecord>> mProcessMap = new HashMap<>();
     private final List<ProcessRecord> mPidsSelfLocked = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final Object mProcessLock = new Object();
+    private final GuestCrashCircuitBreaker mCrashCircuit = new GuestCrashCircuitBreaker();
+    private final CrashFuse crashFuse = new CrashFuse(SystemClock::elapsedRealtime);
+    private final ThreadLocal<Boolean> automaticRestart = new ThreadLocal<>();
+    // pkg -> elapsedRealtime until which a CrashFuse block was last reported,
+    // so ActivityStack can map a fuse rejection to guest_crashed as well.
+    private final Map<String, Long> crashFuseBlockedUntil = new HashMap<>();
 
     public static BProcessManagerService get() {
         return sBProcessManagerService;
@@ -60,9 +68,16 @@ public class BProcessManagerService implements ISystemService {
 
     public ProcessRecord startProcessLocked(String packageName, String processName, int userId,
             int bpid, int callingPid, java.util.function.Consumer<ProcessRecord> onCreated) {
+        CrashFuse.Key fuseKey = new CrashFuse.Key(packageName, processName, userId);
+        // restartAppProcess is an explicit automatic callback. Direct AMS
+        // starts have no origin bit, so they receive the manual one-shot probe
+        // semantics and cannot be silently trapped behind a stale cooldown.
+        boolean manualAttempt = !Boolean.TRUE.equals(automaticRestart.get());
         ApplicationInfo info = BPackageManagerService.get().getApplicationInfo(packageName, 0, userId);
-        if (info == null)
+        if (info == null) {
+            crashFuse.onStartFailure(fuseKey);
             return null;
+        }
         ProcessRecord app;
         int buid = BUserHandle.getUid(userId, BPackageManagerService.get().getAppId(packageName));
         synchronized (mProcessLock) {
@@ -91,6 +106,34 @@ public class BProcessManagerService implements ISystemService {
                         + (!initialized ? "init_timeout" : !binderAlive ? "binder_dead" : "slot_mismatch")
                         + " requestedBpid=" + bpid);
                 stopIfCurrent(existing, "reuse_rejected");
+            }
+            // Check only after the live-record reuse path. A half-open probe
+            // can already be healthy while a second launch request arrives.
+            GuestCrashCircuitBreaker.Snapshot circuit = mCrashCircuit.getSnapshot(
+                    packageName, SystemClock.elapsedRealtime());
+            if (circuit.blocked) {
+                EngineDiag.log("process", "stage=guest_crashed pkg=" + packageName
+                        + " count=" + circuit.count + " windowMs=" + circuit.windowMs
+                        + " lastSignature=" + circuit.lastSignature);
+                return null;
+            }
+            CrashFuse.Gate gate = crashFuse.beforeStart(fuseKey, manualAttempt);
+            if (!gate.allowed) {
+                crashFuseBlockedUntil.put(packageName,
+                        SystemClock.elapsedRealtime() + Math.max(1L, gate.cooldownRemainingMs));
+                EngineDiag.log("process", "stage=guest_crashed pkg=" + packageName
+                        + " process=" + processName + " reason=crash_fuse_open"
+                        + " cooldownRemainingMs=" + gate.cooldownRemainingMs);
+                EngineDiag.log("process", "stage=crash_fuse_open pkg=" + packageName
+                        + " process=" + processName + " userId=" + userId
+                        + " failures=" + gate.failures + " cooldownRemainingMs="
+                        + gate.cooldownRemainingMs + " reason=" + gate.reason);
+                return null;
+            }
+            if (gate.probe) {
+                EngineDiag.log("process", "stage=crash_fuse_probe pkg=" + packageName
+                        + " process=" + processName + " userId=" + userId
+                        + " manual=" + manualAttempt + " failures=" + gate.failures);
             }
             boolean orphanReattach = false;
             if (bpid == -1) {
@@ -135,6 +178,10 @@ public class BProcessManagerService implements ISystemService {
                     mPidsSelfLocked.remove(app);
                     if (bProcess.isEmpty()) mProcessMap.remove(buid);
                     app.kill(orphanReattach ? "orphan_reattach_failed" : "init_failed");
+                    // No binder callback is guaranteed for a provider/startup
+                    // failure. Attribute this failed attempt to the same
+                    // short-lived budget so it cannot spin forever.
+                    crashFuse.onStartFailure(fuseKey);
                 }
             }
         }
@@ -243,8 +290,43 @@ public class BProcessManagerService implements ISystemService {
             if (app == null) {
                 String stubProcessName = getProcessName(BlackBoxCore.getContext(), callingPid);
                 int bpid = parseBPid(stubProcessName);
-                startProcessLocked(packageName, processName, userId, bpid, callingPid);
+                automaticRestart.set(Boolean.TRUE);
+                try {
+                    startProcessLocked(packageName, processName, userId, bpid, callingPid);
+                } finally {
+                    automaticRestart.remove();
+                }
             }
+        }
+    }
+
+    /** Records the guest's uncaught-exception report and logs circuit state. */
+    public void recordGuestCrash(ProcessRecord record, String signature) {
+        if (record == null) return;
+        GuestCrashCircuitBreaker.Snapshot snapshot = mCrashCircuit.recordCrash(
+                record.getPackageName(), signature, SystemClock.elapsedRealtime());
+        EngineDiag.log("process", "stage=crash_circuit pkg=" + record.getPackageName()
+                + " process=" + record.processName + " count=" + snapshot.count
+                + " threshold=" + GuestCrashCircuitBreaker.DEFAULT_THRESHOLD
+                + " windowMs=" + snapshot.windowMs + " blocked=" + snapshot.blocked
+                + " lastSignature=" + snapshot.lastSignature);
+    }
+
+    public boolean isGuestCrashCircuitOpen(String packageName) {
+        if (mCrashCircuit.getSnapshot(packageName, SystemClock.elapsedRealtime()).blocked) {
+            return true;
+        }
+        Long until;
+        synchronized (mProcessLock) {
+            until = crashFuseBlockedUntil.get(packageName);
+        }
+        return until != null && SystemClock.elapsedRealtime() < until;
+    }
+
+    public void resetGuestCrashCircuitForManualLaunch(String packageName) {
+        if (packageName != null && mCrashCircuit.reset(packageName)) {
+            EngineDiag.log("process", "stage=crash_circuit_reset pkg=" + packageName
+                    + " reason=manual_launch");
         }
     }
 
@@ -327,8 +409,18 @@ public class BProcessManagerService implements ISystemService {
 
     public void onProcessDie(ProcessRecord record) {
         synchronized (mProcessLock) {
-            // A late death notification may arrive after a replacement was bound.
+            // A late binder callback after an intentional stop must not add a
+            // second death to the fuse budget.
             if (!mPidsSelfLocked.remove(record)) return;
+            CrashFuse.Gate fuseState = crashFuse.onDeath(
+                    new CrashFuse.Key(record.getPackageName(), record.processName, record.userId),
+                    SystemClock.elapsedRealtime() - record.startedAtElapsedMs,
+                    record.killReason);
+            EngineDiag.log("process", "stage=crash_fuse_record pkg=" + record.getPackageName()
+                    + " process=" + record.processName + " userId=" + record.userId
+                    + " failures=" + fuseState.failures + " state=" + fuseState.reason
+                    + " cooldownRemainingMs=" + fuseState.cooldownRemainingMs);
+            // A late death notification may arrive after a replacement was bound.
             Map<String, ProcessRecord> process = mProcessMap.get(record.buid);
             if (process == null || process.get(record.processName) != record) return;
             process.remove(record.processName);
@@ -461,35 +553,7 @@ public class BProcessManagerService implements ISystemService {
      * Delayed because the exit record may not be visible at binder death.
      */
     private void logExitReasonLater(ProcessRecord record) {
-        if (Build.VERSION.SDK_INT < 30 || record.pid <= 0) return;
-        final int pid = record.pid;
-        final String pkg = record.getPackageName();
-        final String process = record.processName;
-        new Handler(Looper.getMainLooper()).postDelayed(() -> {
-            try {
-                ActivityManager manager = (ActivityManager) BlackBoxCore.getContext()
-                        .getSystemService(Context.ACTIVITY_SERVICE);
-                List<android.app.ApplicationExitInfo> exits =
-                        manager.getHistoricalProcessExitReasons(
-                                BlackBoxCore.getHostPkg(), pid, 1);
-                if (exits == null || exits.isEmpty()) {
-                    EngineDiag.log("process", "stage=exit_reason pkg=" + pkg
-                            + " process=" + process + " pid=" + pid + " reason=unavailable");
-                    return;
-                }
-                android.app.ApplicationExitInfo exit = exits.get(0);
-                EngineDiag.log("process", "stage=exit_reason pkg=" + pkg
-                        + " process=" + process + " pid=" + pid
-                        + " reason=" + exitReasonLabel(exit.getReason())
-                        + " status=" + exit.getStatus()
-                        + " importance=" + exit.getImportance()
-                        + " pssKb=" + exit.getPss()
-                        + " description=" + exit.getDescription());
-            } catch (Throwable error) {
-                EngineDiag.log("process", "stage=exit_reason_failed pkg=" + pkg
-                        + " process=" + process + " pid=" + pid, error);
-            }
-        }, 1500);
+        GuestNativeCrashDiagnostics.logExitLater(record);
     }
 
     // ApplicationExitInfo reason constants (API 30), spelled out so this

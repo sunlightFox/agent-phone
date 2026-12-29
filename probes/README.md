@@ -54,6 +54,17 @@ OAID/Android ID/package visibility/permission state, item by item) with
 python3 probes/signal/signal_probe.py probes/signal/example_synthetic.jsonl --text
 ```
 
+On a device, use the existing DSH MCP session's `network_risk_diagnostics`
+tool with the installed app id. It writes
+`<app-private-files>/diagnostics/network-risk/<pair_id>/signal-diff.json`,
+`signal-diff.md`, `signal-observations.jsonl`, a bounded `guest-logcat.txt`,
+and `private-directory-inventory.json`. Supply comma-separated observed
+public HTTPS origins in `domains` when current app evidence provides them.
+There is no built-in per-app origin list; without `domains`, reachability stays unmeasured.
+Login and account API paths are never guessed. The tool reports network
+reachability separately from service-side risk control and always returns
+`claim=NOT_CLAIMED`.
+
 Compare network JSONL observations with
 
 ```sh

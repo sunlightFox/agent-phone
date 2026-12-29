@@ -41,6 +41,7 @@ android {
 
 dependencies {
     implementation("androidx.core:core:1.13.1")
+    testImplementation(libs.junit)
     // Match the app's cached transitive artifacts for standalone library/test builds.
     constraints {
         implementation("androidx.annotation:annotation:1.8.1")

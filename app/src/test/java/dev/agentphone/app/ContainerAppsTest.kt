@@ -32,6 +32,7 @@ class ContainerAppsTest {
     private var closeCount = 0
     private var windows = 0
     private var window: SessionInfo? = null
+    private var sessionExpired = false
     private var allowWindow = false
     private var lastRequest: InstallRequest? = null
     private val engine = object : ManagedEngine {
@@ -90,6 +91,7 @@ class ContainerAppsTest {
             return PortResult(Unit)
         }
         override fun status(lease: SessionLease, timeoutMillis: Long): PortResult<SessionInfo> {
+            if (sessionExpired) return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "guest process exited")
             val current = window?.takeIf { it.lease == lease }
                 ?: return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "Lease expired")
             return PortResult(current)
@@ -147,6 +149,20 @@ class ContainerAppsTest {
         assertEquals("stopped", apps.stop(id, 5000).value?.status)
         assertEquals(2, closeCount)
         assertEquals(SessionState.CLOSED, window?.state)
+    }
+
+    @Test fun appsListKeepsInstallReadinessSeparateFromDeadSessionProcess() {
+        ready(CatalogRecord(id, "示例", IconSource.PackageIcon(pkg), 4, BootstrapSource.HOST_REFERENCE,
+            packageName = pkg, versionName = "1.0", versionCode = 10))
+        accepted = true
+        allowWindow = true
+        assertEquals(SessionState.READY, apps.open(id, null, 5000).value?.state)
+
+        sessionExpired = true
+        val app = requireNotNull(apps.list(1_000).value).single { it.appId == id }
+        assertTrue(app.ready)
+        assertEquals("CLOSED", app.sessionState)
+        assertEquals(false, app.sessionProcessAlive)
     }
 
     @Test fun failedEngineOrMissingReadbackCannotPublishReady() {

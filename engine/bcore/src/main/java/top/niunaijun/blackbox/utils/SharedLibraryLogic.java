@@ -5,6 +5,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.io.File;
 
 /**
  * guest 共享库注入纯逻辑（集成修复，vc33 美团 NoClassDefFound
@@ -125,6 +126,43 @@ public final class SharedLibraryLogic {
             }
         }
         return new ArrayList<>(out);
+    }
+
+    /**
+     * Native search directories that must accompany shared-library dex paths.
+     * Android's PathClassLoader does not reliably add native directories when
+     * an APK is appended with addDexPath.  Keep the calculation pure so the
+     * bind-time reflection can be tested without an Android runtime.
+     */
+    public static List<String> nativeLibraryPaths(String nativeLibraryDir,
+            String[] sharedLibraryFiles, String abi, Exists exists) {
+        Set<String> out = new LinkedHashSet<>();
+        addNativePath(out, nativeLibraryDir, exists);
+        if (sharedLibraryFiles == null || abi == null || abi.trim().isEmpty()) {
+            return new ArrayList<>(out);
+        }
+        String normalizedAbi = abi.trim();
+        for (String shared : sharedLibraryFiles) {
+            if (shared == null || shared.trim().isEmpty()) continue;
+            String path = shared.trim();
+            String lower = path.toLowerCase(java.util.Locale.ROOT);
+            if (!lower.endsWith(".apk")) continue;
+            File apk = new File(path);
+            File parent = apk.getParentFile();
+            if (parent == null) continue;
+            // Extracted APKs use the install-directory lib layout. Keep the
+            // APK itself as a last candidate for zip-backed native elements.
+            addNativePath(out, new File(parent, "lib/" + normalizedAbi).getPath(), exists);
+            addNativePath(out, new File(parent, normalizedAbi).getPath(), exists);
+            addNativePath(out, path, exists);
+        }
+        return new ArrayList<>(out);
+    }
+
+    private static void addNativePath(Set<String> out, String path, Exists exists) {
+        if (path == null || path.trim().isEmpty()) return;
+        String normalized = path.trim();
+        if (exists == null || exists.exists(normalized)) out.add(normalized);
     }
 
     /**

@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Environment
+import android.os.SystemClock
+import android.view.ViewTreeObserver
 import dev.agentphone.bridge.*
 import dev.agentphone.catalog.*
 import dev.agentphone.contracts.*
@@ -14,6 +16,13 @@ import dev.agentphone.offscreen.*
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+
+internal object ManualOpenTimingStats {
+    fun elapsedMs(startNs: Long?, endNs: Long?): Long? =
+        if (startNs == null || endNs == null) null
+        else TimeUnit.NANOSECONDS.toMillis((endNs - startNs).coerceAtLeast(0))
+}
 
 internal class AppServices private constructor(private val context: Context) {
     companion object {
@@ -26,6 +35,10 @@ internal class AppServices private constructor(private val context: Context) {
     private val windows = ActivityWindowRegistry()
     internal val windowRegistry: ActivityWindowRegistry get() = windows
     private val manualWindows = ConcurrentHashMap<AppId, java.lang.ref.WeakReference<android.app.Activity>>()
+    private data class ManualLaunchTiming(val routeEnteredNs: Long) {
+        @Volatile var acceptedNs: Long? = null
+    }
+    private val manualLaunchTimings = ConcurrentHashMap<AppId, ManualLaunchTiming>()
     private val router = AndroidDesktopEntryRouter(
         findRecord = catalog.store::record,
         findState = catalog.store::state,
@@ -98,12 +111,14 @@ internal class AppServices private constructor(private val context: Context) {
             val epoch = activity.intent.getLongExtra(GuestWindowHooks.EXTRA_LEASE_EPOCH, 0)
             if (epoch <= 0) {
                 manualWindows[id] = java.lang.ref.WeakReference(activity)
+                recordManualGuestResume(id, activity)
             } else if (display <= 0 || windows.registerForCurrentSession(id, activity, epoch) == null) {
                 activity.finish()
             }
         }
         GuestWindowHooks.onGuestDestroyed = { id, activity, _ ->
             manualWindows.computeIfPresent(id) { _, ref -> ref.takeUnless { it.get() === activity } }
+            manualLaunchTimings.remove(id)
             windows.unregister(activity)?.let { lease ->
                 catalog.installExecutor.execute {
                     if (windows.activityFor(lease) == null) sessions.onTransportDied(lease)
@@ -113,8 +128,52 @@ internal class AppServices private constructor(private val context: Context) {
     }
 
     fun manualLaunch(request: LaunchRequest): LaunchResult {
+        val timing = ManualLaunchTiming(SystemClock.elapsedRealtimeNanos())
+        manualLaunchTimings[request.appId] = timing
+        OffscreenDiag.log("app", "stage=manual_open_start app=${request.appId} clickTimestamp=unknown routeEntryUptimeMs=${SystemClock.elapsedRealtime()}")
         sessions.userTookOver(request.appId)
-        return router.route(request)
+        val result = router.route(request)
+        if (result is LaunchResult.Accepted) {
+            val acceptedNs = SystemClock.elapsedRealtimeNanos()
+            timing.acceptedNs = acceptedNs
+            OffscreenDiag.log("app", "stage=manual_open_accepted app=${request.appId} path=${result.path}" +
+                " clickToAcceptedMs=unknown routeEntryToAcceptedMs=${ManualOpenTimingStats.elapsedMs(timing.routeEnteredNs, acceptedNs)}")
+        } else {
+            manualLaunchTimings.remove(request.appId, timing)
+            OffscreenDiag.log("app", "stage=manual_open_accepted app=${request.appId} accepted=false result=${result.javaClass.simpleName} clickToAcceptedMs=unknown")
+        }
+        return result
+    }
+
+    private fun recordManualGuestResume(appId: AppId, activity: android.app.Activity) {
+        val timing = manualLaunchTimings[appId]
+        val resumedNs = SystemClock.elapsedRealtimeNanos()
+        val acceptedNs = timing?.acceptedNs
+        OffscreenDiag.log("app", "stage=manual_guest_resumed app=${appId}" +
+            " clickToResumeMs=unknown routeEntryToResumeMs=${ManualOpenTimingStats.elapsedMs(timing?.routeEnteredNs, resumedNs) ?: "unknown"}" +
+            " acceptedToResumeMs=${ManualOpenTimingStats.elapsedMs(acceptedNs, resumedNs) ?: "unknown"}")
+        val decor = activity.window?.decorView ?: run {
+            OffscreenDiag.log("app", "stage=manual_first_predraw app=${appId} clickToFirstDrawMs=unknown routeEntryToFirstDrawMs=unknown reason=decor_unavailable")
+            if (timing != null) manualLaunchTimings.remove(appId, timing)
+            return
+        }
+        val observer = decor.viewTreeObserver
+        if (!observer.isAlive) {
+            OffscreenDiag.log("app", "stage=manual_first_predraw app=${appId} clickToFirstDrawMs=unknown routeEntryToFirstDrawMs=unknown reason=observer_unavailable")
+            if (timing != null) manualLaunchTimings.remove(appId, timing)
+            return
+        }
+        lateinit var listener: ViewTreeObserver.OnPreDrawListener
+        listener = ViewTreeObserver.OnPreDrawListener {
+            val firstDrawNs = SystemClock.elapsedRealtimeNanos()
+            runCatching { decor.viewTreeObserver.removeOnPreDrawListener(listener) }
+            OffscreenDiag.log("app", "stage=manual_first_predraw app=${appId}" +
+                " clickToFirstDrawMs=unknown routeEntryToFirstDrawMs=${ManualOpenTimingStats.elapsedMs(timing?.routeEnteredNs, firstDrawNs) ?: "unknown"}" +
+                " acceptedToFirstDrawMs=${ManualOpenTimingStats.elapsedMs(acceptedNs, firstDrawNs) ?: "unknown"}")
+            if (timing != null) manualLaunchTimings.remove(appId, timing)
+            true
+        }
+        observer.addOnPreDrawListener(listener)
     }
 
     private fun launch(id: AppId, lease: SessionLease, displayId: Int): PortResult<Unit> {

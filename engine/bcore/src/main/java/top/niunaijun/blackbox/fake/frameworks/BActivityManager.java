@@ -84,6 +84,18 @@ public class BActivityManager extends BlackManager<IBActivityManagerService> {
         }
     }
 
+    /** Reports an uncaught guest crash to the container process supervisor. */
+    public void reportGuestCrash(String signature) {
+        try {
+            IBActivityManagerService service = getService();
+            if (service != null) service.reportGuestCrash(signature);
+        } catch (RemoteException e) {
+            Slog.w(TAG, "Unable to report guest crash", e);
+        } catch (Throwable error) {
+            Slog.w(TAG, "Unable to report guest crash", error);
+        }
+    }
+
     public void startActivity(Intent intent, int userId) {
         int retryCount = 0;
         final int maxRetries = 3;

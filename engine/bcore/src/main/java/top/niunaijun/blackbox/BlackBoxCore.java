@@ -31,6 +31,7 @@ import top.niunaijun.blackbox.core.GmsCore;
 import top.niunaijun.blackbox.core.HiddenApiCompat;
 import top.niunaijun.blackbox.core.env.BEnvironment;
 import top.niunaijun.blackbox.core.system.ServiceManager;
+import top.niunaijun.blackbox.core.system.BProcessManagerService;
 import top.niunaijun.blackbox.core.system.user.BUserInfo;
 import top.niunaijun.blackbox.entity.pm.InstallOption;
 import top.niunaijun.blackbox.entity.pm.InstallResult;
@@ -316,7 +317,7 @@ public class BlackBoxCore extends ClientConfiguration {
         return launchApkStage(packageName, userId, displayId).startsWith("ok");
     }
 
-    /** Stage-coded launch: ok / no_launch_intent / bad_display / ams_<code>. */
+    /** Stage-coded launch: ok / no_launch_intent / bad_display / guest_crashed / ams_<code>. */
     public String launchApkStage(String packageName, int userId, Integer displayId) {
         EngineDiag.log("launch", "pkg=" + packageName + " display=" + displayId
                 + " installed=" + getBPackageManager().isInstalled(packageName, userId));
@@ -334,6 +335,11 @@ public class BlackBoxCore extends ClientConfiguration {
                 ? android.view.Display.DEFAULT_DISPLAY : displayId);
         int code = getBActivityManager().startActivityAms(
                 userId, target, null, null, null, -1, 0, options);
+        if (code == BProcessManagerService.START_RESULT_GUEST_CRASHED) {
+            EngineDiag.log("launch", "stage=guest_crashed pkg=" + packageName
+                    + " component=" + target.getComponent().flattenToShortString());
+            return "guest_crashed";
+        }
         EngineDiag.log("launch", "stage=ams code=" + code + " pkg=" + packageName
                 + " component=" + target.getComponent().flattenToShortString());
         return code == 0 ? "ok" : "ams_" + code;

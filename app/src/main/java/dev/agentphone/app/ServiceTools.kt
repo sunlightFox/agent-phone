@@ -35,3 +35,21 @@ internal fun ToolRegistry.registerProbeTool(collect: (String?) -> Map<String, An
         ToolResult(collect(call.arguments["host"] as? String))
     }
 }
+
+/** Collects a paired native/guest signal diff and bounded diagnostics bundle. */
+internal fun ToolRegistry.registerNetworkRiskDiagnosticsTool(
+    collect: (String, String?, String?) -> Map<String, Any?>,
+) {
+    register(ToolDescriptor(
+        "network_risk_diagnostics", version,
+        "在宿主与 guest 进程分别读取真实环境信号，写入 JSONL diff、受限 guest logcat 与私有目录清单。不会伪造或修改信号。domains 为可选的逗号分隔公开 HTTPS origin（无内置默认域名，不传则不测可达性）。",
+        JsonSchema(JsonType.OBJECT, mapOf("appId" to string, "domains" to string, "pairId" to string), setOf("appId")),
+        SideEffect.SESSION_CONTROL,
+    )) { call ->
+        ToolResult(collect(
+            call.arguments["appId"] as? String ?: throw IllegalArgumentException("appId is required"),
+            call.arguments["domains"] as? String,
+            call.arguments["pairId"] as? String,
+        ))
+    }
+}

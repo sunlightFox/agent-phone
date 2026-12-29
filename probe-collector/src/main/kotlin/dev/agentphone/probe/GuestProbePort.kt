@@ -8,6 +8,11 @@ interface GuestProbePort {
     fun newLaunchTimer(clock: MonotonicClock, dispatch: LaunchPort): LaunchTimer = LaunchTimer(clock, dispatch)
     fun frameSnapshot(): Map<String, Any?>
     fun networkSnapshot(): Map<String, Any?>
+    /** Read-only signal snapshot from inside the guest process. */
+    fun signalSnapshot(endpointUrls: List<String>): Map<String, Any?> = mapOf(
+        "api_unavailable" to listOf("guest_signal_snapshot_not_wired"),
+        "network_probe_results" to emptyList<Map<String, Any?>>(),
+    )
     /** Implement inside the guest process to time its own resolver/socket path.
      * The default keeps older engine adapters source-compatible and explicit. */
     fun networkProbe(endpointUrl: String): Map<String, Any?> = networkSnapshot() + mapOf(
@@ -27,6 +32,9 @@ object UnavailableGuestProbePort : GuestProbePort {
     override fun launchCallbacks() = unavailable() + mapOf("dispatch_ms" to null, "first_frame_ms" to null, "interactive_ms" to null)
     override fun frameSnapshot() = unavailable() + mapOf("frames_total" to null, "frames_late" to null, "frame_scope" to null)
     override fun networkSnapshot() = unavailable()
+    override fun signalSnapshot(endpointUrls: List<String>) = unavailable() + mapOf(
+        "network_probe_results" to emptyList<Map<String, Any?>>(),
+    )
     override fun networkProbe(endpointUrl: String) = unavailable() + mapOf(
         "dns_answers" to null, "dns_servers" to null, "network_type" to null, "transports" to null,
         "private_dns_mode" to null, "private_dns_hostname" to null, "proxy" to null,

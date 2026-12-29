@@ -311,6 +311,7 @@ class ProbeCoreTest {
         assertEquals(null, UnavailableGuestProbePort.launchCallbacks()["first_frame_ms"])
         assertEquals(null, UnavailableGuestProbePort.frameSnapshot()["frames_total"])
         assertEquals(listOf("guest_kernel_not_wired"), UnavailableGuestProbePort.networkSnapshot()["api_unavailable"])
+        assertEquals(listOf("guest_kernel_not_wired"), UnavailableGuestProbePort.signalSnapshot(emptyList())["api_unavailable"])
         val guestNetwork = UnavailableGuestProbePort.networkProbe("https://probe.example/echo")
         assertNull(guestNetwork["dns_ms"])
         assertNull(guestNetwork["https_ttfb_ms"])
@@ -333,6 +334,11 @@ class ProbeCoreTest {
             ProbeTools.collect(collector, mapOf("kind" to "invented", "appId" to "reader", "pairId" to "p1", "side" to "native"))
             fail("invalid kind must be rejected")
         } catch (_: IllegalArgumentException) { }
+        ProbeTools.collect(collector, mapOf(
+            "kind" to "signals", "appId" to "reader", "pairId" to "p2", "side" to "native",
+            "signalEndpointUrls" to "https://www.example.com/, https://api.example.com/",
+        ))
+        assertEquals(listOf("https://www.example.com/", "https://api.example.com/"), captured?.signalEndpointUrls)
         try {
             ProbeTools.collect(collector, mapOf("kind" to "cold_launch", "appId" to "reader", "pairId" to "p1", "side" to "native", "extra" to true))
             fail("unknown parameters must be rejected")

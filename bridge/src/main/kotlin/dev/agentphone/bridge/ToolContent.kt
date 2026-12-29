@@ -3,6 +3,16 @@ package dev.agentphone.bridge
 internal fun sessionMap(info: SessionInfo) = mapOf(
     "sessionId" to info.lease.sessionId.value, "epoch" to info.lease.epoch, "appId" to info.appId.value,
     "state" to info.state.name, "windowId" to info.windowId, "displayId" to info.displayId,
+    "processAlive" to when (info.state) {
+        SessionState.READY -> true
+        SessionState.CLOSED, SessionState.FAILED -> false
+        else -> null
+    },
+    "processEvidence" to when (info.state) {
+        SessionState.READY -> "guest_window_status"
+        SessionState.CLOSED, SessionState.FAILED -> "session_terminal"
+        else -> null
+    },
 )
 internal fun nodeMap(node: UiNode) = mapOf(
     "handle" to node.handle, "parentHandle" to node.parentHandle, "role" to node.role.name,
@@ -20,7 +30,8 @@ internal fun snapshotMap(tree: TreeSnapshot) = mapOf(
 )
 internal fun appMap(app: ContainerApp) = mapOf(
     "appId" to app.appId.value, "displayName" to app.displayName, "packageName" to app.packageName,
-    "ready" to app.ready, "source" to app.source, "versionName" to app.versionName,
+    "ready" to app.ready, "installReady" to app.ready, "sessionState" to app.sessionState,
+    "sessionProcessAlive" to app.sessionProcessAlive, "source" to app.source, "versionName" to app.versionName,
     "versionCode" to app.versionCode, "state" to app.state, "isSelf" to app.isSelf,
     "errorCode" to app.errorCode, "errorMessage" to app.errorMessage,
 )

@@ -56,6 +56,15 @@ internal object AndroidDshSessions {
             catalog = apps, browser = ContainerChrome(apps, sessions), appManager = apps,
         )
         registry.registerProbeTool(AndroidProbeCollector(context, services.sessions::statistics)::collect)
+        registry.registerNetworkRiskDiagnosticsTool(
+            NetworkRiskDiagnostics(
+                context = context,
+                recordProvider = catalog.store::record,
+                guestSnapshot = { appId, endpoints ->
+                    MainActivity.bcoreBridgeFor(context).guestSignalSnapshot(appId, endpoints)
+                },
+            )::collect,
+        )
         registry.registerFsTools(context.filesDir)
         return DshSessionManager(
             prepare = catalog.dshRuntime::prepare,

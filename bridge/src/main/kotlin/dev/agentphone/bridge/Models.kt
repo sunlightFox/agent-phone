@@ -171,6 +171,13 @@ data class GuestWindowInfo(
     val appliedDisplayId: Int,
     val decorDisplayId: Int,
     val attached: Boolean,
+    val activityClass: String = "",
+    val decorWidth: Int = 0,
+    val decorHeight: Int = 0,
+    val treeNodeCount: Int = 0,
+    val visibleChainNodeCount: Int = 0,
+    val contentPresent: Boolean = false,
+    val contentNodeCount: Int = 0,
 )
 
 fun interface GuestUiChannelDeathListener {
@@ -203,6 +210,10 @@ data class ContainerApp(
     val isSelf: Boolean = false,
     val errorCode: String? = null,
     val errorMessage: String? = null,
+    /** Current offscreen session state. ready continues to mean installation/catalog readiness. */
+    val sessionState: String? = null,
+    /** True/false only when the active session status proves a live/dead endpoint. Null means unverified. */
+    val sessionProcessAlive: Boolean? = null,
 )
 
 enum class InstallSource { AUTO, HOST_REFERENCE, YINGYONGBAO, CHROME, APK_PATH }

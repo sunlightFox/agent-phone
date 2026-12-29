@@ -6,6 +6,8 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.Future
+import java.util.concurrent.TimeoutException
 
 /** Small platform-free ownership state machine, shared by production and JVM tests. */
 class LeaseStateMachine {
@@ -67,6 +69,54 @@ class LeaseStateMachine {
     }
 }
 
+/** Idle expiration is deliberately long and has a grace window for delayed tool calls. */
+data class LeaseTtlPolicy(val idleMillis: Long = 10 * 60_000L, val graceMillis: Long = 60_000L) {
+    init { require(idleMillis > 0 && graceMillis >= 0) }
+}
+
+enum class LeaseTtlState { ACTIVE, GRACE, EXPIRED }
+
+/** Pure activity/TTL policy, with an injectable monotonic clock for deterministic tests. */
+class LeaseActivityTracker(
+    private val policy: LeaseTtlPolicy = LeaseTtlPolicy(),
+    private val nowNanos: () -> Long = System::nanoTime,
+) {
+    private var lease: SessionLease? = null
+    private var lastActivityNanos = 0L
+
+    @Synchronized fun start(activeLease: SessionLease) {
+        lease = activeLease
+        lastActivityNanos = nowNanos()
+    }
+
+    /** Activity in the grace interval is accepted and renews the lease. */
+    @Synchronized fun renew(activeLease: SessionLease): LeaseTtlState {
+        if (lease != activeLease) return LeaseTtlState.EXPIRED
+        val idle = (nowNanos() - lastActivityNanos).coerceAtLeast(0)
+        val ttl = TimeUnit.MILLISECONDS.toNanos(policy.idleMillis)
+        val grace = TimeUnit.MILLISECONDS.toNanos(policy.graceMillis)
+        if (idle > ttl + grace) return LeaseTtlState.EXPIRED
+        val state = if (idle > ttl) LeaseTtlState.GRACE else LeaseTtlState.ACTIVE
+        lastActivityNanos = nowNanos()
+        return state
+    }
+
+    @Synchronized fun check(activeLease: SessionLease): LeaseTtlState {
+        if (lease != activeLease) return LeaseTtlState.EXPIRED
+        val idle = (nowNanos() - lastActivityNanos).coerceAtLeast(0)
+        return when {
+            idle > TimeUnit.MILLISECONDS.toNanos(policy.idleMillis + policy.graceMillis) -> LeaseTtlState.EXPIRED
+            idle > TimeUnit.MILLISECONDS.toNanos(policy.idleMillis) -> LeaseTtlState.GRACE
+            else -> LeaseTtlState.ACTIVE
+        }
+    }
+}
+
+object BinderReconnectPolicy {
+    const val MAX_ATTEMPTS = 5
+    fun delayMillis(attempt: Int): Long = (250L shl (attempt - 1).coerceIn(0, 3)).coerceAtMost(2_000L)
+}
+
 fun interface DisplayBackendFactory { fun create(): DisplayBackend }
 fun interface GuestLaunchIntentProvider { fun intentFor(appId: AppId): android.content.Intent? }
 
@@ -104,56 +154,131 @@ class AndroidOffscreenSessionManager(
     private val launcher: GuestLauncher,
     private val windowProbe: TargetWindowProbe,
     private val supportsSecondaryDisplay: () -> Boolean = { true },
+    private val leaseActivity: LeaseActivityTracker = LeaseActivityTracker(),
 ) : OffscreenSessionManager, GuestBridge {
     private val machine = LeaseStateMachine()
     private var backend: DisplayBackend? = null
     @Volatile private var guestChannel: GuestUiChannel? = null
     private val lock = Any()
-    private var last = OpenStatistics()
+    @Volatile private var last = OpenStatistics()
+    private val cleanupExecutor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "offscreen-session-cleanup").apply { isDaemon = true }
+    }
+    @Volatile private var cleanupFuture: Future<String?>? = null
+    private val recoveryExecutor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "offscreen-binder-recovery").apply { isDaemon = true }
+    }
+    private val recoveryPending = java.util.concurrent.ConcurrentHashMap.newKeySet<SessionLease>()
+    private val loggedGraceLeases = java.util.concurrent.ConcurrentHashMap.newKeySet<SessionLease>()
+    private val lastHeartbeatLogNanos = java.util.concurrent.ConcurrentHashMap<SessionLease, Long>()
     private val takeoverMonitorExecutor = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "offscreen-takeover-monitor").apply { isDaemon = true }
+    }
+    private val migrationExecutor = Executors.newSingleThreadScheduledExecutor { task ->
+        Thread(task, "offscreen-session-migration").apply { isDaemon = true }
     }
     private var takeoverMonitor: ScheduledFuture<*>? = null
     @Volatile private var pausedAtNanos = 0L
     private val resumeInProgress = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var resumeRequestedLease: SessionLease? = null
-    @Volatile private var resumeMisses = 0
-    @Volatile private var resumeStartedNanos = 0L
 
     fun currentSession(): SessionInfo? = machine.current?.takeUnless { it.state == SessionState.CLOSED }
 
     // Control channel forwarding: inspect/click/input execute in the
     // guest process through the attached Binder channel.
     override fun inspect(request: InspectRequest, timeoutMillis: Long): PortResult<TreeSnapshot> {
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis.coerceAtLeast(0))
         val gate = prepareGuestOperation(request.lease, timeoutMillis)
         if (gate != null) return PortResult(code = gate, message = gateMessage(gate))
-        val result = guestChannel?.inspect(request, timeoutMillis)
+        val remaining = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).coerceAtLeast(0)
+        if (remaining <= 0) return PortResult(code = ErrorCode.TIMEOUT, message = "Guest operation gate used the request deadline")
+        val channel = guestChannel
+        val initial = channel?.inspect(request, remaining)
             ?: return PortResult(code = ErrorCode.ENGINE_UNAVAILABLE, message = "Guest control channel not attached; reopen the app")
+        val result = recoverReadOnce(request.lease, deadlineNanos, initial) { channel, remaining -> channel.inspect(request, remaining) }
         syncWindow(request.lease, result.value?.windowId ?: result.currentWindowId, "inspect")
         return if (result.code == ErrorCode.SESSION_EXPIRED && interruptedByTakeover(request.lease))
             PortResult(code = ErrorCode.PAUSED_USER_TAKEOVER, message = gateMessage(ErrorCode.PAUSED_USER_TAKEOVER))
         else result
     }
     override fun waitFor(request: WaitRequest): PortResult<TreeSnapshot> {
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(request.timeoutMillis)
         val gate = prepareGuestOperation(request.lease, request.timeoutMillis)
         if (gate != null) return PortResult(code = gate, message = gateMessage(gate))
-        val result = guestChannel?.waitFor(request)
+        val remaining = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).coerceAtLeast(0)
+        if (remaining <= 0) return PortResult(code = ErrorCode.TIMEOUT, message = "Guest operation gate used the request deadline")
+        val initial = guestChannel?.waitFor(request.copy(timeoutMillis = remaining))
             ?: return PortResult(code = ErrorCode.ENGINE_UNAVAILABLE, message = "Guest control channel not attached; reopen the app")
+        val result = recoverReadOnce(request.lease, deadlineNanos, initial) { channel, remaining ->
+            channel.waitFor(request.copy(timeoutMillis = remaining.coerceAtLeast(1)))
+        }
         syncWindow(request.lease, result.value?.windowId ?: result.currentWindowId, "wait")
         return if (result.code == ErrorCode.SESSION_EXPIRED && interruptedByTakeover(request.lease))
             PortResult(code = ErrorCode.PAUSED_USER_TAKEOVER, message = gateMessage(ErrorCode.PAUSED_USER_TAKEOVER))
         else result
     }
     override fun perform(request: UiActionRequest): ActionResult {
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(request.timeoutMillis)
         val gate = prepareGuestOperation(request.lease, request.timeoutMillis)
         if (gate != null) return ActionResult.Rejected(gate, gateMessage(gate))
-        val result = guestChannel?.perform(request)
+        val remaining = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).coerceAtLeast(0)
+        if (remaining <= 0) return ActionResult.Rejected(ErrorCode.TIMEOUT, "Guest operation gate used the action deadline; action not dispatched")
+        val result = guestChannel?.perform(request.copy(timeoutMillis = remaining))
             ?: return ActionResult.Rejected(ErrorCode.ENGINE_UNAVAILABLE, "Guest control channel not attached; reopen the app")
         if (result is ActionResult.Rejected) syncWindow(request.lease, result.currentWindowId, "perform")
         return if (result is ActionResult.Rejected && result.code == ErrorCode.SESSION_EXPIRED &&
             interruptedByTakeover(request.lease)) {
             ActionResult.Rejected(ErrorCode.PAUSED_USER_TAKEOVER, gateMessage(ErrorCode.PAUSED_USER_TAKEOVER))
         } else result
+    }
+
+    /** Read-only RPCs may be retried once after a fresh channel is attached. Actions are never retried. */
+    private fun recoverReadOnce(
+        lease: SessionLease,
+        deadlineNanos: Long,
+        first: PortResult<TreeSnapshot>,
+        invoke: (GuestUiChannel, Long) -> PortResult<TreeSnapshot>,
+    ): PortResult<TreeSnapshot> {
+        if (first.code != ErrorCode.TRANSPORT_DIED) return first
+        val remainingBefore = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).coerceAtLeast(0)
+        OffscreenDiag.log("offscreen", "stage=read_reconnect_begin epoch=${lease.epoch} remainingMs=$remainingBefore")
+        if (remainingBefore <= 0) return PortResult(code = ErrorCode.TIMEOUT, message = "Binder read failed at the request deadline")
+        val original = guestChannel
+        val reconnected = runCatching { windowProbe.reconnectTransport(lease, remainingBefore.coerceAtMost(1_000)) }.getOrDefault(false)
+        val replacement = guestChannel
+        if (!reconnected || replacement == null || replacement === original ||
+            (replacement as? BinderGuestUiChannel)?.isDead() == true) {
+            scheduleTransportRecovery(lease, "read_rpc_failed")
+            return first
+        }
+        OffscreenDiag.log("offscreen", "stage=read_reconnect_ready epoch=${lease.epoch}")
+        val remainingAfter = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).coerceAtLeast(0)
+        if (remainingAfter <= 0) return PortResult(code = ErrorCode.TIMEOUT, message = "Binder read reconnected at the request deadline")
+        return invoke(replacement, remainingAfter)
+    }
+
+    private fun renewLease(lease: SessionLease, source: String): Boolean {
+        return when (leaseActivity.renew(lease)) {
+            LeaseTtlState.ACTIVE -> {
+                loggedGraceLeases.remove(lease)
+                val now = System.nanoTime()
+                val previous = lastHeartbeatLogNanos[lease] ?: 0L
+                if (now - previous >= TimeUnit.SECONDS.toNanos(60) && lastHeartbeatLogNanos.replace(lease, previous, now) ||
+                    (previous == 0L && lastHeartbeatLogNanos.putIfAbsent(lease, now) == null)) {
+                    OffscreenDiag.log("offscreen", "stage=lease_heartbeat epoch=${lease.epoch} source=$source renewed=true idleTtlMs=600000 graceMs=60000")
+                }
+                true
+            }
+            LeaseTtlState.GRACE -> {
+                if (loggedGraceLeases.add(lease)) OffscreenDiag.log("offscreen",
+                    "stage=lease_ttl_grace epoch=${lease.epoch} source=$source idleTtlMs=600000 graceMs=60000 renewed=true")
+                true
+            }
+            LeaseTtlState.EXPIRED -> {
+                OffscreenDiag.log("offscreen", "stage=lease_ttl_expired epoch=${lease.epoch} source=$source idleTtlMs=600000 graceMs=60000")
+                false
+            }
+        }
     }
 
     /** Keeps session_status on the successor window after Splash -> Main. */
@@ -180,6 +305,7 @@ class AndroidOffscreenSessionManager(
     fun attachGuestUiChannel(channel: GuestUiChannel) {
         guestChannel = channel
         channel.setDeathListener(GuestUiChannelDeathListener(::onTransportDied))
+        OffscreenDiag.log("offscreen", "stage=guest_channel_attach lease=${machine.current?.lease?.epoch} dead=${(channel as? BinderGuestUiChannel)?.isDead() ?: false}")
     }
     fun statistics(): OpenStatistics = synchronized(lock) {
         last.copy(frames = backend?.let { runCatching { it.statistics() }.getOrNull() } ?: last.frames)
@@ -187,7 +313,21 @@ class AndroidOffscreenSessionManager(
 
     override fun open(request: OpenSessionRequest): PortResult<SessionInfo> {
         val started = System.nanoTime()
+        val previousCleanup = cleanupFuture
+        if (previousCleanup != null) {
+            val remainingMs = request.timeoutMillis - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+            if (remainingMs <= 0) return PortResult(code = ErrorCode.TIMEOUT, message = "上一会话清理仍在进行")
+            val cleanupError = try { previousCleanup.get(remainingMs, TimeUnit.MILLISECONDS) }
+            catch (_: TimeoutException) { return PortResult(code = ErrorCode.TIMEOUT, message = "上一会话清理超过打开期限，未启动新会话") }
+            catch (e: Exception) { e.message ?: "cleanup failed" }
+            // Consume the cleanup result exactly once: a failed cleanup is
+            // reported to this open only, never blocks every later open.
+            synchronized(lock) { if (cleanupFuture === previousCleanup) cleanupFuture = null }
+            if (cleanupError != null) return PortResult(code = ErrorCode.NOT_READY, message = "上一会话清理未完成：$cleanupError")
+        }
         val session = synchronized(lock) {
+            if (cleanupFuture?.let { !it.isDone } == true)
+                return PortResult(code = ErrorCode.TIMEOUT, message = "上一会话清理仍在进行，未启动新会话")
             val active = machine.current
             if (active?.state !in setOf(null, SessionState.CLOSED, SessionState.FAILED)) {
                 val detail = if (active?.state == SessionState.PAUSED_USER_TAKEOVER)
@@ -200,9 +340,17 @@ class AndroidOffscreenSessionManager(
         }
         val lease = session.lease
         fun failed(code: ErrorCode, message: String?): PortResult<SessionInfo> {
-            OffscreenDiag.log("offscreen", "stage=session_failed app=${request.appId} code=$code message=$message")
-            revoke(lease)
-            return PortResult(code = code, message = message)
+            val recovery = windowRecoveryFor(code, message)
+            val enriched = if (recovery != null)
+                (message ?: "") + " [recovery=${recovery.code} retryable=${recovery.retryable} action=${recovery.suggestedAction}]"
+            else message
+            OffscreenDiag.log("offscreen", "stage=session_failed app=${request.appId} code=$code" +
+                " recovery=${recovery?.code} retryable=${recovery?.retryable} message=$enriched")
+            // Give a still-live guest a short chance to clear its endpoint
+            // and per-IWindow applied rewrite. Cleanup remains bounded when
+            // the guest is already dead or has not registered a binder.
+            revoke(lease, notifyGuest = true, timeoutMillis = 300)
+            return PortResult(code = code, message = enriched)
         }
         fun remaining() = request.timeoutMillis - (System.nanoTime() - started) / 1_000_000
         return try {
@@ -277,15 +425,37 @@ class AndroidOffscreenSessionManager(
             OffscreenDiag.log("offscreen", "stage=frame_check app=${request.appId}" +
                 " framesBefore=$framesBefore framesNow=$frames" +
                 if (frames > framesBefore) " ok=true" else " ok=false (window proof only)")
+            // Background only after the probe's content-ready gate, then
+            // commit READY only if the post-background hierarchy survived.
+            // This avoids exposing a framework-only tree as a usable session.
+            val shouldBackground = synchronized(lock) { machine.matches(lease, SessionState.STARTING) }
+            val backgrounded = if (shouldBackground)
+                runCatching { windowProbe.backgroundGuest(lease) }.getOrDefault(false)
+            else false
+            if (machine.matches(lease, SessionState.STARTING) && windowProbe.userTouched(lease)) {
+                pauseForTakeover(lease, "guest_touch")
+            }
+            val backgroundFailure = runCatching { windowProbe.lastFailure(request.appId, lease) }.getOrNull()
             val current = synchronized(lock) {
                 when {
                     machine.matches(lease, SessionState.PAUSED_USER_TAKEOVER) -> {
+                        // A foreground takeover is recoverable. It wins over a stale content/display
+                        // verification failure recorded while backgroundGuest was running. Preserve
+                        // explicit crash/transport failures because they invalidate the guest itself.
+                        if (backgroundFailure?.code == ErrorCode.GUEST_CRASHED ||
+                            backgroundFailure?.code == ErrorCode.TRANSPORT_DIED) {
+                            return failed(backgroundFailure.code ?: ErrorCode.GUEST_CRASHED, backgroundFailure.message)
+                        }
                         runCatching { machine.rememberPausedWindow(lease, observed.windowId, target) }
                         machine.current
                     }
                     machine.matches(lease, SessionState.STARTING) -> {
+                        if (backgroundFailure != null) {
+                            return failed(backgroundFailure.code ?: ErrorCode.NOT_READY, backgroundFailure.message)
+                        }
                         last = OpenStatistics((System.nanoTime() - launchTime) / 1_000_000)
                         machine.ready(lease, observed.windowId, target)
+                        leaseActivity.start(lease)
                         machine.current
                     }
                     else -> null
@@ -295,16 +465,10 @@ class AndroidOffscreenSessionManager(
                 OffscreenDiag.log("offscreen", "stage=takeover_startup_return app=${request.appId} epoch=${lease.epoch} observed=${observed.windowId}")
                 return PortResult(current)
             }
-            // Restore the user's screen. If a takeover wins before this
-            // point, pauseForTakeover changes state and this call is skipped.
-            val backgrounded = synchronized(lock) {
-                if (machine.matches(lease, SessionState.READY)) runCatching { windowProbe.backgroundGuest(lease) }.getOrDefault(false)
-                else false
-            }
             startTakeoverMonitor(lease)
             OffscreenDiag.log("offscreen", "stage=session_ready app=${request.appId}" +
                 " display=$target window=${observed.windowId} backgrounded=$backgrounded" +
-                " launchToReadyMs=${last.launchToWindowReadyMillis}")
+                " launchToReadyMs=${last.launchToWindowReadyMillis} leaseTtlMs=600000 graceMs=60000")
             return PortResult(machine.current ?: current)
         } catch (e: Exception) {
             failed(ErrorCode.DISPLAY_REJECTED, e.message ?: "Offscreen launch rejected")
@@ -315,12 +479,21 @@ class AndroidOffscreenSessionManager(
         if (timeoutMillis <= 0) return PortResult(code = ErrorCode.TIMEOUT)
         var info = machine.current?.takeIf { it.lease == lease }
             ?: return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "Lease expired")
-        if (info.state == SessionState.READY && windowProbe.takeoverDetected(lease)) {
-            pauseForTakeover(lease, "guest_foreground_or_touch")
+        // session_status is a poll: it observes TTL expiry but does not
+        // renew the lease (only real guest operations renew), so polling
+        // cannot keep an idle session alive forever.
+        if (info.state == SessionState.READY && leaseActivity.check(lease) == LeaseTtlState.EXPIRED) {
+            OffscreenDiag.log("offscreen", "stage=lease_ttl_expired epoch=${lease.epoch} source=session_status idleTtlMs=600000 graceMs=60000")
+            revoke(lease, notifyGuest = false)
+            return PortResult(machine.current?.takeIf { it.lease == lease } ?: info.copy(state = SessionState.CLOSED),
+                message = "Session expired after the idle TTL and grace period")
+        }
+        if (info.state == SessionState.READY && windowProbe.userTouched(lease)) {
+            pauseForTakeover(lease, "guest_touch")
             info = machine.current ?: info
         }
         if (info.state == SessionState.PAUSED_USER_TAKEOVER) {
-            attemptResume(lease, timeoutMillis)
+            requestResume(lease)
             info = machine.current?.takeIf { it.lease == lease }
                 ?: return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "Lease expired")
         }
@@ -345,10 +518,6 @@ class AndroidOffscreenSessionManager(
                 }
             }
             if (machine.matches(lease, SessionState.PAUSED_USER_TAKEOVER)) return PortResult(requireNotNull(machine.current))
-            if (!windowProbe.acceptsInput(lease)) {
-                revoke(lease, notifyGuest = false)
-                return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "Guest window detached without a successor")
-            }
             if (windowId == null) {
                 // Splash -> Main gap: old window gone, successor not yet
                 // resumed. Transport is alive, so do not revoke the
@@ -358,6 +527,13 @@ class AndroidOffscreenSessionManager(
                 return PortResult(code = ErrorCode.NOT_READY,
                     message = "Guest window transitioning; retry session_status",
                     currentWindowId = info.windowId)
+            }
+            if (!windowProbe.acceptsInput(lease)) {
+                OffscreenDiag.log("offscreen", "stage=transport_unavailable app=${info.appId} epoch=${lease.epoch} currentWindow=$windowId")
+                scheduleTransportRecovery(lease, "status_channel_unavailable")
+                return PortResult(code = ErrorCode.NOT_READY,
+                    message = "Guest transport is reconnecting; retry session_status",
+                    currentWindowId = windowId)
             }
             val displayId = windowProbe.displayIdFor(lease) ?: info.displayId
             if (DisplayLaunchPolicy.verify(info.displayId ?: 0, displayId) != null) {
@@ -380,16 +556,25 @@ class AndroidOffscreenSessionManager(
     /** Returns a gate error before a guest RPC. Paused calls never reach the guest binder. */
     private fun prepareGuestOperation(lease: SessionLease, timeoutMillis: Long): ErrorCode? {
         var info = machine.current?.takeIf { it.lease == lease } ?: return ErrorCode.SESSION_EXPIRED
-        if (info.state == SessionState.READY && windowProbe.takeoverDetected(lease)) {
-            pauseForTakeover(lease, "guest_foreground_or_touch")
+        if (info.state == SessionState.READY && !renewLease(lease, "guest_operation")) {
+            revoke(lease, notifyGuest = false)
+            return ErrorCode.SESSION_EXPIRED
+        }
+        if (info.state == SessionState.READY && windowProbe.userTouched(lease)) {
+            pauseForTakeover(lease, "guest_touch")
             info = machine.current ?: info
         }
         if (info.state == SessionState.PAUSED_USER_TAKEOVER) {
-            attemptResume(lease, timeoutMillis)
+            requestResume(lease)
             info = machine.current?.takeIf { it.lease == lease } ?: return ErrorCode.SESSION_EXPIRED
         }
         return when (info.state) {
-            SessionState.READY -> null
+            SessionState.READY -> {
+                if ((guestChannel as? BinderGuestUiChannel)?.isDead() == true) {
+                    val connected = runCatching { windowProbe.reconnectTransport(lease, timeoutMillis.coerceAtMost(1_000)) }.getOrDefault(false)
+                    if (!connected) ErrorCode.NOT_READY else null
+                } else null
+            }
             SessionState.PAUSED_USER_TAKEOVER -> ErrorCode.PAUSED_USER_TAKEOVER
             else -> ErrorCode.SESSION_EXPIRED
         }
@@ -401,89 +586,99 @@ class AndroidOffscreenSessionManager(
     }
 
     /** Resume only after the guest has been away from the foreground for a short stable interval. */
-    private fun attemptResume(lease: SessionLease, timeoutMillis: Long): Boolean {
-        if (!resumeInProgress.compareAndSet(false, true)) return false
+    private fun requestResume(lease: SessionLease) {
+        if (!resumeInProgress.compareAndSet(false, true)) return
+        val remainingGraceMs = TimeUnit.NANOSECONDS.toMillis(
+            (pausedAtNanos + RESUME_BACKGROUND_GRACE_NANOS - System.nanoTime()).coerceAtLeast(0),
+        )
         try {
-            val info = machine.current?.takeIf { it.lease == lease && it.state == SessionState.PAUSED_USER_TAKEOVER } ?: return false
-            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis.coerceAtLeast(1))
-            while (windowProbe.foregroundState(lease) == GuestForegroundState.BACKGROUND &&
-                System.nanoTime() - pausedAtNanos < RESUME_BACKGROUND_GRACE_NANOS && System.nanoTime() < deadline) {
-                try { Thread.sleep(25) } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return false
-                }
-            }
-            val foreground = windowProbe.foregroundState(lease)
-            if (foreground != GuestForegroundState.BACKGROUND) {
-                if (foreground == GuestForegroundState.USER_VISIBLE) {
-                    resumeRequestedLease = null
-                    resumeMisses = 0
-                }
-                return false
-            }
-            if (System.nanoTime() < pausedAtNanos + RESUME_BACKGROUND_GRACE_NANOS) return false
-
-            if (resumeRequestedLease != lease) {
-                if (!windowProbe.beginResume(lease)) {
-                    failPausedResume(lease, "Guest offscreen migration could not be started")
-                    return false
-                }
-                resumeRequestedLease = lease
-                resumeStartedNanos = System.nanoTime()
-                OffscreenDiag.log("offscreen", "stage=resume_begin app=${info.appId} epoch=${lease.epoch}" +
-                    " display=${info.displayId} state=${info.state}")
-            }
-            val display = info.displayId ?: run {
-                failPausedResume(lease, "Paused session has no leased display")
-                return false
-            }
-            val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).coerceAtLeast(1)
-            val target = windowProbe.awaitTargetWindow(info.appId, lease, display, remaining)
-            if (target == null) {
-                if (windowProbe.foregroundState(lease) == GuestForegroundState.BACKGROUND) {
-                    resumeMisses++
-                    OffscreenDiag.log("offscreen", "stage=resume_wait app=${info.appId} epoch=${lease.epoch}" +
-                        " attempt=$resumeMisses window=missing")
-                    if (resumeMisses >= RESUME_MAX_MISSES &&
-                        System.nanoTime() - resumeStartedNanos >= RESUME_FAILURE_GRACE_NANOS) {
-                        failPausedResume(lease, "Guest window did not return to the leased display")
-                    }
-                }
-                return false
-            }
-            if (target.displayId != display || !windowProbe.acceptsInput(lease)) {
-                failPausedResume(lease, "Restored guest window did not match the leased display")
-                return false
-            }
-            if (windowProbe.takeoverDetected(lease) || windowProbe.foregroundState(lease) != GuestForegroundState.BACKGROUND) {
-                resumeRequestedLease = null
-                resumeMisses = 0
-                OffscreenDiag.log("offscreen", "stage=resume_interrupted app=${info.appId} epoch=${lease.epoch} reason=user_foreground")
-                return false
-            }
-            val resumed = synchronized(lock) {
-                if (!machine.matches(lease, SessionState.PAUSED_USER_TAKEOVER) ||
-                    windowProbe.takeoverDetected(lease) || windowProbe.foregroundState(lease) != GuestForegroundState.BACKGROUND) {
-                    resumeRequestedLease = null
-                    resumeMisses = 0
-                    null
-                }
-                else machine.resume(lease, target.windowId, display)
-            } ?: return false
-            pausedAtNanos = 0L
-            resumeRequestedLease = null
-            resumeMisses = 0
-            resumeStartedNanos = 0L
-            startTakeoverMonitor(lease)
-            OffscreenDiag.log("offscreen", "stage=resume_ready app=${resumed.appId} epoch=${lease.epoch}" +
-                " window=${resumed.windowId} display=$display redirected=true guestTaskForeground=false")
-            return true
-        } finally {
+            migrationExecutor.schedule({
+                try { attemptResume(lease) }
+                finally { resumeInProgress.set(false) }
+            }, remainingGraceMs, TimeUnit.MILLISECONDS)
+        } catch (_: RuntimeException) {
             resumeInProgress.set(false)
+            OffscreenDiag.log("offscreen", "stage=resume_schedule_failed epoch=${lease.epoch}")
         }
     }
 
+    private fun attemptResume(lease: SessionLease): Boolean {
+        val info = machine.current?.takeIf { it.lease == lease && it.state == SessionState.PAUSED_USER_TAKEOVER } ?: return false
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(RESUME_TOTAL_TIMEOUT_MS)
+        val foreground = windowProbe.foregroundState(lease)
+        if (foreground != GuestForegroundState.BACKGROUND) {
+            if (foreground == GuestForegroundState.USER_VISIBLE) {
+                resumeRequestedLease = null
+            }
+            return false
+        }
+
+        if (resumeRequestedLease != lease) {
+            if (!windowProbe.beginResume(lease)) {
+                failPausedResume(lease, "Guest offscreen migration could not be started")
+                return false
+            }
+            resumeRequestedLease = lease
+            OffscreenDiag.log("offscreen", "stage=resume_begin app=${info.appId} epoch=${lease.epoch}" +
+                " display=${info.displayId} state=${info.state} thread=${Thread.currentThread().name}")
+        }
+        val display = info.displayId ?: run {
+            failPausedResume(lease, "Paused session has no leased display")
+            return false
+        }
+        val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).coerceAtLeast(1)
+        val target = windowProbe.awaitTargetWindow(info.appId, lease, display, remaining)
+        if (target == null) {
+            val concrete = windowProbe.lastFailure(info.appId, lease)
+            if (windowProbe.foregroundState(lease) == GuestForegroundState.BACKGROUND) {
+                val message = concrete?.message ?: "Guest window did not return to the leased display within ${RESUME_TOTAL_TIMEOUT_MS}ms"
+                failPausedResume(lease, message)
+            }
+            return false
+        }
+        if (target.displayId != display || !windowProbe.acceptsInput(lease)) {
+            failPausedResume(lease, "Restored guest window did not match the leased display")
+            return false
+        }
+        if (windowProbe.takeoverDetected(lease) || windowProbe.foregroundState(lease) != GuestForegroundState.BACKGROUND) {
+            resumeRequestedLease = null
+            scheduleTakeoverReveal(lease, info.appId)
+            OffscreenDiag.log("offscreen", "stage=resume_interrupted app=${info.appId} epoch=${lease.epoch} reason=user_foreground")
+            return false
+        }
+        val resumed = synchronized(lock) {
+            if (!machine.matches(lease, SessionState.PAUSED_USER_TAKEOVER)) null
+            else machine.resume(lease, target.windowId, display)
+        } ?: return false
+        pausedAtNanos = 0L
+        resumeRequestedLease = null
+        leaseActivity.start(lease)
+        loggedGraceLeases.remove(lease)
+        startTakeoverMonitor(lease)
+        OffscreenDiag.log("offscreen", "stage=resume_ready app=${resumed.appId} epoch=${lease.epoch}" +
+            " window=${resumed.windowId} display=$display redirected=true guestTaskForeground=false")
+        return true
+    }
+
+    /** Maps a terminal open/resume failure to the shared window-recovery semantics. */
+    private fun windowRecoveryFor(code: ErrorCode, message: String?): WindowRecoveryState.Result? {
+        val signal = when {
+            code == ErrorCode.GUEST_CRASHED && message?.contains("crash_fuse") == true ->
+                WindowRecoveryState.Signal.CRASH_FUSE_OPEN
+            code == ErrorCode.GUEST_CRASHED -> WindowRecoveryState.Signal.GUEST_CRASHED
+            code == ErrorCode.TRANSPORT_DIED -> WindowRecoveryState.Signal.BINDER_DEAD
+            code == ErrorCode.DISPLAY_REJECTED -> WindowRecoveryState.Signal.APPLIED_MISMATCH
+            code == ErrorCode.TIMEOUT -> WindowRecoveryState.Signal.MIGRATION_TIMEOUT
+            else -> return null
+        }
+        return WindowRecoveryState.resolve(signal)
+    }
+
     private fun failPausedResume(lease: SessionLease, message: String) {
+        val recovery = windowRecoveryFor(ErrorCode.TIMEOUT, message)
+        OffscreenDiag.log("offscreen", "stage=window_recovery epoch=${lease.epoch}" +
+            " status=${recovery?.status} code=${recovery?.code} retryable=${recovery?.retryable}" +
+            " action=${recovery?.suggestedAction}")
         synchronized(lock) {
             val info = machine.current?.takeIf { it.lease == lease && it.state == SessionState.PAUSED_USER_TAKEOVER } ?: return
             machine.fail(lease)
@@ -500,16 +695,19 @@ class AndroidOffscreenSessionManager(
 
     override fun close(lease: SessionLease, timeoutMillis: Long): PortResult<Unit> {
         if (timeoutMillis <= 0) return PortResult(code = ErrorCode.TIMEOUT)
-        if (machine.matches(lease, SessionState.FAILED)) {
-            synchronized(lock) { if (machine.matches(lease, SessionState.FAILED)) machine.close(lease) }
-            return PortResult(Unit)
+        val active = machine.current?.takeIf { it.lease == lease }
+            ?: return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "Lease expired")
+        if (active.state == SessionState.CLOSED) {
+            val pending = cleanupFuture
+            return if (pending != null && !pending.isDone) awaitCleanup(pending, timeoutMillis) else PortResult(Unit)
         }
-        if (!revoke(lease, notifyGuest = true, timeoutMillis = timeoutMillis)) return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "Lease expired")
-        return PortResult(Unit)
+        val cleanup = beginCleanup(lease, notifyGuest = true, timeoutMillis = timeoutMillis)
+            ?: return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "Lease expired")
+        return awaitCleanup(cleanup, timeoutMillis)
     }
 
-    fun onTransportDied(lease: SessionLease) { revoke(lease, notifyGuest = false) }
-    fun onWindowGone(lease: SessionLease) { revoke(lease, notifyGuest = false) }
+    fun onTransportDied(lease: SessionLease) { scheduleTransportRecovery(lease, "binder_died") }
+    fun onWindowGone(lease: SessionLease) { scheduleTransportRecovery(lease, "window_gone") }
     fun onDisplayRevoked(lease: SessionLease) { revoke(lease, notifyGuest = false) }
     fun onSessionTimedOut(lease: SessionLease) { revoke(lease, notifyGuest = false) }
     /** Explicit foreground takeover is a reversible pause. Resources and lease remain alive. */
@@ -529,35 +727,136 @@ class AndroidOffscreenSessionManager(
         stopTakeoverMonitorLocked()
         pausedAtNanos = System.nanoTime()
         runCatching { windowProbe.blockInput(lease) }
-        if (source.startsWith("guest_")) runCatching { windowProbe.takeOverToForeground(lease) }
+        if (source.startsWith("guest_")) {
+            scheduleTakeoverReveal(lease, active.appId)
+        }
         OffscreenDiag.log("offscreen", "stage=takeover_pause app=${active.appId} epoch=${lease.epoch}" +
             " source=$source from=${active.state} state=${SessionState.PAUSED_USER_TAKEOVER}")
         true
     }
 
-    private fun revoke(lease: SessionLease, notifyGuest: Boolean = false, timeoutMillis: Long = 1_000): Boolean = synchronized(lock) {
-        if (!machine.matches(lease, SessionState.STARTING) && !machine.matches(lease, SessionState.PAUSED_USER_TAKEOVER) && !machine.valid(lease)) return false
-        // Invalidate before marshaling cleanup to the UI thread. UI reads never acquire this lock.
+    private fun scheduleTakeoverReveal(lease: SessionLease, appId: AppId) {
+        runCatching {
+            migrationExecutor.execute {
+                val started = System.nanoTime()
+                val accepted = if (machine.matches(lease, SessionState.PAUSED_USER_TAKEOVER))
+                    runCatching { windowProbe.takeOverToForeground(lease) }.getOrDefault(false) else false
+                OffscreenDiag.log("offscreen", "stage=takeover_reveal_dispatch app=$appId" +
+                    " epoch=${lease.epoch} elapsedMs=${(System.nanoTime() - started) / 1_000_000} accepted=$accepted")
+            }
+        }.onFailure {
+            OffscreenDiag.log("offscreen", "stage=takeover_reveal_dispatch_failed app=$appId epoch=${lease.epoch}")
+        }
+    }
+
+    private fun revoke(lease: SessionLease, notifyGuest: Boolean = false, timeoutMillis: Long = 1_000): Boolean {
+        val cleanup = beginCleanup(lease, notifyGuest, timeoutMillis) ?: return false
+        awaitCleanup(cleanup, timeoutMillis)
+        return true
+    }
+
+    /** Marks CLOSED synchronously, then performs potentially blocking platform work off-lock. */
+    private fun beginCleanup(lease: SessionLease, notifyGuest: Boolean, timeoutMillis: Long): Future<String?>? = synchronized(lock) {
+        val current = machine.current?.takeIf { it.lease == lease } ?: return null
+        if (current.state == SessionState.CLOSED) return cleanupFuture
+        if (current.state !in setOf(SessionState.STARTING, SessionState.READY, SessionState.PAUSED_USER_TAKEOVER, SessionState.FAILED)) return null
         stopTakeoverMonitorLocked()
-        machine.fail(lease)
-        runCatching { windowProbe.blockInput(lease) }
-        if (notifyGuest) runCatching { guestChannel?.revoke(lease, timeoutMillis.coerceAtLeast(1)) }
-        runCatching { windowProbe.detachBridge(lease) }
-        runCatching { windowProbe.closeTargetWindow(lease) }
-        val old = backend
-        backend = null
-        last = last.copy(frames = runCatching { old?.statistics() }.getOrNull())
-        runCatching { old?.release() }
         machine.close(lease)
-        true
+        loggedGraceLeases.remove(lease)
+        lastHeartbeatLogNanos.remove(lease)
+        val oldChannel = guestChannel
+        guestChannel = null
+        val oldBackend = backend
+        backend = null
+        val cleanupStarted = System.nanoTime()
+        OffscreenDiag.log("offscreen", "stage=close_begin app=" + current.appId + " epoch=" + lease.epoch + " notifyGuest=" + notifyGuest)
+        cleanupExecutor.submit<String?> {
+            val errors = mutableListOf<String>()
+            fun step(name: String, action: () -> Unit) {
+                val stepStarted = System.nanoTime()
+                runCatching(action).onFailure { errors.add(name + ":" + it.javaClass.simpleName) }
+                OffscreenDiag.log("offscreen", "stage=close_step app=" + current.appId + " epoch=" + lease.epoch +
+                    " name=" + name + " elapsedMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stepStarted) +
+                    " ok=" + errors.none { it.startsWith(name + ":") })
+            }
+            step("block_input") { windowProbe.blockInput(lease) }
+            if (notifyGuest) step("guest_revoke") {
+                val result = oldChannel?.revoke(lease, timeoutMillis.coerceAtLeast(1))
+                if (oldChannel != null && result?.isSuccess != true) OffscreenDiag.log("offscreen",
+                    "stage=close_guest_revoke_failed epoch=" + lease.epoch + " code=" + result?.code)
+            }
+            step("detach_bridge") { windowProbe.detachBridge(lease) }
+            step("close_window") { windowProbe.closeTargetWindow(lease) }
+            val frameStats = runCatching { oldBackend?.statistics() }.getOrNull()
+            step("release_display") { oldBackend?.release() }
+            last = last.copy(frames = frameStats)
+            val error = errors.takeIf { it.isNotEmpty() }?.joinToString(",")
+            OffscreenDiag.log("offscreen", "stage=close_finish app=" + current.appId + " epoch=" + lease.epoch +
+                " elapsedMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cleanupStarted) +
+                " state=CLOSED cleanupOk=" + (error == null) + " reason=" + (error ?: "none"))
+            error
+        }.also { cleanupFuture = it }
+    }
+
+    private fun awaitCleanup(cleanup: Future<String?>, timeoutMillis: Long): PortResult<Unit> = try {
+        val error = cleanup.get(timeoutMillis.coerceAtLeast(1), TimeUnit.MILLISECONDS)
+        if (error == null) PortResult(Unit)
+        else PortResult(code = ErrorCode.TRANSPORT_DIED, message = "Session is CLOSED; cleanup incomplete: " + error)
+    } catch (_: TimeoutException) {
+        PortResult(code = ErrorCode.TIMEOUT, message = "Session is CLOSED; cleanup still running after " + timeoutMillis + "ms")
+    } catch (e: Exception) {
+        PortResult(code = ErrorCode.TRANSPORT_DIED, message = "Session is CLOSED; cleanup failed: " + (e.message ?: e.javaClass.simpleName))
+    }
+
+    private fun scheduleTransportRecovery(lease: SessionLease, reason: String) {
+        if (!machine.matches(lease, SessionState.READY) || !recoveryPending.add(lease)) return
+        OffscreenDiag.log("offscreen", "stage=binder_reconnect_scheduled epoch=" + lease.epoch +
+            " reason=" + reason + " maxAttempts=" + BinderReconnectPolicy.MAX_ATTEMPTS)
+        recoveryExecutor.execute {
+            try {
+                var restored = false
+                for (attempt in 1..BinderReconnectPolicy.MAX_ATTEMPTS) {
+                    if (!machine.matches(lease, SessionState.READY)) return@execute
+                    val delay = BinderReconnectPolicy.delayMillis(attempt)
+                    if (delay > 0) Thread.sleep(delay)
+                    OffscreenDiag.log("offscreen", "stage=binder_reconnect_attempt epoch=" + lease.epoch +
+                        " attempt=" + attempt + "/" + BinderReconnectPolicy.MAX_ATTEMPTS + " backoffMs=" + delay)
+                    restored = runCatching { windowProbe.reconnectTransport(lease, 1_000) }.getOrDefault(false)
+                    if (restored) {
+                        OffscreenDiag.log("offscreen", "stage=binder_reconnect_success epoch=" + lease.epoch + " attempt=" + attempt)
+                        break
+                    }
+                }
+                if (!restored && machine.matches(lease, SessionState.READY)) {
+                    OffscreenDiag.log("offscreen", "stage=binder_reconnect_abandoned epoch=" + lease.epoch +
+                        " attempts=" + BinderReconnectPolicy.MAX_ATTEMPTS + " action=close")
+                    revoke(lease, notifyGuest = false)
+                }
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } finally {
+                recoveryPending.remove(lease)
+            }
+        }
     }
 
     private fun startTakeoverMonitor(lease: SessionLease) = synchronized(lock) {
         if (!machine.valid(lease)) return
         stopTakeoverMonitorLocked()
         takeoverMonitor = takeoverMonitorExecutor.scheduleWithFixedDelay({
-            if (machine.valid(lease) && windowProbe.takeoverDetected(lease)) {
-                pauseForTakeover(lease, "guest_foreground_or_touch")
+            if (machine.valid(lease)) {
+                when (leaseActivity.check(lease)) {
+                    LeaseTtlState.ACTIVE -> Unit
+                    LeaseTtlState.GRACE -> if (loggedGraceLeases.add(lease)) OffscreenDiag.log("offscreen",
+                        "stage=lease_ttl_grace epoch=" + lease.epoch + " source=heartbeat idleTtlMs=600000 graceMs=60000 renewed=false")
+                    LeaseTtlState.EXPIRED -> {
+                        OffscreenDiag.log("offscreen", "stage=lease_ttl_expired epoch=" + lease.epoch +
+                            " source=heartbeat idleTtlMs=600000 graceMs=60000")
+                        revoke(lease, notifyGuest = false)
+                        return@scheduleWithFixedDelay
+                    }
+                }
+                if (windowProbe.takeoverDetected(lease)) pauseForTakeover(lease, "guest_foreground_or_touch")
             }
         }, TAKEOVER_POLL_INITIAL_MS, TAKEOVER_POLL_DELAY_MS, TimeUnit.MILLISECONDS)
     }
@@ -569,8 +868,7 @@ class AndroidOffscreenSessionManager(
 }
 
 private const val RESUME_BACKGROUND_GRACE_NANOS = 500_000_000L
-private const val RESUME_FAILURE_GRACE_NANOS = 5_000_000_000L
-private const val RESUME_MAX_MISSES = 3
+private const val RESUME_TOTAL_TIMEOUT_MS = 3_000L
 private const val TAKEOVER_POLL_INITIAL_MS = 100L
 private const val TAKEOVER_POLL_DELAY_MS = 200L
 
@@ -586,6 +884,8 @@ interface TargetWindowProbe {
      *  main-process crash), or null to fall back to TIMEOUT. */
     fun lastFailure(appId: AppId, lease: SessionLease): PortResult<Nothing>? = null
     fun acceptsInput(lease: SessionLease): Boolean = true
+    /** Refreshes the process Binder and endpoint proof after a transient transport death. */
+    fun reconnectTransport(lease: SessionLease, timeoutMillis: Long): Boolean = false
     fun windowIdFor(lease: SessionLease): String? = null
     fun windowIdFor(lease: SessionLease, force: Boolean): String? = windowIdFor(lease)
     fun displayIdFor(lease: SessionLease): Int? = null
@@ -604,7 +904,7 @@ interface TargetWindowProbe {
     fun foregroundState(lease: SessionLease): GuestForegroundState = GuestForegroundState.UNKNOWN
     /** Reapply the same display/session config without starting or foregrounding the task. */
     fun beginResume(lease: SessionLease): Boolean = false
-    /** Move the guest task behind the user's task; window stays offscreen. */
+    /** Background the guest after content readiness and report failure if the post-background window is unusable. */
     fun backgroundGuest(lease: SessionLease): Boolean = false
 }
 

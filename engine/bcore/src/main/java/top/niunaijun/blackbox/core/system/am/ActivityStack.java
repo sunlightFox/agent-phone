@@ -90,7 +90,9 @@ public class ActivityStack {
             throw new IllegalArgumentException("intents are length different than resolvedTypes");
         }
         for (int i = 0; i < intents.length; i++) {
-            startActivityLocked(userId, intents[i], resolvedTypes[i], resultTo, null, -1, 0, options);
+            int result = startActivityLocked(userId, intents[i], resolvedTypes[i],
+                    resultTo, null, -1, 0, options);
+            if (result == BProcessManagerService.START_RESULT_GUEST_CRASHED) return result;
         }
         return 0;
     }
@@ -312,6 +314,7 @@ public class ActivityStack {
         ProxyActivityRecord stubRecord = new ProxyActivityRecord(userId, info, intent, record);
         ProcessRecord targetApp = BProcessManagerService.get().startProcessLocked(info.packageName, info.processName, userId, -1, Binder.getCallingPid());
         if (targetApp == null) {
+            if (BProcessManagerService.get().isGuestCrashCircuitOpen(info.packageName)) return null;
             throw new RuntimeException("Unable to create process, name:" + info.name);
         }
         return getStartStubActivityIntentInner(intent, targetApp.bpid, userId, stubRecord, info);
@@ -327,7 +330,12 @@ public class ActivityStack {
         try {
             ProcessRecord target = processes.startProcessLocked(activityInfo.packageName, activityInfo.processName,
                     userId, -1, Binder.getCallingPid(), created -> record.processRecord = created);
-            if (target == null) throw new IllegalStateException("Guest process unavailable");
+            if (target == null) {
+                if (processes.isGuestCrashCircuitOpen(activityInfo.packageName)) {
+                    return rejectCrashCircuitLaunch(record, activityInfo.packageName);
+                }
+                throw new IllegalStateException("Guest process unavailable");
+            }
             ProxyActivityRecord stub = new ProxyActivityRecord(userId, activityInfo, intent, record);
             Intent shadow = getStartStubActivityIntentInner(intent, target.bpid, userId, stub, activityInfo);
             shadow.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK | Intent.FLAG_ACTIVITY_NEW_DOCUMENT
@@ -353,12 +361,26 @@ public class ActivityStack {
         selfRecord.displayId = sourceRecord != null && sourceRecord.task != null
                 ? sourceRecord.task.displayId : android.view.Display.DEFAULT_DISPLAY;
         Intent shadow = startActivityProcess(userId, intent, activityInfo, selfRecord);
+        if (shadow == null && BProcessManagerService.get()
+                .isGuestCrashCircuitOpen(activityInfo.packageName)) {
+            return rejectCrashCircuitLaunch(selfRecord, activityInfo.packageName);
+        }
         shadow.setAction(UUID.randomUUID().toString());
         shadow.addFlags(launchMode);
         if (resultTo == null) {
             shadow.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         }
         return realStartActivityLocked(sourceRecord.processRecord.appThread, shadow, resolvedType, resultTo, resultWho, requestCode, flags, options);
+    }
+
+    private int rejectCrashCircuitLaunch(ActivityRecord record, String packageName) {
+        synchronized (mLaunchingActivities) {
+            mLaunchingActivities.remove(record);
+        }
+        mHandler.removeMessages(LAUNCH_TIME_OUT, record);
+        EngineDiag.log("ams", "stage=guest_crashed pkg=" + packageName
+                + " result=" + BProcessManagerService.START_RESULT_GUEST_CRASHED);
+        return BProcessManagerService.START_RESULT_GUEST_CRASHED;
     }
 
     private int realStartActivityLocked(IInterface appThread, Intent intent, String resolvedType,

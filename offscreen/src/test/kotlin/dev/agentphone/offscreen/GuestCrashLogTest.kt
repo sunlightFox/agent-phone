@@ -2,10 +2,11 @@ package dev.agentphone.offscreen
 
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class GuestCrashLogTest {
-    private val chrome = "com.android.chrome"
+    private val chrome = "com.example.browser"
 
     @Test fun mainProcessGuestCrashMatches() {
         val log = "12-29 23:00:00.000 [process] stage=guest_crash pkg=$chrome" +
@@ -28,8 +29,8 @@ class GuestCrashLogTest {
 
     @Test fun otherGuestCrashLoopDoesNotFailOpen() {
         val log = "12-29 23:00:00.000 [process] stage=guest_crash" +
-            " pkg=com.tencent.android.qqdownloader" +
-            " process=com.tencent.android.qqdownloader pid=125 bpid=6 thread=daemon" +
+            " pkg=com.example.downloader" +
+            " process=com.example.downloader pid=125 bpid=6 thread=daemon" +
             " cause=java.lang.NoClassDefFoundError: org.apache.http.client.ClientProtocolException"
         assertNull(GuestCrashLog.findMainProcessCrash(log, chrome))
     }
@@ -40,4 +41,16 @@ class GuestCrashLogTest {
         assertNull(GuestCrashLog.findMainProcessCrash(log, chrome))
         assertNull(GuestCrashLog.findMainProcessCrash(log, ""))
     }
+    @Test fun childKindsAndThirdPartyNativeKindAreGeneric() {
+        val pkg = "com.example.browser"
+        val renderer = GuestCrashLog.findEvent(
+            "[process] stage=process_died pkg=$pkg process=$pkg:renderer pid=2", pkg)
+        assertNotNull(renderer)
+        assertEquals(GuestCrashLog.Kind.RENDERER_OR_WEBVIEW_CHILD, renderer!!.kind)
+        val native = GuestCrashLog.findEvent(
+            "[process] stage=process_died pkg=$pkg process=$pkg pid=3 cause=thirdparty_webview_native_abort", pkg)
+        assertNotNull(native)
+        assertEquals(GuestCrashLog.Kind.TBS_NATIVE, native!!.kind)
+    }
+
 }

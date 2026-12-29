@@ -63,4 +63,24 @@ class GuestEndpointTest {
         assertEquals(ErrorCode.NOT_READY,endpoint.inspect(InspectRequest(lease,"w1"),100).code)
         assertEquals(ErrorCode.NOT_READY,(endpoint.perform(UiActionRequest(lease,"w1",1,"h","op",UiAction.Click,100)) as ActionResult.Rejected).code)
     }
+
+    @Test fun revokeClearsWindowAndNotifiesLeaseScopedAppliedStateCleanup() {
+        val lease = SessionLease(SessionId("session"), 12)
+        val revoked = mutableListOf<SessionLease>()
+        val bridge = object : GuestBridge {
+            override fun inspect(request: InspectRequest, timeoutMillis: Long) = PortResult<TreeSnapshot>(code = ErrorCode.NOT_READY)
+            override fun waitFor(request: WaitRequest) = PortResult<TreeSnapshot>(code = ErrorCode.NOT_READY)
+            override fun perform(request: UiActionRequest) = ActionResult.Rejected(ErrorCode.NOT_READY, "transition")
+        }
+        val endpoint = GuestEndpoint(AppId("app"), lease, 39, "guest:1", bridge,
+            { "window" }, { it == lease }, onRevoke = { revoked += it })
+        assertTrue(endpoint.declare(GuestWindowDeclaration(AppId("app"), lease, 39, "window", "guest:1")).isSuccess)
+        assertTrue(endpoint.revoke(lease).isSuccess)
+        assertEquals(listOf(lease), revoked)
+        assertEquals(ErrorCode.SESSION_EXPIRED,
+            endpoint.revoke(SessionLease(SessionId("older"), 11)).code)
+        assertEquals(listOf(lease), revoked)
+        assertEquals(ErrorCode.NOT_READY,
+            (endpoint.perform(UiActionRequest(lease, "window", 0, null, "after-revoke", UiAction.Back, 100)) as ActionResult.Rejected).code)
+    }
 }

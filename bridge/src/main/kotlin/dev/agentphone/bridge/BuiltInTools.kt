@@ -70,7 +70,7 @@ internal fun ToolRegistry.registerLegacyCatalog(catalog: AppCatalogPort) {
 }
 
 internal fun ToolRegistry.registerApps(apps: AppManagerPort) {
-    add("apps_list", "先查容器应用。apps 含 appId、displayName、packageName、版本、source、ready 和装入阶段 state。跳过 isSelf 的 dsh。缺应用先 app_install，已就绪再 app_open。",
+    add("apps_list", "先查容器应用。ready/installReady 表示装入与目录已就绪，不表示 guest 进程存活。sessionState 和 sessionProcessAlive 描述当前离屏会话的状态与可验证进程证据，NOT_OPEN 表示没有活动离屏会话，null 表示无可验证证据。跳过 isSelf 的 dsh。缺应用先 app_install，装入就绪后再 app_open。",
         SideEffect.READ_ONLY) {
         apps.list(10_000).encode { mapOf("apps" to it.map(::appMap)) }
     }
@@ -124,7 +124,7 @@ internal fun ToolRegistry.registerOpen(sessions: OffscreenSessionManager?, apps:
 }
 
 internal fun ToolRegistry.registerSessions(sessions: OffscreenSessionManager) {
-    add("session_status", "传 sessionId 和 epoch 查询 session 的状态、窗口和显示。用户接管时返回 PAUSED_USER_TAKEOVER，等用户切走后再次查询可自动恢复。租约过期返回 SESSION_EXPIRED。",
+    add("session_status", "传 sessionId 和 epoch 查询真实 session 状态、窗口和显示。READY 由当前 guest 窗口声明确认。用户接管时返回 PAUSED_USER_TAKEOVER，等用户切走后再次查询可自动恢复。窗口切换或 Binder 重连期间可能返回 NOT_READY 并给出可重试的 currentWindowId。空闲租约在活动续租后保持存活，10 分钟无活动后进入 1 分钟宽限，随后才关闭。",
         SideEffect.READ_ONLY, leaseFields + timeoutField, leaseFields.keys) { call ->
         sessions.status(call.lease(), call.timeout()).sessionResult()
     }

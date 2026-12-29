@@ -20,17 +20,47 @@ package dev.agentphone.offscreen
 object GuestCrashLog {
     private val stages = setOf("guest_crash", "process_died")
 
+    enum class Kind { MAIN_PROCESS, RENDERER_OR_WEBVIEW_CHILD, TBS_NATIVE, UNKNOWN }
+    data class Event(val line: String, val packageName: String, val processName: String, val kind: Kind)
+
+    /** Classifies generic process evidence without relying on an application name. */
+    fun classify(line: String, packageName: String, processName: String): Kind {
+        val lower = line.lowercase()
+        val child = processName != packageName &&
+            (processName.startsWith("$packageName:") || processName.contains(":"))
+        val native = lower.contains("native") || lower.contains("signal") ||
+            lower.contains("tombstone") || lower.contains("abort")
+        val webviewKernel = lower.contains("tbs") || lower.contains("x5") ||
+            lower.contains("webview")
+        return when {
+            native && webviewKernel -> Kind.TBS_NATIVE
+            child -> Kind.RENDERER_OR_WEBVIEW_CHILD
+            processName == packageName -> Kind.MAIN_PROCESS
+            else -> Kind.UNKNOWN
+        }
+    }
+
+    /** First matching process death, including renderer/native classification. */
+    fun findEvent(text: String, pkg: String): Event? {
+        if (pkg.isBlank()) return null
+        for (raw in text.lineSequence()) {
+            val line = raw.trim()
+            if (line.isEmpty()) continue
+            val fields = parse(line)
+            if (fields["stage"] !in stages || fields["pkg"] != pkg) continue
+            val process = fields["process"] ?: continue
+            return Event(line, pkg, process, classify(line, pkg, process))
+        }
+        return null
+    }
+
     /** Returns the first matching crash line for [pkg]'s main process, or null. */
     fun findMainProcessCrash(text: String, pkg: String): String? {
         if (pkg.isBlank()) return null
         for (raw in text.lineSequence()) {
             val line = raw.trim()
             if (line.isEmpty()) continue
-            val fields = HashMap<String, String>()
-            for (token in line.split(Regex("\\s+"))) {
-                val eq = token.indexOf('=')
-                if (eq > 0) fields[token.substring(0, eq)] = token.substring(eq + 1)
-            }
+            val fields = parse(line)
             if (fields["stage"] !in stages) continue
             if (fields["pkg"] != pkg) continue
             // Main process only; missing process field is not proof.
@@ -38,5 +68,14 @@ object GuestCrashLog {
             return line
         }
         return null
+    }
+
+    private fun parse(line: String): HashMap<String, String> {
+        val fields = HashMap<String, String>()
+        for (token in line.split(Regex("\\s+"))) {
+            val eq = token.indexOf('=')
+            if (eq > 0) fields[token.substring(0, eq)] = token.substring(eq + 1)
+        }
+        return fields
     }
 }

@@ -60,8 +60,11 @@ public class IWindowSessionProxy extends BinderInvocationStub {
     // re-assertion. Bounded LRU; remove/removeImmediate clear entries.
     static final class Applied {
         int type; IBinder token; boolean notFocusable; int displayId;
-        Applied(int t, IBinder tok, boolean nf, int display) {
+        String pkg; long epoch; String sessionId;
+        Applied(int t, IBinder tok, boolean nf, int display, String guestPkg,
+                long leaseEpoch, String leaseSessionId) {
             type = t; token = tok; notFocusable = nf; displayId = display;
+            pkg = guestPkg; epoch = leaseEpoch; sessionId = leaseSessionId;
         }
     }
     static final int APPLIED_CAP = 64;
@@ -76,11 +79,98 @@ public class IWindowSessionProxy extends BinderInvocationStub {
     static final AtomicInteger RELAYOUT_LOGS = new AtomicInteger();
     static final AtomicInteger STALE_RELAYOUT_LOGS = new AtomicInteger();
 
+    /** Drop per-window state as soon as the package config advances or is cleared. */
+    static void pruneApplied(String pkg, OffscreenDisplay.Entry current) {
+        if (pkg == null || pkg.isEmpty()) return;
+        synchronized (APPLIED) {
+            java.util.Iterator<java.util.Map.Entry<IBinder, Applied>> iterator = APPLIED.entrySet().iterator();
+            while (iterator.hasNext()) {
+                Applied applied = iterator.next().getValue();
+                if (!pkg.equals(applied.pkg)) continue;
+                boolean matches = current != null && applied.displayId == current.displayId
+                        && applied.epoch == current.epoch
+                        && applied.sessionId.equals(current.sessionId);
+                if (!matches) {
+                    iterator.remove();
+                    EngineDiag.log("offscreen", "stage=window_relayout_stale_config"
+                            + " stageDetail=window_applied_pruned pkg=" + pkg
+                            + " oldDisplay=" + applied.displayId
+                            + " oldEpoch=" + applied.epoch
+                            + " currentDisplay=" + (current == null ? -1 : current.displayId)
+                            + " currentEpoch=" + (current == null ? -1 : current.epoch));
+                }
+            }
+            clearLastAppliedIfUnused(pkg);
+        }
+    }
+
+    private static void clearLastAppliedIfUnused(String pkg) {
+        synchronized (APPLIED) {
+            for (Applied applied : APPLIED.values()) {
+                if (pkg.equals(applied.pkg)
+                        && applied.displayId == OffscreenDisplay.lastAppliedDisplay
+                        && applied.epoch == OffscreenDisplay.lastAppliedEpoch
+                        && applied.sessionId.equals(OffscreenDisplay.lastAppliedSessionId)) return;
+            }
+        }
+        if (OffscreenDisplay.lastAppliedPkg.equals(pkg)
+                && OffscreenDisplay.lastAppliedEpoch > 0) {
+            OffscreenDisplay.clearLastApplied(pkg, OffscreenDisplay.lastAppliedDisplay,
+                    OffscreenDisplay.lastAppliedEpoch, OffscreenDisplay.lastAppliedSessionId);
+        }
+    }
+
+    /** Guest session revoke clears all binder rewrites owned by that exact lease. */
+    public static void clearAppliedForLease(String pkg, long epoch, String sessionId) {
+        if (pkg == null || sessionId == null || epoch <= 0) return;
+        int removed = 0;
+        synchronized (APPLIED) {
+            java.util.Iterator<java.util.Map.Entry<IBinder, Applied>> iterator = APPLIED.entrySet().iterator();
+            while (iterator.hasNext()) {
+                Applied applied = iterator.next().getValue();
+                if (pkg.equals(applied.pkg) && applied.epoch == epoch
+                        && sessionId.equals(applied.sessionId)) {
+                    iterator.remove();
+                    removed++;
+                }
+            }
+            if (OffscreenDisplay.lastAppliedPkg.equals(pkg)
+                    && OffscreenDisplay.lastAppliedEpoch == epoch
+                    && OffscreenDisplay.lastAppliedSessionId.equals(sessionId)) {
+                clearLastAppliedIfUnused(pkg);
+            }
+        }
+        EngineDiag.log("offscreen", "stage=window_applied_lease_cleared pkg=" + pkg
+                + " epoch=" + epoch + " removed=" + removed);
+    }
+
     private static IBinder windowBinder(Object[] args) {
         if (args.length == 0 || args[0] == null) return null;
         if (args[0] instanceof IBinder) return (IBinder) args[0];
         if (args[0] instanceof IInterface) return ((IInterface) args[0]).asBinder();
         return null;
+    }
+
+    /** Requests the guest-side bounded Activity rebuild without waiting on the UI thread. */
+    private static void requestWindowRebuild(OffscreenDisplay.Entry current, int appliedDisplay) {
+        if (current == null || current.displayId <= 0 || current.displayId == appliedDisplay) return;
+        long started = android.os.SystemClock.elapsedRealtime();
+        try {
+            Class<?> agent = Class.forName("dev.agentphone.offscreen.GuestProcessAgent");
+            agent.getMethod("requestWindowRebuildForStaleConfig", String.class, String.class,
+                    long.class, String.class, int.class, int.class)
+                    .invoke(null, current.pkg, current.appId, current.epoch, current.sessionId,
+                            current.displayId, appliedDisplay);
+            EngineDiag.log("offscreen", "stage=window_rebuild_dispatch pkg=" + current.pkg
+                    + " epoch=" + current.epoch + " applied=" + appliedDisplay
+                    + " target=" + current.displayId + " elapsedMs="
+                    + (android.os.SystemClock.elapsedRealtime() - started));
+        } catch (Throwable failure) {
+            EngineDiag.log("offscreen", "stage=window_rebuild_dispatch_failed pkg=" + current.pkg
+                    + " epoch=" + current.epoch + " applied=" + appliedDisplay
+                    + " target=" + current.displayId + " elapsedMs="
+                    + (android.os.SystemClock.elapsedRealtime() - started), failure);
+        }
     }
 
     @ProxyMethod("addToDisplay")
@@ -121,16 +211,20 @@ public class IWindowSessionProxy extends BinderInvocationStub {
                 lp.token = null;
                 lp.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
                 IBinder wb = windowBinder(args);
-                if (wb != null) APPLIED.put(wb, new Applied(lp.type, lp.token, true, target));
+                // Replace any previous failed/old record before the system
+                // result is known. Only a successful add becomes proof.
+                if (wb != null) {
+                    Applied previous = APPLIED.remove(wb);
+                    if (previous != null) clearLastAppliedIfUnused(previous.pkg);
+                }
             }
             try {
                 Object result = method.invoke(who, args);
                 if (!redirect && mainWin && result instanceof Integer
                         && ((Integer) result).intValue() >= 0
                         && origDisplay instanceof Integer) {
-                    OffscreenDisplay.lastAppliedDisplay = (Integer) origDisplay;
-                    OffscreenDisplay.lastAppliedPkg = OffscreenDisplay.guestPkg();
-                    OffscreenDisplay.lastAppliedAtMs = System.currentTimeMillis();
+                    OffscreenDisplay.recordApplied(OffscreenDisplay.guestPkg(), null,
+                            (Integer) origDisplay);
                 }
                 if (redirect) {
                     EngineDiag.log("offscreen", "stage=window_add kind=" + kind
@@ -141,9 +235,11 @@ public class IWindowSessionProxy extends BinderInvocationStub {
                             + " pid=" + android.os.Process.myPid());
                     if (mainWin && result instanceof Integer
                             && ((Integer) result).intValue() >= 0) {
-                        OffscreenDisplay.lastAppliedDisplay = target;
-                        OffscreenDisplay.lastAppliedPkg = OffscreenDisplay.guestPkg();
-                        OffscreenDisplay.lastAppliedAtMs = System.currentTimeMillis();
+                        IBinder wb = windowBinder(args);
+                        String guest = OffscreenDisplay.guestPkg();
+                        if (wb != null) APPLIED.put(wb, new Applied(lp.type, lp.token, true,
+                                target, guest, entry.epoch, entry.sessionId));
+                        OffscreenDisplay.recordApplied(guest, entry, target);
                     }
                 }
                 // WMS rejects sub/follow windows on a VD mostly via a
@@ -202,15 +298,25 @@ public class IWindowSessionProxy extends BinderInvocationStub {
             // carry PhoneWindow's original type/token/flags.
             IBinder wb = windowBinder(args);
             Applied ap = wb == null ? null : APPLIED.get(wb);
+            // entry() prunes records from old leases. Capture this window's
+            // applied value first so a config advance still triggers repair.
+            OffscreenDisplay.Entry current = OffscreenDisplay.entry();
             boolean reasserted = false;
+            if (ap != null && (current == null || !ap.pkg.equals(OffscreenDisplay.guestPkg())
+                    || ap.displayId != current.displayId || ap.epoch != current.epoch
+                    || !ap.sessionId.equals(current.sessionId))) {
+                APPLIED.remove(wb);
+                clearLastAppliedIfUnused(ap.pkg);
+                EngineDiag.log("offscreen", "stage=window_relayout_stale_config"
+                        + " appliedDisplay=" + ap.displayId
+                        + " currentTarget=" + (current == null ? -1 : current.displayId)
+                        + " appliedEpoch=" + ap.epoch
+                        + " currentEpoch=" + (current == null ? -1 : current.epoch)
+                        + " action=drop_old_rewrite_request_bounded_rebuild");
+                requestWindowRebuild(current, ap.displayId);
+                ap = null;
+            }
             if (ap != null) {
-                int cur = OffscreenDisplay.targetDisplayId();
-                if (cur != ap.displayId && STALE_RELAYOUT_LOGS.incrementAndGet() <= 8) {
-                    EngineDiag.log("offscreen", "stage=window_relayout_stale_config"
-                            + " appliedDisplay=" + ap.displayId + " currentTarget=" + cur
-                            + " guest=" + OffscreenDisplay.guestPkg()
-                            + " (reassert until window recreate)");
-                }
                 if (lp != null) {
                     lp.type = ap.type;
                     lp.token = ap.token;
@@ -248,7 +354,12 @@ public class IWindowSessionProxy extends BinderInvocationStub {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             IBinder wb = windowBinder(args);
-            if (wb != null) APPLIED.remove(wb);
+            Applied applied = wb == null ? null : APPLIED.remove(wb);
+            if (applied != null) {
+                clearLastAppliedIfUnused(applied.pkg);
+                EngineDiag.log("offscreen", "stage=window_applied_removed pkg=" + applied.pkg
+                        + " display=" + applied.displayId + " epoch=" + applied.epoch);
+            }
             return method.invoke(who, args);
         }
     }

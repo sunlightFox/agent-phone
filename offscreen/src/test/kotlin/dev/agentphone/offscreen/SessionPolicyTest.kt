@@ -6,6 +6,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SessionPolicyTest {
+    @Test fun activeCallsRenewTheIdleLeaseAndGraceDoesNotExpireImmediately() {
+        var now = 0L
+        val lease = SessionLease(SessionId("ttl"), 1)
+        val tracker = LeaseActivityTracker(LeaseTtlPolicy(idleMillis = 100, graceMillis = 20)) { now }
+        tracker.start(lease)
+        now = 90_000_000L
+        assertEquals(LeaseTtlState.ACTIVE, tracker.renew(lease))
+        now = 180_000_000L
+        assertEquals(LeaseTtlState.ACTIVE, tracker.renew(lease))
+        now = 285_000_000L
+        assertEquals(LeaseTtlState.GRACE, tracker.renew(lease))
+        now = 300_000_000L
+        assertEquals(LeaseTtlState.ACTIVE, tracker.check(lease))
+        now = 421_000_000L
+        assertEquals(LeaseTtlState.EXPIRED, tracker.check(lease))
+    }
+
+    @Test fun binderReconnectBackoffIsBounded() {
+        assertEquals(5, BinderReconnectPolicy.MAX_ATTEMPTS)
+        assertEquals(listOf(250L, 500L, 1_000L, 2_000L, 2_000L),
+            (1..BinderReconnectPolicy.MAX_ATTEMPTS).map(BinderReconnectPolicy::delayMillis))
+    }
+
     @Test fun readyCanPauseAndResumeWithTheSameLeaseAndWindowCanAdvance() {
         val state = LeaseStateMachine(); val starting = state.begin(AppId("probe")); assertFalse(state.valid(starting.lease))
         state.displayAllocated(starting.lease, 17)

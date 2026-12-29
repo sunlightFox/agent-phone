@@ -34,7 +34,9 @@ import android.util.Log;
 import android.webkit.WebView;
 
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Field;
 import java.security.Security;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -91,6 +93,10 @@ import top.niunaijun.blackbox.core.system.JarManager;
 public class BActivityThread extends IBActivityThread.Stub {
     @Override public android.os.Bundle guestActivity() {
         return GuestActivityEvidence.current;
+    }
+
+    @Override public android.os.Bundle guestSignalSnapshot(String endpointUrls) {
+        return GuestSignalCollector.collect(endpointUrls);
     }
 
     @Override public android.os.IBinder guestUiBinder() {
@@ -253,6 +259,12 @@ public class BActivityThread extends IBActivityThread.Stub {
                     Slog.e(TAG, detail + " cause=" + error);
                 } else {
                     EngineDiag.log("process", detail, error);
+                    try {
+                        top.niunaijun.blackbox.BlackBoxCore.getBActivityManager()
+                                .reportGuestCrash(crashSignature(error));
+                    } catch (Throwable reportFailure) {
+                        Slog.w(TAG, "Unable to report guest crash to supervisor", reportFailure);
+                    }
                 }
             } catch (Throwable ignored) {
             }
@@ -269,11 +281,17 @@ public class BActivityThread extends IBActivityThread.Stub {
      *  （旧容器 AgentProcessPolicy 同判定）。这类进程自装 seccomp，
      *  引擎注入代码在其中不得做周期/崩溃文件 IO。 */
     static boolean isChromiumChildProcess(String processName) {
-        if (processName == null) return false;
-        int colon = processName.lastIndexOf(':');
-        if (colon < 0 || colon == processName.length() - 1) return false;
-        return processName.substring(colon + 1)
-                .matches("(sandboxed|privileged)_process\\d+");
+        return top.niunaijun.blackbox.utils.ChromiumProcessPolicy
+                .isChildProcess(processName);
+    }
+
+    private static String crashSignature(Throwable error) {
+        Throwable root = error;
+        while (root.getCause() != null && root.getCause() != root) root = root.getCause();
+        StackTraceElement[] stack = root.getStackTrace();
+        String location = stack.length == 0 ? "unknown" : stack[0].getClassName()
+                + "." + stack[0].getMethodName();
+        return root.getClass().getName() + "@" + location;
     }
 
     /**
@@ -354,6 +372,166 @@ public class BActivityThread extends IBActivityThread.Stub {
             Slog.w(TAG, "shared_lib dex ensure failed pkg=" + packageName
                     + " process=" + processName + " err=" + t);
         }
+    }
+
+    /**
+     * addDexPath does not consistently update DexPathList's native search
+     * elements on Android releases used by Chrome.  Append the application
+     * and shared-APK native directories before any guest Application.onCreate
+     * can call System.loadLibrary.
+     */
+    private static void ensureSharedLibraryNativePaths(Object loadedApk,
+            ApplicationInfo applicationInfo, String packageName,
+            String processName) {
+        boolean chromiumChild = isChromiumChildProcess(processName);
+        try {
+            ClassLoader loader = BRLoadedApk.get(loadedApk).getClassLoader();
+            if (loader == null || applicationInfo == null) return;
+            String abi = Build.CPU_ABI;
+            if (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0) {
+                abi = Build.SUPPORTED_ABIS[0];
+            }
+            List<String> paths = top.niunaijun.blackbox.utils.SharedLibraryLogic
+                    .nativeLibraryPaths(applicationInfo.nativeLibraryDir,
+                            applicationInfo.sharedLibraryFiles, abi,
+                            path -> new File(path).exists());
+            if (paths.isEmpty()) {
+                String detail = "stage=shared_lib_native_none pkg=" + packageName
+                        + " process=" + processName + " abi=" + abi
+                        + " nativeLibraryDir=" + applicationInfo.nativeLibraryDir
+                        + " sharedLibraryFiles="
+                        + Arrays.toString(applicationInfo.sharedLibraryFiles);
+                Slog.w(TAG, detail);
+                if (!chromiumChild) EngineDiag.log("compat", detail);
+                return;
+            }
+
+            // Prefer the class-loader API when available. It rebuilds both
+            // nativeLibraryDirectories and nativeLibraryPathElements on the
+            // Android release. Keep APK candidates here because modern
+            // extractNativeLibs=false installs load directly from the zip.
+            List<String> directoryPaths = new ArrayList<>();
+            for (String path : paths) {
+                if (new File(path).isDirectory()) directoryPaths.add(path);
+            }
+            Method addNativePath = findNativePathMethod(loader.getClass());
+            if (addNativePath != null && !paths.isEmpty()) {
+                try {
+                    addNativePath.invoke(loader, paths);
+                    String detail = "stage=shared_lib_native pkg=" + packageName
+                            + " process=" + processName + " abi=" + abi
+                            + " added=" + paths + " directories=" + directoryPaths
+                            + " via=classloader_addNativePath";
+                    Slog.i(TAG, detail);
+                    if (!chromiumChild) EngineDiag.log("compat", detail);
+                    return;
+                } catch (Throwable ignored) {
+                    // Fall back to DexPathList reflection below. The failure
+                    // is included in the final detail rather than blocking it.
+                }
+            }
+
+            Field pathListField = findField(loader.getClass(), "pathList");
+            if (pathListField == null) throw new NoSuchFieldException("pathList");
+            Object pathList = pathListField.get(loader);
+            Field dirsField = findField(pathList.getClass(), "nativeLibraryDirectories");
+            if (dirsField == null) throw new NoSuchFieldException("nativeLibraryDirectories");
+            Object oldDirs = dirsField.get(pathList);
+            List<File> merged = new ArrayList<>();
+            if (oldDirs instanceof List) {
+                for (Object value : (List<?>) oldDirs) if (value instanceof File) {
+                    merged.add((File) value);
+                }
+            } else if (oldDirs instanceof File[]) {
+                merged.addAll(Arrays.asList((File[]) oldDirs));
+            }
+            List<String> added = new ArrayList<>();
+            for (String path : directoryPaths) {
+                File file = new File(path);
+                if (!merged.contains(file)) {
+                    merged.add(file);
+                    added.add(path);
+                }
+            }
+            if (oldDirs instanceof File[]) dirsField.set(pathList, merged.toArray(new File[0]));
+            else dirsField.set(pathList, merged);
+
+            Field elementsField = findField(pathList.getClass(), "nativeLibraryPathElements");
+            if (elementsField != null && !added.isEmpty()) {
+                List<IOException> suppressed = new ArrayList<>();
+                Object elements = makeNativePathElements(pathList.getClass(), merged, suppressed);
+                if (elements != null) elementsField.set(pathList, elements);
+            }
+            String detail = "stage=shared_lib_native pkg=" + packageName
+                    + " process=" + processName + " abi=" + abi
+                    + " added=" + added + " candidates=" + paths + " all=" + merged
+                    + " via=dexpathlist_reflection";
+            Slog.i(TAG, detail);
+            if (!chromiumChild) EngineDiag.log("compat", detail);
+        } catch (Throwable error) {
+            String detail = "stage=shared_lib_native_failed pkg=" + packageName
+                    + " process=" + processName + " err=" + error;
+            Slog.w(TAG, detail);
+            if (!chromiumChild) EngineDiag.log("compat", detail);
+        }
+    }
+
+    private static Field findField(Class<?> type, String name) {
+        Class<?> cursor = type;
+        while (cursor != null) {
+            try {
+                Field field = cursor.getDeclaredField(name);
+                field.setAccessible(true);
+                return field;
+            } catch (Throwable ignored) {
+                cursor = cursor.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static Method findNativePathMethod(Class<?> type) {
+        Class<?> cursor = type;
+        while (cursor != null) {
+            for (Method method : cursor.getDeclaredMethods()) {
+                if (!"addNativePath".equals(method.getName())
+                        || method.getParameterTypes().length != 1) continue;
+                Class<?> parameter = method.getParameterTypes()[0];
+                if (java.util.Collection.class.isAssignableFrom(parameter)
+                        || java.util.List.class.isAssignableFrom(parameter)) {
+                    try {
+                        method.setAccessible(true);
+                        return method;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            cursor = cursor.getSuperclass();
+        }
+        return null;
+    }
+
+    private static Object makeNativePathElements(Class<?> pathListClass,
+            List<File> directories, List<IOException> suppressed) {
+        for (Method method : pathListClass.getDeclaredMethods()) {
+            if (!"makePathElements".equals(method.getName())) continue;
+            try {
+                method.setAccessible(true);
+                Class<?>[] types = method.getParameterTypes();
+                if (types.length == 2 && List.class.isAssignableFrom(types[0])
+                        && List.class.isAssignableFrom(types[1])) {
+                    return method.invoke(null, directories, suppressed);
+                }
+                if (types.length == 3 && List.class.isAssignableFrom(types[0])
+                        && File.class.isAssignableFrom(types[1])
+                        && List.class.isAssignableFrom(types[2])) {
+                    return method.invoke(null, directories, null, suppressed);
+                }
+            } catch (Throwable ignored) {
+                // Try the next API-specific overload.
+            }
+        }
+        return null;
     }
 
     public boolean isInit() {
@@ -542,8 +720,23 @@ public class BActivityThread extends IBActivityThread.Stub {
             }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            WebView.setDataDirectorySuffix(getUserId() + ":" + packageName + ":" + processName);
+            // Chromium owns its profile layout and never uses Android WebView
+            // storage. Keep the historical suffix for ordinary guests, while
+            // avoiding a WebView global mutation in Chromium child processes.
+            if (!isChromiumChildProcess(processName)) {
+                WebView.setDataDirectorySuffix(getUserId() + ":" + packageName + ":" + processName);
+            }
         }
+
+        // Establish both dex and native shared-library paths before native
+        // initialization and before the guest Application can load Chrome.
+        ensureSharedLibraryDexPaths(loadedApk, applicationInfo,
+                packageName, processName);
+        ensureSharedLibraryNativePaths(loadedApk, applicationInfo,
+                packageName, processName);
+        top.niunaijun.blackbox.core.system.GuestNativeCrashDiagnostics.logBindContext(
+                packageName, processName, android.os.Process.myPid(), applicationInfo,
+                BRLoadedApk.get(loadedApk).getClassLoader());
 
         VirtualRuntime.setupRuntime(processName, applicationInfo);
 
@@ -578,10 +771,6 @@ public class BActivityThread extends IBActivityThread.Stub {
         }
         Application application;
         try {
-            // 共享库（apache legacy/trichrome 等）显式补进 guest
-            // 类加载器，须在 makeApplication 前，daemon 子进程同理。
-            ensureSharedLibraryDexPaths(loadedApk, applicationInfo,
-                    packageName, processName);
             onBeforeCreateApplication(packageName, processName, packageContext);
             
             
@@ -635,7 +824,12 @@ public class BActivityThread extends IBActivityThread.Stub {
             AppInstrumentation.get().callApplicationOnCreate(application);
             onAfterApplicationOnCreate(packageName, processName, application);
 
-            HookManager.get().checkEnv(HCallbackProxy.class);
+            // A Chromium sandbox/privileged child installs seccomp itself.
+            // Do not re-install the callback proxy after the child identity is
+            // known. The initial host-stub hook setup is audited separately.
+            if (!isChromiumChildProcess(processName)) {
+                HookManager.get().checkEnv(HCallbackProxy.class);
+            }
         } catch (Exception e) {
             Slog.e(TAG, "Critical error in handleBindApplication", e);
             throw new RuntimeException("Unable to makeApplication", e);

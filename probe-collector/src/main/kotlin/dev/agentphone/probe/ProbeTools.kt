@@ -16,10 +16,10 @@ object ProbeTools {
     private val number = JsonSchema(JsonType.NUMBER)
 
     fun collect(collector: ProbeCollector, arguments: Map<String, Any?>): Map<String, Any?> {
-        val allowed = setOf("kind", "appId", "packageName", "pairId", "side", "actor", "endpointUrl", "evidenceLevel", "launchType", "timeoutMs", "durationSeconds", "orderIndex", "scrollSeconds", "frameSource", "windowMinutes", "runMinutes")
+        val allowed = setOf("kind", "appId", "packageName", "pairId", "side", "actor", "endpointUrl", "signalEndpointUrls", "evidenceLevel", "launchType", "timeoutMs", "durationSeconds", "orderIndex", "scrollSeconds", "frameSource", "windowMinutes", "runMinutes")
         require(arguments.keys.all { it in allowed }) { "unknown probe parameter" }
         val kind = arguments.requiredString("kind")
-        require(kind in setOf("network", "cold_launch", "frames", "crash_count")) { "unsupported kind" }
+        require(kind in setOf("network", "signals", "cold_launch", "frames", "crash_count")) { "unsupported kind" }
         val levelText = arguments.optionalString("evidenceLevel") ?: "UNKNOWN"
         val level = runCatching { EvidenceLevel.valueOf(levelText) }.getOrElse { throw IllegalArgumentException("invalid evidenceLevel") }
         val request = ProbeRequest(
@@ -30,6 +30,7 @@ object ProbeTools {
             side = arguments.requiredString("side"),
             actor = arguments.optionalString("actor") ?: "unknown",
             endpointUrl = arguments.optionalString("endpointUrl"),
+            signalEndpointUrls = arguments.optionalString("signalEndpointUrls")?.split(',')?.map(String::trim)?.filter(String::isNotEmpty).orEmpty(),
             evidenceLevel = level,
             launchType = arguments.optionalString("launchType") ?: "cold_all",
             timeoutMs = arguments.optionalInteger("timeoutMs") ?: 30_000L,
@@ -61,7 +62,7 @@ object ProbeTools {
     fun register(registry: ToolRegistry, collector: ProbeCollector) {
         val properties = linkedMapOf(
             "kind" to string, "appId" to string, "packageName" to string, "pairId" to string,
-            "side" to string, "actor" to JsonSchema(JsonType.STRING, enumValues = listOf("manual", "agent")), "endpointUrl" to string, "evidenceLevel" to string,
+            "side" to string, "actor" to JsonSchema(JsonType.STRING, enumValues = listOf("manual", "agent")), "endpointUrl" to string, "signalEndpointUrls" to string, "evidenceLevel" to string,
             "launchType" to string, "timeoutMs" to number, "durationSeconds" to number,
             "orderIndex" to number, "scrollSeconds" to number, "frameSource" to string, "windowMinutes" to number,
             "runMinutes" to number,

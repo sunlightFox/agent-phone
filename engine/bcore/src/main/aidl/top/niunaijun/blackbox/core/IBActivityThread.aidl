@@ -26,6 +26,8 @@ interface IBActivityThread {
 
     void scheduleReceiver(in ReceiverData data);
     android.os.Bundle guestActivity();
+    // Read-only environment signal snapshot collected in the guest process.
+    android.os.Bundle guestSignalSnapshot(String endpointUrls);
     // Offscreen control channel + window migration (old container route).
     IBinder guestUiBinder();
     boolean recreateTopActivity();

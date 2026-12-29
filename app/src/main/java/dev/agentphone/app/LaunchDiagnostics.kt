@@ -23,6 +23,12 @@ internal fun launchDiagnostic(record: CatalogRecord?, result: LaunchResult): Lau
         "UNSUPPORTED_MODE" -> "请使用支持手动前台打开的容器内核后重试。"
         "SIGNING_MISMATCH", "SIGNATURE_MISMATCH" -> "请核对应用签名并重新装入可信来源。"
         "SOURCE_UNAVAILABLE", "NOT_READY" -> "请在桌面检查装入状态，恢复来源后重试。"
+        "CRASH_FUSE_OPEN" -> "guest 正在熔断冷却，请稍候点击重试。"
+        "GUEST_CRASHED" -> "guest 打开后崩溃，请查看诊断日志，稍候点击重试。"
+        "WINDOW_TIMEOUT", "MIGRATION_TIMEOUT", "APPLIED_MISMATCH" ->
+            "窗口未在限定时间出现，请点击重试，仍失败则关闭会话后重开。"
+        "BINDER_DEAD" -> "guest 控制通道已断开，请关闭会话后点击重试。"
+        "IO_FAILURE" -> "引擎未确认 guest 窗口，请查看 engine.log 的 crash_fuse_open、process_died 或 window_timeout 后重试。"
         else -> "请检查装入状态后重试。若仍失败，请复制完整错误反馈。"
     }
     val body = buildString {

@@ -48,6 +48,12 @@ MUST_MATCH_FIELDS = [
     "metered",
     "roaming",
     "vpn_active",
+    "capability_internet",
+    "capability_not_restricted",
+    "capability_not_suspended",
+    "capability_not_vpn",
+    "cleartext_permitted",
+    "cleartext_policy_source",
     # Wi-Fi (hashes; redacted state must also agree)
     "wifi_ssid_hash",
     "wifi_bssid_hash",
@@ -106,14 +112,26 @@ def normalize(field: str, value: Any) -> Any:
 def compare_must_match(field: str, native: Dict[str, Any], container: Dict[str, Any]) -> Dict[str, Any]:
     nv, cv = native.get(field), container.get(field)
     unavailable = set(native.get("api_unavailable") or []) | set(container.get("api_unavailable") or [])
+    # Older records predate a field. They remain readable and are explicitly
+    # marked as not collected. New records include every field in the schema.
+    if field not in native and field not in container:
+        return {"field": field, "verdict": "NOT_COLLECTED", "native": None,
+                "container": None, "note": "field was absent from both records"}
     if nv is None or cv is None or field in unavailable:
-        return {"field": field, "verdict": "UNAVAILABLE", "native": nv, "container": cv}
+        reason = "api_unavailable" if field in unavailable else "null value"
+        return {"field": field, "verdict": "UNAVAILABLE", "native": nv,
+                "container": cv, "note": reason}
     verdict = "MATCH" if normalize(field, nv) == normalize(field, cv) else "MISMATCH"
-    return {"field": field, "verdict": verdict, "native": nv, "container": cv}
+    basis = "equal normalized values" if verdict == "MATCH" else "normalized values differ"
+    return {"field": field, "verdict": verdict, "native": nv, "container": cv,
+            "note": basis}
 
 
 def compare_scoped(field: str, native: Dict[str, Any], container: Dict[str, Any]) -> Dict[str, Any]:
     nv, cv = native.get(field), container.get(field)
+    if field not in native and field not in container:
+        return {"field": field, "verdict": "NOT_COLLECTED", "native": None,
+                "container": None, "note": "field was absent from both records"}
     format_field = field.replace("_hash", "_format_ok")
     n_ok = native.get(format_field)
     c_ok = container.get(format_field)
@@ -140,8 +158,16 @@ def compare_presence(native: Dict[str, Any], container: Dict[str, Any]) -> List[
                      "native": native.get(field), "container": container.get(field),
                      "note": note})
 
+    def skip_if_absent(field: str) -> bool:
+        if field not in native and field not in container:
+            row(field, "NOT_COLLECTED", "field was absent from both records")
+            return True
+        return False
+
     n_sys, c_sys = native.get("system_package_count"), container.get("system_package_count")
-    if not isinstance(n_sys, int) or not isinstance(c_sys, int):
+    if skip_if_absent("system_package_count"):
+        pass
+    elif not isinstance(n_sys, int) or not isinstance(c_sys, int):
         row("system_package_count", "UNAVAILABLE", "system package count not collected")
     elif c_sys >= max(1, int(n_sys * 0.9)):
         row("system_package_count", "MATCH", "container sees the system package set")
@@ -150,7 +176,9 @@ def compare_presence(native: Dict[str, Any], container: Dict[str, Any]) -> List[
             "container sees far fewer system packages than native")
 
     n_total, c_total = native.get("installed_package_count"), container.get("installed_package_count")
-    if not isinstance(n_total, int) or not isinstance(c_total, int):
+    if skip_if_absent("installed_package_count"):
+        pass
+    elif not isinstance(n_total, int) or not isinstance(c_total, int):
         row("installed_package_count", "UNAVAILABLE", "installed package count not collected")
     elif c_total >= 20:
         row("installed_package_count", "MATCH", "installed list is not near-empty")
@@ -158,7 +186,9 @@ def compare_presence(native: Dict[str, Any], container: Dict[str, Any]) -> List[
         row("installed_package_count", "MISMATCH", "installed list is near-empty")
 
     host_visible = container.get("host_package_visible")
-    if host_visible is None:
+    if skip_if_absent("host_package_visible"):
+        pass
+    elif host_visible is None:
         row("host_package_visible", "UNAVAILABLE", "host visibility not collected")
     elif host_visible:
         row("host_package_visible", "MISMATCH", "container package leaks into guest package list")
@@ -166,7 +196,9 @@ def compare_presence(native: Dict[str, Any], container: Dict[str, Any]) -> List[
         row("host_package_visible", "MATCH", "host package hidden from guest")
 
     n_inst, c_inst = native.get("installer_package"), container.get("installer_package")
-    if n_inst is None and c_inst is None:
+    if skip_if_absent("installer_package"):
+        pass
+    elif n_inst is None and c_inst is None:
         row("installer_package", "MATCH", "installer unknown on both sides")
     elif n_inst == c_inst:
         row("installer_package", "MATCH", "same installer")
@@ -177,12 +209,26 @@ def compare_presence(native: Dict[str, Any], container: Dict[str, Any]) -> List[
         row("installer_package", "MISMATCH", "different installer identity")
 
     n_vend, c_vend = native.get("vending_present"), container.get("vending_present")
-    if n_vend is None or c_vend is None:
+    if skip_if_absent("vending_present"):
+        pass
+    elif n_vend is None or c_vend is None:
         row("vending_present", "UNAVAILABLE", "Play presence not collected")
     elif n_vend == c_vend:
         row("vending_present", "MATCH", "Play presence agrees with reality")
     else:
         row("vending_present", "MISMATCH", "Play presence fabricated or hidden")
+
+    # Container traces are evidence, rather than a parity target. The host
+    # and guest are expected to have different private paths. Keep the values
+    # in the diff so a missing or incorrectly mapped path is visible without
+    # turning a real container path into a claimed host path.
+    for field in ("container_trace", "guest_process_name", "guest_data_dir_shape"):
+        if field not in native and field not in container:
+            row(field, "NOT_COLLECTED", "field was absent from both records")
+        elif container.get(field) in (None, "", {}, []):
+            row(field, "UNAVAILABLE", "guest trace was not readable")
+        else:
+            row(field, "RECORDED", "diagnostic-only container evidence; no parity claim")
     return rows
 
 

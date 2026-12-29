@@ -48,6 +48,20 @@ public class BActivityManagerService extends IBActivityManagerService.Stub imple
         return null;
     }
 
+    /** Collect signals in the selected guest process. No host values are copied. */
+    @Override public Bundle guestSignalSnapshot(String packageName, int userId, String endpointUrls) {
+        for (ProcessRecord process : BProcessManagerService.get().getPackageProcessAsUser(packageName, userId)) {
+            if (!packageName.equals(process.getPackageName()) || process.bActivityThread == null) continue;
+            try {
+                Bundle snapshot = process.bActivityThread.guestSignalSnapshot(endpointUrls);
+                if (snapshot != null && packageName.equals(snapshot.getString("app_id"))) return snapshot;
+            } catch (RemoteException ignored) {
+                // Guest exited while the read-only sample was in flight.
+            }
+        }
+        return null;
+    }
+
     /** Offscreen guest control binder from the guest process, if registered. */
     public IBinder guestUiBinder(String packageName, int userId) {
         for (ProcessRecord process : BProcessManagerService.get().getPackageProcessAsUser(packageName, userId)) {
@@ -377,12 +391,25 @@ public class BActivityManagerService extends IBActivityManagerService.Stub imple
     }
 
     @Override
+    public void reportGuestCrash(String signature) {
+        ProcessRecord process = BProcessManagerService.get().findProcessByPid(Binder.getCallingPid());
+        if (process == null) {
+            Slog.w(TAG, "Ignoring guest crash report from an untracked pid");
+            return;
+        }
+        String safeSignature = signature == null ? "unknown" : signature.substring(0,
+                Math.min(signature.length(), 256));
+        BProcessManagerService.get().recordGuestCrash(process, safeSignature);
+    }
+
+    @Override
     public void restartProcess(String packageName, String processName, int userId) throws RemoteException {
         BProcessManagerService.get().restartAppProcess(packageName, processName, userId);
     }
 
     @Override
     public void startActivity(Intent intent, int userId) {
+        resetCrashCircuitForExternalLaunch(intent);
         UserSpace userSpace = getOrCreateSpaceLocked(userId);
         synchronized (userSpace.mStack) {
             userSpace.mStack.startActivityLocked(userId, intent, null, null, null, -1, -1, null);
@@ -391,6 +418,7 @@ public class BActivityManagerService extends IBActivityManagerService.Stub imple
 
     @Override
     public int startActivityAms(int userId, Intent intent, String resolvedType, IBinder resultTo, String resultWho, int requestCode, int flags, Bundle options) throws RemoteException {
+        resetCrashCircuitForExternalLaunch(intent);
         UserSpace space = getOrCreateSpaceLocked(userId);
         synchronized (space.mStack) {
             return space.mStack.startActivityLocked(userId, intent, resolvedType, resultTo, resultWho, requestCode, flags, options);
@@ -399,9 +427,23 @@ public class BActivityManagerService extends IBActivityManagerService.Stub imple
 
     @Override
     public int startActivities(int userId, Intent[] intent, String[] resolvedType, IBinder resultTo, Bundle options) throws RemoteException {
+        if (BProcessManagerService.get().findProcessByPid(Binder.getCallingPid()) == null
+                && intent != null) {
+            for (Intent item : intent) resetCrashCircuitForExternalLaunch(item);
+        }
         UserSpace space = getOrCreateSpaceLocked(userId);
         synchronized (space.mStack) {
             return space.mStack.startActivitiesLocked(userId, intent, resolvedType, resultTo, options);
+        }
+    }
+
+    private static void resetCrashCircuitForExternalLaunch(Intent intent) {
+        if (intent == null || BProcessManagerService.get()
+                .findProcessByPid(Binder.getCallingPid()) != null) return;
+        String packageName = intent.getComponent() == null
+                ? intent.getPackage() : intent.getComponent().getPackageName();
+        if (packageName != null) {
+            BProcessManagerService.get().resetGuestCrashCircuitForManualLaunch(packageName);
         }
     }
 

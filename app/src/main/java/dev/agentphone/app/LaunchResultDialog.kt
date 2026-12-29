@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.dp
 internal fun LaunchResultDialog(
     diagnostic: LaunchDiagnostic,
     onDismiss: () -> Unit,
+    onRetry: (() -> Unit)? = null,
 ) {
     val clipboard = LocalClipboardManager.current
     AlertDialog(
@@ -38,8 +39,9 @@ internal fun LaunchResultDialog(
             TextButton(onClick = onDismiss) { Text("知道了") }
         },
         dismissButton = {
-            TextButton(onClick = { clipboard.setText(AnnotatedString(diagnostic.body)) }) {
-                Text("复制错误")
+            Column {
+                if (onRetry != null) TextButton(onClick = onRetry) { Text("重试") }
+                TextButton(onClick = { clipboard.setText(AnnotatedString(diagnostic.body)) }) { Text("复制错误") }
             }
         },
     )

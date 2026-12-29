@@ -66,8 +66,12 @@ class BuiltInToolsTest {
         assertEquals(2L, app["versionCode"])
         assertEquals("READY", app["state"])
         assertEquals(true, app["ready"])
+        assertEquals(true, app["installReady"])
+        assertEquals(null, app["sessionState"])
+        assertEquals(null, app["sessionProcessAlive"])
         val opened = call("app_open", mapOf("packageName" to "example.app"))
-        assertEquals(ref + mapOf("appId" to id.value, "state" to "READY", "windowId" to "w", "displayId" to 42),
+        assertEquals(ref + mapOf("appId" to id.value, "state" to "READY", "windowId" to "w", "displayId" to 42,
+            "processAlive" to true, "processEvidence" to "guest_window_status"),
             opened.content["session"])
         assertEquals(opened, call("session_status", ref))
         assertEquals("INVALID_PARAMS", call("app_open", mapOf("packageName" to "example.app", "appId" to id.value)).content["code"])

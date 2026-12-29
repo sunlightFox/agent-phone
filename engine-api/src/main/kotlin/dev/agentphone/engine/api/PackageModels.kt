@@ -115,6 +115,7 @@ enum class InstallErrorCode {
     NOT_REGISTERED,
     REVOKE_IN_PROGRESS,
     UNSUPPORTED_MODE,
+    GUEST_CRASHED,
 }
 
 internal val SHA256 = Regex("[0-9a-f]{64}")

@@ -63,7 +63,11 @@ public class PackageManagerCompat {
         pi.sharedUserId = p.mSharedUserId;
         pi.sharedUserLabel = p.mSharedUserLabel;
         pi.applicationInfo = generateApplicationInfo(p, flags, state, userId);
-        if (pi.applicationInfo != null) pi.splitNames = pi.applicationInfo.splitNames;
+        if (pi.applicationInfo != null) {
+            pi.splitNames = top.niunaijun.blackbox.utils.ChromiumPackagePolicy
+                    .splitNames(pi.applicationInfo.splitSourceDirs,
+                            pi.applicationInfo.splitNames);
+        }
 
         pi.firstInstallTime = firstInstallTime;
         pi.lastUpdateTime = lastUpdateTime;
@@ -307,6 +311,9 @@ public class PackageManagerCompat {
                     if (hostAi.splitSourceDirs != null) {
                         p.applicationInfo.splitSourceDirs = hostAi.splitSourceDirs.clone();
                     }
+                    if (hostAi.splitNames != null) {
+                        p.applicationInfo.splitNames = hostAi.splitNames.clone();
+                    }
                     if (hostAi.splitPublicSourceDirs != null) {
                         p.applicationInfo.splitPublicSourceDirs = hostAi.splitPublicSourceDirs.clone();
                     }
@@ -328,12 +335,55 @@ public class PackageManagerCompat {
         ai.publicSourceDir = sourceDir;
         ai.sourceDir = sourceDir;
         ai.uid = p.mExtras.appId;
+        // Keep clone references complete. LoadedApk uses these arrays when it
+        // builds both the dex path and the native namespace.
+        try {
+            if (p.applicationInfo.splitNames != null) {
+                ai.splitNames = p.applicationInfo.splitNames.clone();
+            }
+            if (p.applicationInfo.splitSourceDirs != null) {
+                ai.splitSourceDirs = p.applicationInfo.splitSourceDirs.clone();
+            }
+            if (p.applicationInfo.splitPublicSourceDirs != null) {
+                ai.splitPublicSourceDirs = p.applicationInfo.splitPublicSourceDirs.clone();
+            }
+        } catch (Throwable ignored) {}
 
 
         if (BuildCompat.isL()) {
-            BRApplicationInfoL.get(ai)._set_primaryCpuAbi(Build.CPU_ABI);
-            BRApplicationInfoL.get(ai)._set_scanPublicSourceDir(BRApplicationInfoL.get(baseApplication).scanPublicSourceDir());
-            BRApplicationInfoL.get(ai)._set_scanSourceDir(BRApplicationInfoL.get(baseApplication).scanSourceDir());
+            String hostPrimary = null;
+            try { hostPrimary = BRApplicationInfoL.get(p.applicationInfo).primaryCpuAbi(); }
+            catch (Throwable ignored) {}
+            java.util.List<String> apkAbis = new java.util.ArrayList<>();
+            try {
+                if (sourceDir != null) {
+                    String baseAbi = top.niunaijun.blackbox.utils.AbiUtils
+                            .bestAbi(new java.io.File(sourceDir));
+                    if (baseAbi != null) apkAbis.add(baseAbi);
+                }
+                if (ai.splitSourceDirs != null) {
+                    for (String split : ai.splitSourceDirs) {
+                        String splitAbi = top.niunaijun.blackbox.utils.AbiUtils
+                                .bestAbi(new java.io.File(split));
+                        if (splitAbi != null && !apkAbis.contains(splitAbi)) {
+                            apkAbis.add(splitAbi);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+            String primaryAbi = top.niunaijun.blackbox.utils.ChromiumPackagePolicy
+                    .choosePrimaryAbi(p.installOption.isFlag(InstallOption.FLAG_SYSTEM),
+                            hostPrimary, apkAbis, Build.SUPPORTED_ABIS, Build.CPU_ABI);
+            BRApplicationInfoL.get(ai)._set_primaryCpuAbi(primaryAbi);
+            try {
+                String secondary = BRApplicationInfoL.get(ai).secondaryCpuAbi();
+                BRApplicationInfoL.get(ai)._set_secondaryCpuAbi(
+                        top.niunaijun.blackbox.utils.ChromiumPackagePolicy
+                                .compatibleSecondaryAbi(primaryAbi, secondary));
+            } catch (Throwable ignored) {}
+            String scanDir = sourceDir == null ? null : new java.io.File(sourceDir).getParent();
+            BRApplicationInfoL.get(ai)._set_scanPublicSourceDir(scanDir);
+            BRApplicationInfoL.get(ai)._set_scanSourceDir(scanDir);
         }
         if (BuildCompat.isN()) {
             ai.deviceProtectedDataDir = BEnvironment.getDeDataDir(p.packageName, userId).getAbsolutePath();

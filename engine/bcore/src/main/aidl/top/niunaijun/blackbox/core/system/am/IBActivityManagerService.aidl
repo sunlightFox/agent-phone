@@ -60,7 +60,9 @@ interface IBActivityManagerService {
     String getPackageForIntentSender(in IBinder target, int userId);
     int getUidForIntentSender(in IBinder target, int userId);
     Bundle guestActivity(String packageName, int userId);
+    Bundle guestSignalSnapshot(String packageName, int userId, String endpointUrls);
     IBinder guestUiBinder(String packageName, int userId);
     boolean recreateGuest(String packageName, int userId);
     boolean moveGuestTaskToBack(String packageName, int userId);
+    void reportGuestCrash(String signature);
 }

@@ -5,6 +5,7 @@ import dev.agentphone.bridge.InstallStatus
 import dev.agentphone.catalog.*
 import dev.agentphone.contracts.*
 import dev.agentphone.engine.api.*
+import dev.agentphone.offscreen.OffscreenDiag
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -76,7 +77,30 @@ internal class ContainerApps(
 
     private val installs = ConcurrentHashMap<String, InstallRecord>()
 
-    override fun list(timeoutMillis: Long) = PortResult(store.containerApps())
+    override fun list(timeoutMillis: Long): PortResult<List<ContainerApp>> {
+        val rows = store.containerApps()
+        val active = active()
+        if (active == null) return PortResult(rows.map { it.copy(sessionState = "NOT_OPEN", sessionProcessAlive = null) })
+        val checked = runCatching { sessions.status(active.lease, timeoutMillis.coerceIn(100, 200)) }.getOrNull()
+        val live = checked?.value?.takeIf { it.lease == active.lease && it.appId == active.appId }
+        val runtimeState = when {
+            live != null -> live.state.name
+            checked?.code == ErrorCode.SESSION_EXPIRED -> SessionState.CLOSED.name
+            checked?.code == ErrorCode.NOT_READY || checked?.code == ErrorCode.TIMEOUT -> "RECOVERING"
+            else -> "UNVERIFIED"
+        }
+        val processAlive = when (live?.state) {
+            SessionState.READY -> true // status has a matching current guest-window declaration
+            SessionState.CLOSED, SessionState.FAILED -> false
+            else -> if (checked?.code == ErrorCode.SESSION_EXPIRED) false else null
+        }
+        runCatching { OffscreenDiag.log("app", "stage=apps_list_runtime app=${active.appId} installReady=${rows.firstOrNull { it.appId == active.appId }?.ready}" +
+            " sessionState=$runtimeState sessionProcessAlive=$processAlive evidence=${if (live?.state == SessionState.READY) "window_status" else checked?.code ?: "none"}") }
+        return PortResult(rows.map { row ->
+            if (row.appId == active.appId) row.copy(sessionState = runtimeState, sessionProcessAlive = processAlive)
+            else row.copy(sessionState = "NOT_OPEN", sessionProcessAlive = null)
+        })
+    }
 
     private fun active() = current()?.takeUnless { it.state == SessionState.CLOSED || it.state == SessionState.FAILED }
 

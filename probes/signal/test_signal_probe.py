@@ -76,6 +76,25 @@ class SignalProbeTest(unittest.TestCase):
         records[1]["permission_states"] = {"android.permission.INTERNET": False}
         self.assertEqual(signal_probe.evaluate(records)["verdict"], "FAIL")
 
+    def test_new_cleartext_fields_are_compared_when_collected(self):
+        records = load_example()
+        for record in records:
+            record["cleartext_permitted"] = False
+            record["cleartext_policy_source"] = "NetworkSecurityPolicy"
+            record["capability_internet"] = True
+        report = signal_probe.evaluate(records)
+        rows = {row["field"]: row for row in report["pairs"][0]["fields"]}
+        self.assertEqual(rows["cleartext_permitted"]["verdict"], "MATCH")
+        self.assertEqual(rows["cleartext_permitted"]["note"], "equal normalized values")
+
+    def test_container_trace_is_recorded_without_parity_claim(self):
+        records = load_example()
+        records[1]["container_trace"] = {"pid": 123, "paths": ["/guest/data"]}
+        report = signal_probe.evaluate(records)
+        rows = {row["field"]: row for row in report["pairs"][0]["fields"]}
+        self.assertEqual(rows["container_trace"]["verdict"], "RECORDED")
+        self.assertEqual(report["verdict"], "PASS_WITH_NOTES")
+
 
 if __name__ == "__main__":
     unittest.main()

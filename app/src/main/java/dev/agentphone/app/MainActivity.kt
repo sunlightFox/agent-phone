@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -24,11 +25,18 @@ import dev.agentphone.engine.blackbox.NewBlackboxKernel
 import dev.agentphone.engine.api.DisplayLease
 import dev.agentphone.engine.api.InstallRequest
 import dev.agentphone.engine.api.OpenMode
+import dev.agentphone.engine.api.EngineStatus
+import dev.agentphone.offscreen.GuestCrashLog
+import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
     private var launchDialogResult by mutableStateOf<LaunchResult?>(null)
+    private var launchDialogRetry: (() -> Unit)? by mutableStateOf(null)
+    private var manualWatchToken = 0L
+    @Volatile private var hostVisible = false
+    private var pendingManualFailure: Pair<LaunchRequest, LaunchResult.Failed>? = null
     companion object {
         private var engineAdapter: SingleAdapterEngine? = null
         private var bcoreBridge: BcoreBridge? = null
@@ -72,7 +80,7 @@ class MainActivity : ComponentActivity() {
                 val result = services.manualLaunch(request)
                 mainHandler.post {
                     pendingLaunches.remove(request.appId)
-                    activity.get()?.showLaunchResult(result)
+                    activity.get()?.showLaunchResult(result, services, request)
                 }
             }
         }
@@ -101,14 +109,121 @@ class MainActivity : ComponentActivity() {
                 launchDialogResult?.let { result ->
                     launchDiagnostic(catalog.store.record(result.appId), result)
                 }?.let { diagnostic ->
-                    LaunchResultDialog(diagnostic) { launchDialogResult = null }
+                    LaunchResultDialog(
+                        diagnostic,
+                        onDismiss = { launchDialogResult = null; launchDialogRetry = null },
+                        onRetry = launchDialogRetry?.let { retry ->
+                            { launchDialogResult = null; launchDialogRetry = null; retry() }
+                        },
+                    )
                 }
             }
         }
     }
 
-    private fun showLaunchResult(result: LaunchResult) {
+    override fun onResume() {
+        super.onResume()
+        hostVisible = true
+        pendingManualFailure?.let { (request, failure) ->
+            pendingManualFailure = null
+            presentManualFailure(request, failure)
+        }
+    }
+
+    override fun onPause() {
+        hostVisible = false
+        super.onPause()
+    }
+
+    private fun showLaunchResult(result: LaunchResult, services: AppServices, request: LaunchRequest) {
         if (isFinishing || isDestroyed) return
+        launchDialogRetry = null
         launchDialogResult = result
+        if (result is LaunchResult.Accepted && request.origin == dev.agentphone.contracts.LaunchOrigin.MANUAL_DESKTOP) {
+            watchManualOpen(services, request)
+        }
+    }
+
+    private fun watchManualOpen(services: AppServices, request: LaunchRequest) {
+        val token = ++manualWatchToken
+        val started = SystemClock.uptimeMillis()
+        val logStart = runCatching { File(filesDir, "logs/engine.log").length() }.getOrDefault(0L)
+        var delay = ManualOpenRecovery.INITIAL_POLL_MS
+        fun poll() {
+            if (token != manualWatchToken || isFinishing || isDestroyed) return
+            val elapsed = SystemClock.uptimeMillis() - started
+            val outcome = ManualOpenRecovery.evaluate(
+                manualEvidence(services, request.appId, logStart), elapsed)
+            when (outcome) {
+                ManualOpenRecovery.Outcome.WAIT -> {
+                    delay = ManualOpenRecovery.nextPollDelay(delay)
+                    mainHandler.postDelayed(::poll, delay)
+                }
+                ManualOpenRecovery.Outcome.READY,
+                ManualOpenRecovery.Outcome.USER_LEFT -> Unit
+                ManualOpenRecovery.Outcome.GUEST_CRASHED,
+                ManualOpenRecovery.Outcome.CRASH_FUSE_OPEN,
+                ManualOpenRecovery.Outcome.WINDOW_TIMEOUT -> {
+                    // Do not interrupt a guest that already took the physical
+                    // screen. The host is resumed only after that transition.
+                    val code = when (outcome) {
+                        ManualOpenRecovery.Outcome.GUEST_CRASHED -> "GUEST_CRASHED"
+                        ManualOpenRecovery.Outcome.CRASH_FUSE_OPEN -> "CRASH_FUSE_OPEN"
+                        else -> "WINDOW_TIMEOUT"
+                    }
+                    val failure = LaunchResult.Failed(
+                        request.appId, code,
+                        "手动打开已接受，但在 ${elapsed}ms 内未确认 guest 进程和窗口。请点击重试。",
+                    )
+                    if (!hostVisible) {
+                        pendingManualFailure = request to failure
+                    } else {
+                        presentManualFailure(request, failure)
+                    }
+                }
+            }
+        }
+        mainHandler.postDelayed(::poll, delay)
+    }
+
+    private fun manualEvidence(services: AppServices, appId: AppId, logStart: Long): ManualOpenRecovery.Evidence {
+        val status = engineFor(this).status(appId)
+        val pkg = (status as? EngineStatus.Registered)?.entry?.installed?.identity?.packageName
+        val log = runCatching {
+            val file = File(filesDir, "logs/engine.log")
+            val from = if (file.length() < logStart) 0L else logStart
+            file.inputStream().use { input -> input.skip(from); String(input.readBytes(), Charsets.UTF_8) }
+        }.getOrDefault("")
+        val crashed = pkg != null && GuestCrashLog.findMainProcessCrash(log, pkg) != null
+        val fuseOpen = pkg != null && log.lineSequence().any {
+            it.contains("stage=crash_fuse_open") && it.contains("pkg=$pkg")
+        }
+        val snapshot = runCatching {
+            val method = bcoreBridgeFor(this).javaClass.getDeclaredMethod(
+                "guestActivity", AppId::class.java)
+            method.isAccessible = true
+            method.invoke(bcoreBridgeFor(this), appId) as? Bundle
+        }.getOrNull()
+        val processAlive = snapshot != null
+        val windowVisible = snapshot?.let {
+            it.getInt("displayId", -1) == 0
+        } == true
+        return ManualOpenRecovery.Evidence(
+            processAlive = processAlive,
+            windowVisible = windowVisible,
+            mainProcessCrash = crashed,
+            crashFuseOpen = fuseOpen,
+            // Host visibility controls presentation. It is deliberately not
+            // treated as a guest failure because a foreground guest pauses
+            // this Activity during a normal manual handoff.
+            userLeft = false,
+        )
+    }
+
+    private fun presentManualFailure(request: LaunchRequest, failure: LaunchResult.Failed) {
+        launchDialogRetry = {
+            enqueueLaunch(AppServices.get(applicationContext), request, WeakReference(this))
+        }
+        launchDialogResult = failure
     }
 }

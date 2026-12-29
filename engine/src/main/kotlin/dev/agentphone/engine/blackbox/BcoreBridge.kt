@@ -200,7 +200,9 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
         EngineDiag.log("bridge", "launch pkg=$pkg mode=$mode display=$displayId stage=$stage")
         if (!stage.startsWith("ok")) {
             if (mode == OpenMode.AGENT_OFFSCREEN) OffscreenDisplay.clearConfig(app, pkg)
-            return OpenResult.Failed(appId, InstallErrorCode.IO_FAILURE,
+            return OpenResult.Failed(appId,
+                if (stage == "guest_crashed") InstallErrorCode.GUEST_CRASHED
+                else InstallErrorCode.IO_FAILURE,
                 "Bcore guest launch failed [stage=$stage] pkg=$pkg display=$displayId，诊断日志 logs/engine.log")
         }
         // MIGRATE: guest already running with its window on the other
@@ -244,6 +246,29 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
     internal fun guestActivity(appId: AppId): Bundle? {
         val pkg = packages[appId]?.identity?.packageName ?: return null
         return BlackBoxCore.getBActivityManager().service?.guestActivity(pkg, USER)
+    }
+
+    /**
+     * Requests a snapshot from the actual guest process. The conversion keeps
+     * Bundle values structured for the probe JSONL writer and never falls back
+     * to a host snapshot when the guest is unavailable.
+     */
+    fun guestSignalSnapshot(appId: AppId, endpointUrls: List<String>): Map<String, Any?>? {
+        val pkg = packages[appId]?.identity?.packageName ?: return null
+        val service = BlackBoxCore.getBActivityManager().service ?: return null
+        val bundle = runCatching {
+            service.guestSignalSnapshot(pkg, USER, endpointUrls.joinToString(","))
+        }.getOrNull() ?: return null
+        return bundleToMap(bundle)
+    }
+
+    private fun bundleToMap(bundle: Bundle): Map<String, Any?> = bundle.keySet().associateWith { key ->
+        when (val value = bundle.get(key)) {
+            is Bundle -> bundleToMap(value)
+            is ArrayList<*> -> value.map { item -> if (item is Bundle) bundleToMap(item) else item }
+            is android.os.Parcelable -> value.toString()
+            else -> value
+        }
     }
 
     /** True only when lifecycle evidence says the guest currently owns a physical display-0 window. */

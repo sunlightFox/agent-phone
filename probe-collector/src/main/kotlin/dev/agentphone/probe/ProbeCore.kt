@@ -179,6 +179,8 @@ data class ProbeRequest(
     val frameSource: String = "choreographer",
     val windowMinutes: Int = 30,
     val runMinutes: Double? = null,
+    /** Comma-separated or harness-supplied URLs for a signal round. */
+    val signalEndpointUrls: List<String> = emptyList(),
 )
 
 fun interface ProbeCollector { fun collect(request: ProbeRequest): Map<String, Any?> }

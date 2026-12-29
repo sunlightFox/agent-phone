@@ -6,7 +6,7 @@ import java.io.*
 
 /** Versioned, explicit wire format. Password node text is erased on both encode and decode. */
 object GuestWireCodec {
-    private const val VERSION = 2
+    private const val VERSION = 3
     private fun write(block: DataOutputStream.() -> Unit): ByteArray = ByteArrayOutputStream().use { b ->
         DataOutputStream(b).use { it.writeInt(VERSION); it.block() }; b.toByteArray()
     }
@@ -28,8 +28,21 @@ object GuestWireCodec {
         val sel=readBoolean(); val foc=readBoolean(); val actions=buildSet { repeat(readInt()) { add(UiActionKind.entries[readInt()]) } }; val pass=readBoolean()
         return UiNode(h,p,role,c,if(pass)null else t,d,r,b,vis,en,edit,checked,sel,foc,actions,pass)
     }
-    fun encodeWindowInfo(v: GuestWindowInfo?)=write { writeBoolean(v!=null); if(v!=null){writeUTF(v.declaration.appId.value);lease(v.declaration.lease);writeInt(v.declaration.displayId);writeUTF(v.declaration.windowId);writeUTF(v.declaration.processId);writeInt(v.appliedDisplayId);writeInt(v.decorDisplayId);writeBoolean(v.attached)} }
-    fun decodeWindowInfo(b: ByteArray)=read(b){ if(!readBoolean()) null else GuestWindowInfo(GuestWindowDeclaration(AppId(readUTF()),lease(),readInt(),readUTF(),readUTF()),readInt(),readInt(),readBoolean()) }
+    fun encodeWindowInfo(v: GuestWindowInfo?)=write {
+        writeBoolean(v!=null)
+        if(v!=null){
+            writeUTF(v.declaration.appId.value);lease(v.declaration.lease);writeInt(v.declaration.displayId)
+            writeUTF(v.declaration.windowId);writeUTF(v.declaration.processId);writeInt(v.appliedDisplayId)
+            writeInt(v.decorDisplayId);writeBoolean(v.attached);writeUTF(v.activityClass)
+            writeInt(v.decorWidth);writeInt(v.decorHeight);writeInt(v.treeNodeCount)
+            writeInt(v.visibleChainNodeCount);writeBoolean(v.contentPresent);writeInt(v.contentNodeCount)
+        }
+    }
+    fun decodeWindowInfo(b: ByteArray)=read(b){
+        if(!readBoolean()) null else GuestWindowInfo(
+            GuestWindowDeclaration(AppId(readUTF()),lease(),readInt(),readUTF(),readUTF()),
+            readInt(),readInt(),readBoolean(),readUTF(),readInt(),readInt(),readInt(),readInt(),readBoolean(),readInt())
+    }
     fun encodeLease(v: SessionLease)=write { lease(v) }
     fun decodeLease(b: ByteArray)=read(b) { lease() }
     fun encodeGone(sessionLease: SessionLease, windowId: String, processId: String)=write { lease(sessionLease); writeUTF(windowId); writeUTF(processId) }

@@ -42,7 +42,6 @@ public final class OffscreenDisplay {
     }
 
     private static volatile Map<String, Entry> cached = new LinkedHashMap<>();
-    private static volatile long cachedAt = 0;
     private static volatile String cachedText = null;
 
     // Last main-window redirect actually applied in this guest process;
@@ -51,6 +50,8 @@ public final class OffscreenDisplay {
     public static volatile int lastAppliedDisplay = -1;
     public static volatile String lastAppliedPkg = "";
     public static volatile long lastAppliedAtMs = 0;
+    public static volatile long lastAppliedEpoch = 0;
+    public static volatile String lastAppliedSessionId = "";
 
     private OffscreenDisplay() {}
 
@@ -89,16 +90,21 @@ public final class OffscreenDisplay {
     }
 
     private static synchronized Map<String, Entry> refresh() {
-        long now = System.currentTimeMillis();
-        if (cachedText != null && now - cachedAt < 200) return cached;
-        cachedAt = now;
-        StringBuilder text = new StringBuilder();
+        File configFile = null;
         try {
             Context ctx = BlackBoxCore.getContext();
             if (ctx != null) {
-                File f = new File(ctx.getFilesDir(), FILE_NAME);
-                if (f.exists()) {
-                    try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+                configFile = new File(ctx.getFilesDir(), FILE_NAME);
+            }
+        } catch (Throwable ignored) {}
+        // Read the tiny config on each window operation. File metadata alone
+        // can collide when consecutive epochs have same-length lines and an
+        // atomic rename lands within one timestamp tick.
+        StringBuilder text = new StringBuilder();
+        try {
+            if (configFile != null) {
+                if (configFile.exists()) {
+                    try (BufferedReader r = new BufferedReader(new FileReader(configFile))) {
                         String line;
                         while ((line = r.readLine()) != null) text.append(line).append('\n');
                     }
@@ -141,7 +147,11 @@ public final class OffscreenDisplay {
     public static Entry entry() {
         String pkg = guestPkg();
         if (pkg == null || pkg.isEmpty()) return null;
-        return refresh().get(pkg);
+        Entry entry = refresh().get(pkg);
+        // A binder from an older lease cannot keep forcing its former
+        // display into relayout attrs after the config advances or clears.
+        IWindowSessionProxy.pruneApplied(pkg, entry);
+        return entry;
     }
 
     public static Entry entryFor(String pkg) {
@@ -161,6 +171,7 @@ public final class OffscreenDisplay {
         map.values().removeIf(e -> e.displayId == displayId && !e.pkg.equals(pkg));
         map.put(pkg, new Entry(pkg, displayId, epoch, sessionId, appId));
         boolean ok = writeAll(ctx, map);
+        invalidateCache();
         EngineDiag.log("offscreen", "stage=config_write pkg=" + pkg + " display=" + displayId
                 + " epoch=" + epoch + " ok=" + ok);
         return ok;
@@ -168,8 +179,12 @@ public final class OffscreenDisplay {
 
     public static synchronized boolean clearConfig(Context ctx, String pkg) {
         Map<String, Entry> map = new LinkedHashMap<>(readAll(ctx));
-        if (map.remove(pkg) == null) return true;
+        if (map.remove(pkg) == null) {
+            invalidateCache();
+            return true;
+        }
         boolean ok = writeAll(ctx, map);
+        invalidateCache();
         EngineDiag.log("offscreen", "stage=config_clear pkg=" + pkg + " ok=" + ok);
         return ok;
     }
@@ -181,6 +196,30 @@ public final class OffscreenDisplay {
             if (f.exists() && f.delete())
                 EngineDiag.log("offscreen", "stage=config_stale_cleared");
         } catch (Throwable ignored) {}
+        invalidateCache();
+    }
+
+    private static synchronized void invalidateCache() {
+        cachedText = null;
+        cached = new LinkedHashMap<>();
+    }
+
+    static void recordApplied(String pkg, Entry entry, int displayId) {
+        lastAppliedDisplay = displayId;
+        lastAppliedPkg = pkg == null ? "" : pkg;
+        lastAppliedEpoch = entry == null ? 0 : entry.epoch;
+        lastAppliedSessionId = entry == null ? "" : entry.sessionId;
+        lastAppliedAtMs = System.currentTimeMillis();
+    }
+
+    static void clearLastApplied(String pkg, int displayId, long epoch, String sessionId) {
+        if (!lastAppliedPkg.equals(pkg) || lastAppliedDisplay != displayId
+                || lastAppliedEpoch != epoch || !lastAppliedSessionId.equals(sessionId)) return;
+        lastAppliedDisplay = -1;
+        lastAppliedPkg = "";
+        lastAppliedEpoch = 0;
+        lastAppliedSessionId = "";
+        lastAppliedAtMs = 0;
     }
 
     private static Map<String, Entry> readAll(Context ctx) {

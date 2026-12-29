@@ -43,6 +43,8 @@ class OffscreenRouteTest {
         val info = GuestWindowInfo(
             GuestWindowDeclaration(AppId("app"), lease, 42, "win", "proc:123"),
             appliedDisplayId = 42, decorDisplayId = 0, attached = true,
+            activityClass = "sample.MainActivity", decorWidth = 1080, decorHeight = 2400,
+            treeNodeCount = 18, visibleChainNodeCount = 12, contentPresent = true, contentNodeCount = 10,
         )
         assertEquals(info, GuestWireCodec.decodeWindowInfo(GuestWireCodec.encodeWindowInfo(info)))
         assertNull(GuestWireCodec.decodeWindowInfo(GuestWireCodec.encodeWindowInfo(null)))

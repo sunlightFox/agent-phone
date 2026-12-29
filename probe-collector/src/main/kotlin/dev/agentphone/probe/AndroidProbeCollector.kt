@@ -48,6 +48,13 @@ class AndroidProbeCollector(
         require(request.side == "native" || request.side == "container") { "side must be native or container" }
         require(request.pairId?.isNotBlank() == true) { "pairId is required" }
         val rawSample = when (request.kind) {
+            "signals" -> if (request.side == "container") {
+                if (guestProbePort == null) UnavailableGuestProbePort.signalSnapshot(request.signalEndpointUrls)
+                else guestProbePort.signalSnapshot(request.signalEndpointUrls)
+            } else SignalCollector.collect(
+                context = context, side = request.side ?: "native", pairId = request.pairId!!,
+                endpointUrls = request.signalEndpointUrls, hostPackage = context.packageName,
+            )
             "network" -> if (request.side == "container") {
                 if (guestProbePort == null) UnavailableGuestProbePort.networkProbe(request.endpointUrl.orEmpty())
                 else guestProbePort.networkProbe(request.endpointUrl.orEmpty())
@@ -60,8 +67,8 @@ class AndroidProbeCollector(
         val actorKnown = request.actor in setOf("manual", "agent")
         val guest = request.side == "container"
         val port = guestProbePort ?: UnavailableGuestProbePort
-        val guestIdentity = if (guest && request.kind != "network") port.processIdentity() else emptyMap()
-        val guestFields = if (guest) {
+        val guestIdentity = if (guest && request.kind !in setOf("network", "signals")) port.processIdentity() else emptyMap()
+        val guestFields = if (guest && request.kind != "signals") {
             when (request.kind) {
                 "cold_launch" -> port.launchCallbacks()
                 "frames" -> port.frameSnapshot()

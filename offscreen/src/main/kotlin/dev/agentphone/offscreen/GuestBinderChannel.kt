@@ -42,6 +42,7 @@ class GuestEndpoint(
     private val activeWindow: () -> String?,
     private val isLeaseValid: (SessionLease) -> Boolean,
     private val infoProvider: () -> GuestWindowInfo? = { null },
+    private val onRevoke: (SessionLease) -> Unit = {},
 ) {
     fun windowInfo(): GuestWindowInfo? = infoProvider()?.takeIf { it.declaration.lease == lease }
     private val lock=Any(); private var window: String?=null
@@ -81,7 +82,14 @@ class GuestEndpoint(
         if(l!=lease||window!=id||proc!=processId) return PortResult(code=ErrorCode.STALE_TREE,message="Window/process mismatch; currentWindowId=$window",currentWindowId=window)
         window=null; PortResult(Unit)
     }
-    fun revoke(l:SessionLease):PortResult<Unit> = synchronized(lock) { if(l!=lease) PortResult(code=ErrorCode.SESSION_EXPIRED) else {window=null;PortResult(Unit)} }
+    fun revoke(l:SessionLease):PortResult<Unit> {
+        val result: PortResult<Unit> = synchronized(lock) {
+            if (l != lease) PortResult(code = ErrorCode.SESSION_EXPIRED)
+            else { window = null; PortResult(Unit) }
+        }
+        if (result.isSuccess) runCatching { onRevoke(l) }
+        return result
+    }
     private fun currentWindow()=synchronized(lock){window?.takeIf { activeWindow()==it }}
     private fun valid(l:SessionLease,w:String?)=isLeaseValid(l)&&l==lease&&currentWindow()!=null&&(w==null||w==currentWindow())
     private fun checkTree(l:SessionLease,requested:String?,result:PortResult<TreeSnapshot>):PortResult<TreeSnapshot> {
@@ -126,7 +134,8 @@ class BinderGuestUiChannel internal constructor(private val transport:GuestBinde
     constructor(binder:IBinder, session:()->SessionInfo?, onTransportDied:(SessionLease)->Unit={}) : this(PlatformGuestBinderTransport(binder),session,onTransportDied)
     private val dead=AtomicBoolean(false); private val deathSent=AtomicBoolean(false); private val lastLease=AtomicReference<SessionLease?>(null); @Volatile private var listener:GuestUiChannelDeathListener?=null
     private val actions=LinkedHashMap<Pair<SessionLease,String>,ActionResult>(); private val windows=mutableMapOf<SessionLease,String>()
-    init { try { transport.linkToDeath { lastLease.get()?.let(::died) ?: dead.set(true) } } catch(_:RemoteException){dead.set(true)} }
+    init { try { transport.linkToDeath { lastLease.get()?.let { died(it, "binder_death_recipient") } ?: dead.set(true) } }
+        catch(e:RemoteException){dead.set(true);OffscreenDiag.log("offscreen","stage=binder_died reason=link_to_death message=${e.message}")} }
     override fun setDeathListener(listener:GuestUiChannelDeathListener?){this.listener=listener}
     /** True once the guest binder died or a transact failed fatally. */
     fun isDead():Boolean=dead.get()
@@ -136,14 +145,14 @@ class BinderGuestUiChannel internal constructor(private val transport:GuestBinde
         return result
     }
     override fun windowGone(lease:SessionLease,windowId:String,processId:String):PortResult<Unit> {
-        return try {GuestWireCodec.decodeUnitResult(rpc(lease,GONE,GuestWireCodec.encodeGone(lease,windowId,processId),1000)).also{if(it.isSuccess)synchronized(windows){windows.remove(lease)}}}catch(e:Exception){died(lease);PortResult(code=ErrorCode.TRANSPORT_DIED,message=e.message)}
+        return try {GuestWireCodec.decodeUnitResult(rpc(lease,GONE,GuestWireCodec.encodeGone(lease,windowId,processId),1000)).also{if(it.isSuccess)synchronized(windows){windows.remove(lease)}}}catch(e:Exception){died(lease,e.message ?: e.javaClass.simpleName);PortResult(code=ErrorCode.TRANSPORT_DIED,message=e.message)}
     }
     override fun revoke(lease:SessionLease,timeoutMillis:Long)=unit(lease,REVOKE,GuestWireCodec.encodeLease(lease),timeoutMillis)
     /** Valid during STARTING too: host polls this for window readiness. */
     fun queryWindowInfo(lease:SessionLease,timeoutMillis:Long):GuestWindowInfo? =
         try { GuestWireCodec.decodeWindowInfo(rpc(lease,WINDOW_INFO,GuestWireCodec.encodeLease(lease),timeoutMillis))
             .also { syncWindow(lease,it?.declaration?.windowId,"probe") } }
-        catch(e:Exception){ if(e !is TimeoutException) died(lease); null }
+        catch(e:Exception){ if(e !is TimeoutException) died(lease,e.message ?: e.javaClass.simpleName); null }
     private fun syncWindow(lease:SessionLease,windowId:String?,source:String){
         if(windowId.isNullOrBlank())return
         val old=synchronized(windows){windows.put(lease,windowId)}
@@ -151,6 +160,14 @@ class BinderGuestUiChannel internal constructor(private val transport:GuestBinde
     }
     override fun inspect(request:InspectRequest,timeoutMillis:Long):PortResult<TreeSnapshot> {
         if(!ready(request.lease))return PortResult(code=ErrorCode.SESSION_EXPIRED)
+        return inspectAllowed(request, timeoutMillis)
+    }
+    /** Startup-only tree proof used by BinderWindowProbe before READY is committed. */
+    internal fun probeInspect(request:InspectRequest,timeoutMillis:Long):PortResult<TreeSnapshot> {
+        if(!probeAllowed(request.lease))return PortResult(code=ErrorCode.SESSION_EXPIRED)
+        return inspectAllowed(request, timeoutMillis)
+    }
+    private fun inspectAllowed(request:InspectRequest,timeoutMillis:Long):PortResult<TreeSnapshot> {
         // No host-side stale rejection: the host window map only updates
         // on declare, so after an in-session window change it lags the
         // guest. The guest endpoint follows cursor-less reads onto the
@@ -160,13 +177,13 @@ class BinderGuestUiChannel internal constructor(private val transport:GuestBinde
             syncWindow(request.lease,result.value?.windowId ?: result.currentWindowId,"inspect")
             result
         }catch(e:TimeoutException){PortResult(code=ErrorCode.TIMEOUT,message="Binder inspect timed out")}
-        catch(e:Exception){died(request.lease);PortResult(code=ErrorCode.TRANSPORT_DIED,message=e.message)}
+        catch(e:Exception){died(request.lease,e.message ?: e.javaClass.simpleName);PortResult(code=ErrorCode.TRANSPORT_DIED,message=e.message)}
     }
     override fun waitFor(request:WaitRequest):PortResult<TreeSnapshot> {
         if(!ready(request.lease)) return PortResult(code=ErrorCode.SESSION_EXPIRED)
         return try { val result=validateTree(request.lease,GuestWireCodec.decodeTreeResult(rpc(request.lease,WAIT,GuestWireCodec.encodeWait(request),request.timeoutMillis))); syncWindow(request.lease,result.value?.windowId ?: result.currentWindowId,"wait"); result }
         catch(e:TimeoutException){PortResult(code=ErrorCode.TIMEOUT)}
-        catch(e:Exception){died(request.lease);PortResult(code=ErrorCode.TRANSPORT_DIED,message=e.message)}
+        catch(e:Exception){died(request.lease,e.message ?: e.javaClass.simpleName);PortResult(code=ErrorCode.TRANSPORT_DIED,message=e.message)}
     }
     override fun perform(request:UiActionRequest):ActionResult {
         if(!ready(request.lease))return ActionResult.Rejected(ErrorCode.SESSION_EXPIRED,"Lease expired")
@@ -177,16 +194,22 @@ class BinderGuestUiChannel internal constructor(private val transport:GuestBinde
         synchronized(actions){actions[request.lease to request.operationId]?.let{return it}}
         val out=try{GuestWireCodec.decodeActionResult(rpc(request.lease,PERFORM,GuestWireCodec.encodeAction(request),request.timeoutMillis))}
             catch(_:TimeoutException){ActionResult.UnknownOutcome("Binder action timed out; do not replay")}
-            catch(e:Exception){died(request.lease);ActionResult.UnknownOutcome("Binder died; do not replay",ErrorCode.TRANSPORT_DIED)}
+            catch(e:Exception){died(request.lease,e.message ?: e.javaClass.simpleName);ActionResult.UnknownOutcome("Binder died; do not replay",ErrorCode.TRANSPORT_DIED)}
         if(out is ActionResult.Rejected) syncWindow(request.lease,out.currentWindowId,"perform")
         synchronized(actions){actions[request.lease to request.operationId]=out;while(actions.size>512)actions.remove(actions.entries.first().key)}
         return out
     }
-    private fun ready(l:SessionLease):Boolean {lastLease.set(l);return !dead.get()&&session()?.let{it.lease==l&&it.state==SessionState.READY}==true}
+    private fun ready(l:SessionLease):Boolean {lastLease.set(l);return session()?.let{it.lease==l&&it.state==SessionState.READY}==true}
+    private fun probeAllowed(l:SessionLease):Boolean {
+        val current=session()
+        val allowed=current?.lease==l&&(current.state==SessionState.STARTING||current.state==SessionState.READY)
+        if(allowed)lastLease.set(l)
+        return allowed&&!dead.get()
+    }
     private fun validateTree(l:SessionLease,r:PortResult<TreeSnapshot>):PortResult<TreeSnapshot>{val tree=r.value?:return r;if(tree.sessionId!=l.sessionId||tree.epoch!=l.epoch)return PortResult(code=ErrorCode.SESSION_EXPIRED,message="Snapshot lease mismatch");return r}
-    private fun unit(l:SessionLease,c:Int,b:ByteArray,t:Long):PortResult<Unit> = try{GuestWireCodec.decodeUnitResult(rpc(l,c,b,t))}catch(e:Exception){if(e !is TimeoutException)died(l);PortResult(code=if(e is TimeoutException)ErrorCode.TIMEOUT else ErrorCode.TRANSPORT_DIED,message=e.message)}
+    private fun unit(l:SessionLease,c:Int,b:ByteArray,t:Long):PortResult<Unit> = try{GuestWireCodec.decodeUnitResult(rpc(l,c,b,t))}catch(e:Exception){if(e !is TimeoutException)died(l,e.message ?: e.javaClass.simpleName);PortResult(code=if(e is TimeoutException)ErrorCode.TIMEOUT else ErrorCode.TRANSPORT_DIED,message=e.message)}
     private fun rpc(l:SessionLease,c:Int,b:ByteArray,t:Long,operationTimeout:Long?=null):ByteArray {lastLease.set(l);if(t<=0)throw TimeoutException();if(dead.get())throw DeadObjectException();val f=rpcExecutor.submit<ByteArray>{transport.transact(c,b,operationTimeout)};return try{f.get(t,TimeUnit.MILLISECONDS)}catch(e:ExecutionException){throw (e.cause?:e)}catch(e:TimeoutException){f.cancel(true);throw e} }
-    private fun died(l:SessionLease){dead.set(true);if(deathSent.compareAndSet(false,true)){onTransportDied(l);listener?.onTransportDied(l)}}
+    private fun died(l:SessionLease,reason:String){dead.set(true);if(deathSent.compareAndSet(false,true)){OffscreenDiag.log("offscreen","stage=binder_died epoch=${l.epoch} reason=$reason");onTransportDied(l);listener?.onTransportDied(l)}}
 }
 
 /** Convenience binding owner for host app assembly. Keeps service lifetime explicit. */
