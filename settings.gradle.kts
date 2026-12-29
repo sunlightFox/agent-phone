@@ -15,3 +15,5 @@ dependencyResolutionManagement {
 
 rootProject.name = "agent-phone"
 include(":app", ":desktop", ":contracts", ":catalog", ":bridge", ":offscreen")
+include(":engine-api", ":engine")
+include(":mcp", ":dsh-runtime")

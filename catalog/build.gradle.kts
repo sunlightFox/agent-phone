@@ -23,4 +23,5 @@ kotlin {
 
 dependencies {
     implementation(project(":contracts"))
+    testImplementation(libs.junit)
 }

@@ -1,9 +1,9 @@
 # 预装包暂存约定
 
-bootstrap lane 将可信来源下载并完成校验的 Chrome APK 或 split APK 放入 `chrome/`。此目录当前仅为占位，不包含可安装包或已验证的清单数据。
+catalog 读取 `chrome/manifest.json`，字段对应 `PreinstalledPackageManifest`：`appId`、`packageName`、`versionName`、`versionCode`、`abi`、`assetPath`、`sha256`、`signingCertificateSha256`、`sourceUrl`、`licenseNote`。JSON 字段均为字符串。APK 资产必须能通过 `assetPath` 打开，摘要与 APK 包名、APK 签名、arm64 ABI 和非空许可风险说明均需匹配后才会 READY。
 
-每个预装包以 `PreinstalledPackageManifest` 描述，至少记录 `appId`、`packageName`、`versionName`、`versionCode`、`abi`、包内相对 `assetPath`、APK `sha256`、签名证书 `signingCertificateSha256`、可信 `sourceUrl` 和 `licenseNote`。Chrome 的包名须为 `com.android.chrome`，签名须经校验为 Google 签名，ABI 须匹配 arm64。摘要为 64 位小写十六进制。实际版本和摘要只在 bootstrap lane 下载并校验后填写，不能在占位阶段编造。
+当前目录只有 `.gitkeep`，没有清单或 APK。Chrome 宿主引用也需要该清单提供可比对的签名身份。缺少清单/资产或任一校验不符时显示可重试失败，不会发布占位图标。不得填写未经核实的哈希、版本或 URL，也不得把 Chrome APK 放入应用包，除非分发授权与许可审查完成。
 
-`licenseNote` 用于记录随应用分发 Chrome 的许可风险和审查状态。该字段本身不代表已取得分发许可。打包时需计入 APK/split 文件对应用包体积及下载体积的影响。
+应用宝官方下载配置可放在 `assets/bootstrap/downloads.json`，当前仓库未提供该配置。适配器接受平面字符串 JSON，键名使用 `market.qqdownloader.url`、`market.qqdownloader.sha256`、`market.qqdownloader.signingCertificateSha256`、`market.qqdownloader.packageName`，URL 必须为官方 HTTPS 来源，哈希和签名须经独立可信材料核实。没有配置且宿主未安装时显示 NEEDS_USER。
 
-在 APK 与清单都尚未就绪的占位阶段，不得将 Chrome 标记为 `READY`，也不得通过占位桌面图标伪装成已装入。首启校验通过后可直接报告 `READY`，校验失败应保留为可重试的 `FAILED`。
+dsh 运行时探针当前检查 `assets/dsh/manifest.json` 与 `assets/dsh/runtime/`。这些资源尚未提供时会显示「dsh 本地运行时资源未随包提供」，不会启动 Node/MCP 或登记 READY。

@@ -1,0 +1,60 @@
+package dev.agentphone.catalog
+
+import dev.agentphone.contracts.*
+
+/** Stable launch identities and presentation defaults for the first-run catalog. */
+object BuiltInApps {
+    val DSH = CatalogRecord(AppId("builtin.dsh"), "DeepSeek Harness", IconSource.BuiltIn("dsh"), 0, BootstrapSource.LOCAL_RUNTIME)
+    val CHROME = CatalogRecord(AppId("browser.chrome"), "Chrome", IconSource.PackageIcon("com.android.chrome"), 1, BootstrapSource.HOST_REFERENCE, packageName = "com.android.chrome")
+    val QQ_DOWNLOADER = CatalogRecord(AppId("market.qqdownloader"), "应用宝", IconSource.PackageIcon("com.tencent.android.qqdownloader"), 2, BootstrapSource.HOST_REFERENCE, packageName = "com.tencent.android.qqdownloader")
+    val all = listOf(DSH, CHROME, QQ_DOWNLOADER)
+}
+
+data class CatalogRecord(
+    val appId: AppId, val displayName: String, val iconSource: IconSource, val sortOrder: Int,
+    val source: BootstrapSource, val packageName: String? = null, val versionName: String? = null,
+    val versionCode: Long? = null, val signerSha256: String? = null, val baseApkPath: String? = null,
+    val splitApkPaths: List<String> = emptyList(), val licenseNote: String? = null,
+    val ready: Boolean = false,
+)
+
+/** Synchronized, main-process single-writer catalog. */
+class CatalogStore(initial: List<CatalogRecord> = BuiltInApps.all) {
+    private val records = initial.associateBy { it.appId }.toMutableMap()
+    private val states = BuiltInApps.all.associate { it.appId to BootstrapState(it.appId, BootstrapPhase.PENDING, source = it.source) }.toMutableMap()
+    private val removed = mutableSetOf<AppId>()
+    private val listeners = mutableSetOf<(DesktopCatalogSnapshot) -> Unit>()
+    private var generation = 0L
+    @Synchronized fun snapshot(): DesktopCatalogSnapshot = makeSnapshot()
+    @Synchronized fun subscribe(listener: (DesktopCatalogSnapshot) -> Unit): AutoCloseable {
+        listeners += listener
+        listener(makeSnapshot())
+        return AutoCloseable { synchronized(this) { listeners -= listener } }
+    }
+    @Synchronized fun upsert(record: CatalogRecord, state: BootstrapState) {
+        require(record.appId == state.appId)
+        records[record.appId] = record
+        states[record.appId] = state
+        if (state.phase == BootstrapPhase.USER_REMOVED) removed += record.appId
+        else if (state.phase == BootstrapPhase.READY) removed -= record.appId
+        publish()
+    }
+    @Synchronized fun remove(appId: AppId) { records.remove(appId); publish() }
+    @Synchronized fun markUserRemoved(appId: AppId, attempt: Int = states[appId]?.attempt ?: 0) {
+        removed += appId
+        val r = records[appId] ?: BuiltInApps.all.firstOrNull { it.appId == appId } ?: return
+        records[appId] = r.copy(ready = false)
+        states[appId] = BootstrapState(appId, BootstrapPhase.USER_REMOVED, attempt = attempt, source = r.source)
+        publish()
+    }
+    @Synchronized fun state(appId: AppId) = states[appId]
+    @Synchronized fun record(appId: AppId) = records[appId]
+    @Synchronized fun isUserRemoved(appId: AppId) = appId in removed
+    private fun publish() { generation++; val s = makeSnapshot(); listeners.toList().forEach { it(s) } }
+    private fun makeSnapshot(): DesktopCatalogSnapshot {
+        val entries = records.values.filter { it.ready && it.appId !in removed && states[it.appId]?.phase == BootstrapPhase.READY }
+            .map { DesktopEntry(it.appId, it.displayName, it.iconSource, it.sortOrder) }
+        val allStates = BuiltInApps.all.map { base -> states[base.appId] ?: BootstrapState(base.appId, BootstrapPhase.PENDING, source = base.source) }
+        return DesktopCatalogSnapshot(generation, entries, BootstrapSnapshot(allStates))
+    }
+}
