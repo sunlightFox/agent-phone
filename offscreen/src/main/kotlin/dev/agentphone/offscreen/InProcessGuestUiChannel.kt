@@ -59,7 +59,7 @@ class InProcessGuestUiChannel(
         val current = synchronized(declarations) { declarations[lease] }
             ?: return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "Window lease expired")
         if (current.windowId != windowId || current.processId != processId) {
-            return PortResult(code = ErrorCode.STALE_TREE, message = "Window declaration has been replaced")
+            return PortResult(code = ErrorCode.STALE_TREE, message = "Window declaration has been replaced; currentWindowId=${current.windowId}", currentWindowId = current.windowId)
         }
         windows.unregisterWindow(lease, windowId)
         synchronized(declarations) { if (declarations[lease] == current) declarations.remove(lease) }

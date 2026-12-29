@@ -3,32 +3,68 @@ package dev.agentphone.offscreen
 import android.util.Log
 import java.io.File
 import java.io.FileWriter
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
-/** Stage diagnostics appended to files/logs/engine.log (same file and
- *  format as bcore EngineDiag) so one log tells the whole launch story. */
+/** Stage diagnostics use a separate file because bcore EngineDiag has its own
+ *  synchronous writer and lock. This queue avoids racing its append/rotation. */
 object OffscreenDiag {
     @Volatile private var filesDir: File? = null
+    private val queue = DiagQueue()
+    private val timestamp = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss.SSS").withZone(ZoneId.systemDefault())
+    @Volatile private var writerStarted = false
 
-    fun init(dir: File) { filesDir = dir }
+    @Synchronized fun init(dir: File) {
+        filesDir = dir
+        if (writerStarted) return
+        writerStarted = true
+        Thread({ writeLoop() }, "agentphone-offscreen-diag").apply { isDaemon = true }.start()
+    }
 
-    @Synchronized
     fun log(stage: String, detail: String) {
-        val line = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date()) +
-            " [$stage] $detail"
-        Log.i("AgentPhoneOffscreen", line)
-        try {
-            val root = filesDir ?: return
-            val dir = File(root, "logs")
-            if (!dir.exists()) dir.mkdirs()
-            val file = File(dir, "engine.log")
-            if (file.length() > 262144) file.renameTo(File(dir, "engine.log.1"))
-            FileWriter(file, true).use { it.write(line + "\n") }
-        } catch (_: Throwable) {
+        val boundedDetail = detail.take(MAX_DETAIL_CHARS)
+        Log.i("AgentPhoneOffscreen", "[$stage] $boundedDetail")
+        val lifecycleStage = boundedDetail.contains("stage=session_failed") || boundedDetail.contains("stage=launch") ||
+            boundedDetail.contains("stage=frame_check") || boundedDetail.contains("stage=session_ready")
+        if (!queue.offer(DiagLine(stage.take(128), boundedDetail, lifecycleStage))) {
+            // Queue overflow is visible immediately in logcat. The exact count
+            // is also exposed for tests/diagnostics and written after the next drain.
+            Log.w("AgentPhoneOffscreen", "diagnostic queue full dropped=${queue.droppedCount()} stage=$stage")
         }
     }
+
+    fun droppedLineCount(): Long = queue.droppedCount()
+
+    private fun writeLoop() {
+        while (!Thread.currentThread().isInterrupted) {
+            val batch = try { queue.takeBatch(64, 500) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt(); return
+            }
+            if (batch.isEmpty()) continue
+            val root = filesDir ?: continue
+            runCatching {
+                val dir = File(root, "logs")
+                if (!dir.exists()) dir.mkdirs()
+                val file = File(dir, "offscreen.log")
+                if (file.length() > 262144) {
+                    val previous = File(dir, "offscreen.log.1")
+                    if (previous.exists()) previous.delete()
+                    file.renameTo(previous)
+                }
+                val dropped = queue.takeDropped()
+                FileWriter(file, true).use { writer ->
+                    if (dropped > 0) writer.append(timestamp.format(Instant.now())).append(" [diag] dropped_lines=").append(dropped.toString()).append('\n')
+                    for (line in batch) {
+                        writer.append(timestamp.format(Instant.now())).append(" [").append(line.stage).append("] ")
+                            .append(line.detail).append('\n')
+                    }
+                }
+            }.onFailure { Log.w("AgentPhoneOffscreen", "diagnostic batch write failed", it) }
+        }
+    }
+
+    private const val MAX_DETAIL_CHARS = 4096
 }
 
 /** Kotlin mirror of bcore OffscreenDisplay config format:

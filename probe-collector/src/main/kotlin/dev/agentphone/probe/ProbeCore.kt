@@ -220,8 +220,20 @@ object ProbeSerialization {
         "duration_semantics", "measurement_complete", "interactive_ms", "frame_scope", "frame_source", "frame_source_note",
         "expected_scroll_seconds",
     )
+    private val networkFields = listOf(
+        "probe_id", "pair_id", "app_id", "side", "actor", "endpoint_id", "dns_query_name",
+        "dns_answers", "dns_ms", "dns_error", "tcp_connect_ms", "tcp_error",
+        "tls_handshake_ms", "tls_error", "https_ttfb_ms", "https_total_ms", "total_ms",
+        "http_status", "error", "server_observed_ip", "server_observed_ip_reason",
+        "network_type", "transports", "dns_servers", "private_dns_mode", "private_dns_hostname",
+        "proxy", "network_id", "validated", "metered", "roaming", "vpn_active", "tls_version",
+        "tls_cipher", "tls_probe_cipher", "cert_sha256", "sni", "sni_note", "tls_source",
+        "server_time_iso", "api_unavailable",
+    )
     fun perfCsvHeader() = perfFields.joinToString(",")
     fun perfCsvRow(values: Map<String, Any?>): String = perfFields.joinToString(",") { csvCell(values[it]) }
+    fun networkCsvHeader() = networkFields.joinToString(",")
+    fun networkCsvRow(values: Map<String, Any?>): String = networkFields.joinToString(",") { csvCell(values[it]) }
 }
 
 fun sampleEnvelope(sample: Map<String, Any?>, evidenceLevel: EvidenceLevel): Map<String, Any?> = mapOf(

@@ -8,6 +8,15 @@ interface GuestProbePort {
     fun newLaunchTimer(clock: MonotonicClock, dispatch: LaunchPort): LaunchTimer = LaunchTimer(clock, dispatch)
     fun frameSnapshot(): Map<String, Any?>
     fun networkSnapshot(): Map<String, Any?>
+    /** Implement inside the guest process to time its own resolver/socket path.
+     * The default keeps older engine adapters source-compatible and explicit. */
+    fun networkProbe(endpointUrl: String): Map<String, Any?> = networkSnapshot() + mapOf(
+        "dns_ms" to null, "tcp_connect_ms" to null, "tls_handshake_ms" to null,
+        "https_ttfb_ms" to null, "https_total_ms" to null, "total_ms" to null,
+        "http_status" to null, "server_observed_ip" to null,
+        "server_observed_ip_reason" to "guest_endpoint_probe_not_implemented",
+        "api_unavailable" to listOf("guest_endpoint_probe_not_implemented"),
+    )
     fun exitReason(): Map<String, Any?>
 }
 
@@ -18,6 +27,15 @@ object UnavailableGuestProbePort : GuestProbePort {
     override fun launchCallbacks() = unavailable() + mapOf("dispatch_ms" to null, "first_frame_ms" to null, "interactive_ms" to null)
     override fun frameSnapshot() = unavailable() + mapOf("frames_total" to null, "frames_late" to null, "frame_scope" to null)
     override fun networkSnapshot() = unavailable()
+    override fun networkProbe(endpointUrl: String) = unavailable() + mapOf(
+        "dns_answers" to null, "dns_servers" to null, "network_type" to null, "transports" to null,
+        "private_dns_mode" to null, "private_dns_hostname" to null, "proxy" to null,
+        "dns_ms" to null, "tcp_connect_ms" to null,
+        "tls_handshake_ms" to null, "https_ttfb_ms" to null, "https_total_ms" to null,
+        "total_ms" to null, "http_status" to null, "tls_version" to null, "tls_cipher" to null,
+        "cert_sha256" to null, "sni" to null, "server_observed_ip" to null, "server_time_iso" to null,
+        "server_observed_ip_reason" to "guest_kernel_not_wired",
+    )
     override fun exitReason() = unavailable() + mapOf("exit_reason" to null)
 }
 

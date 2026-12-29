@@ -28,5 +28,7 @@ internal fun installMap(outcome: InstallOutcome) = buildMap<String, Any?> {
     put("installId", outcome.installId); put("status", outcome.status.name.lowercase()); put("appId", outcome.appId?.value)
     put("code", outcome.code); put("message", outcome.message); put("nextSteps", outcome.nextSteps)
     outcome.targetAppId?.let { put("targetAppId", it.value) }
-    outcome.session?.let { put("session", sessionMap(it)) }
+    // Always present: session=null means there is no live session to act on,
+    // as opposed to a stale snapshot the caller might retry.
+    put("session", outcome.session?.let(::sessionMap))
 }

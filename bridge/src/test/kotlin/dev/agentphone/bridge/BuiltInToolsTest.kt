@@ -125,6 +125,20 @@ class BuiltInToolsTest {
         assertEquals("UNKNOWN_OUTCOME", unknown.content["code"])
     }
 
+    @Test fun pausedTakeoverStatusAndActionExplainToWaitWithoutRetrying() {
+        info = info.copy(state = SessionState.PAUSED_USER_TAKEOVER)
+        val status = call("session_status", ref)
+        assertEquals("PAUSED_USER_TAKEOVER", (status.content["session"] as Map<*, *>) ["state"])
+        assertTrue((status.content["nextStep"] as String).contains("session_status"))
+        outcome = ActionResult.Rejected(ErrorCode.PAUSED_USER_TAKEOVER, "用户正在使用")
+        val action = call("ui_click", target)
+        assertTrue(action.isError)
+        assertEquals("PAUSED_USER_TAKEOVER", action.content["code"])
+        val nextStep = action.content["nextStep"] as String
+        assertTrue(nextStep.contains("不要重试"))
+        assertTrue(nextStep.contains("READY"))
+    }
+
     @Test fun installSchemaAndDispatchCheckArraysAndPropagateFailures() {
         val schema = registry.list().single { it.name == "app_install" }.inputSchema.toJson()
         assertTrue(schema.contains("\"items\":{\"type\":\"string\""))

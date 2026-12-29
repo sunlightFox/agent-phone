@@ -19,10 +19,11 @@ TIMED = {*MIN_PAIRS, "t2_desktop"}
 LAUNCH_TYPES = TIMED | {"frame", "stability"}
 STATUSES = {"ok", "fail", "timeout", "anr", "crash", "not_interactive", "not_recovered"}
 COUNTERS = {"frames_total", "frames_late", "crash_count", "anr_count", "order_index"}
+NETWORK_TIMINGS = {"dns_ms", "tcp_connect_ms", "tls_handshake_ms", "https_ttfb_ms", "https_total_ms", "total_ms"}
 NUMBERS = COUNTERS | {
     "duration_ms", "first_frame_ms", "scroll_seconds", "run_minutes", "temp_c", "refresh_hz"
-}
-REQUIRED = NUMBERS | {
+} | NETWORK_TIMINGS
+REQUIRED = (NUMBERS - NETWORK_TIMINGS) | {
     "pair_id", "app_id", "side", "launch_type", "status", "timestamp_iso", "failure_reason"
 }
 PERCENTILES = (50, 95)
@@ -71,7 +72,7 @@ def parse_row(raw: Row, seen: set[tuple]) -> tuple[Row, list[str]]:
     seen.add(key)
 
     for field in sorted(NUMBERS):
-        cell = raw[field].strip()
+        cell = raw.get(field, "").strip()
         row[field] = None
         if not cell:
             continue

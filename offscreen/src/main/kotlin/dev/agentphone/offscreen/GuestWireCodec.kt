@@ -6,7 +6,7 @@ import java.io.*
 
 /** Versioned, explicit wire format. Password node text is erased on both encode and decode. */
 object GuestWireCodec {
-    private const val VERSION = 1
+    private const val VERSION = 2
     private fun write(block: DataOutputStream.() -> Unit): ByteArray = ByteArrayOutputStream().use { b ->
         DataOutputStream(b).use { it.writeInt(VERSION); it.block() }; b.toByteArray()
     }
@@ -42,10 +42,10 @@ object GuestWireCodec {
     fun decodeWait(b: ByteArray)=read(b) { WaitRequest(lease(),NodePredicate(s(),s(),readInt().let { if(it<0)null else UiRole.entries[it] }),readLong()) }
     fun encodeAction(v: UiActionRequest)=write { lease(v.lease); writeUTF(v.windowId); writeLong(v.treeRevision); s(v.handle); writeUTF(v.operationId); when(val a=v.action) { UiAction.Click -> writeInt(0); is UiAction.Scroll -> {writeInt(1);writeBoolean(a.forward)}; is UiAction.SetText -> {writeInt(2);writeUTF(a.value)}; UiAction.Back -> writeInt(3) }; writeLong(v.timeoutMillis) }
     fun decodeAction(b: ByteArray)=read(b) { val l=lease(); val w=readUTF(); val rev=readLong(); val h=s(); val op=readUTF(); val a=when(readInt()){0->UiAction.Click;1->UiAction.Scroll(readBoolean());2->UiAction.SetText(readUTF());3->UiAction.Back;else->error("action")}; UiActionRequest(l,w,rev,h,op,a,readLong()) }
-    fun encodeTreeResult(v: PortResult<TreeSnapshot>)=write { writeInt(v.code?.ordinal ?: -1); s(v.message); val t=v.value; writeBoolean(t!=null); if(t!=null){writeUTF(t.sessionId.value);writeLong(t.epoch);writeUTF(t.windowId);writeLong(t.treeRevision);writeInt(t.nodes.size);t.nodes.forEach{node(it)};writeBoolean(t.truncated);s(t.continuationCursor)} }
-    fun decodeTreeResult(b: ByteArray)=read(b) { val code=readInt().let{if(it<0)null else ErrorCode.entries[it]}; val msg=s(); val tree=if(readBoolean()){val id=SessionId(readUTF());val e=readLong();val w=readUTF();val rev=readLong();val ns=List(readInt()){node()};TreeSnapshot(id,e,w,rev,ns,readBoolean(),s())}else null;PortResult(tree,code,msg) }
-    fun encodeUnitResult(v: PortResult<Unit>)=write {writeInt(v.code?.ordinal ?: -1);s(v.message);writeBoolean(v.isSuccess)}
-    fun decodeUnitResult(b:ByteArray)=read(b){val c=readInt().let{if(it<0)null else ErrorCode.entries[it]};val m=s();PortResult(if(readBoolean())Unit else null,c,m)}
-    fun encodeActionResult(v: ActionResult)=write { when(v){is ActionResult.Verified->{writeInt(0);writeUTF(v.evidence);writeLong(v.revision)};is ActionResult.DispatchedUnverified->{writeInt(1);writeUTF(v.detail)};is ActionResult.Rejected->{writeInt(2);writeInt(v.code.ordinal);writeUTF(v.detail)};is ActionResult.UnknownOutcome->{writeInt(3);writeInt(v.code.ordinal);writeUTF(v.detail)} } }
-    fun decodeActionResult(b:ByteArray)=read(b){when(readInt()){0->ActionResult.Verified(readUTF(),readLong());1->ActionResult.DispatchedUnverified(readUTF());2->ActionResult.Rejected(ErrorCode.entries[readInt()],readUTF());3->{val c=ErrorCode.entries[readInt()];ActionResult.UnknownOutcome(readUTF(),c)};else->error("result")}}
+    fun encodeTreeResult(v: PortResult<TreeSnapshot>)=write { writeInt(v.code?.ordinal ?: -1); s(v.message); s(v.currentWindowId); val t=v.value; writeBoolean(t!=null); if(t!=null){writeUTF(t.sessionId.value);writeLong(t.epoch);writeUTF(t.windowId);writeLong(t.treeRevision);writeInt(t.nodes.size);t.nodes.forEach{node(it)};writeBoolean(t.truncated);s(t.continuationCursor)} }
+    fun decodeTreeResult(b: ByteArray)=read(b) { val code=readInt().let{if(it<0)null else ErrorCode.entries[it]}; val msg=s(); val cur=s(); val tree=if(readBoolean()){val id=SessionId(readUTF());val e=readLong();val w=readUTF();val rev=readLong();val ns=List(readInt()){node()};TreeSnapshot(id,e,w,rev,ns,readBoolean(),s())}else null;PortResult(tree,code,msg,currentWindowId=cur) }
+    fun encodeUnitResult(v: PortResult<Unit>)=write {writeInt(v.code?.ordinal ?: -1);s(v.message);s(v.currentWindowId);writeBoolean(v.isSuccess)}
+    fun decodeUnitResult(b:ByteArray)=read(b){val c=readInt().let{if(it<0)null else ErrorCode.entries[it]};val m=s();val cur=s();PortResult(if(readBoolean())Unit else null,c,m,currentWindowId=cur)}
+    fun encodeActionResult(v: ActionResult)=write { when(v){is ActionResult.Verified->{writeInt(0);writeUTF(v.evidence);writeLong(v.revision)};is ActionResult.DispatchedUnverified->{writeInt(1);writeUTF(v.detail)};is ActionResult.Rejected->{writeInt(2);writeInt(v.code.ordinal);writeUTF(v.detail);s(v.currentWindowId)};is ActionResult.UnknownOutcome->{writeInt(3);writeInt(v.code.ordinal);writeUTF(v.detail)} } }
+    fun decodeActionResult(b:ByteArray)=read(b){when(readInt()){0->ActionResult.Verified(readUTF(),readLong());1->ActionResult.DispatchedUnverified(readUTF());2->ActionResult.Rejected(ErrorCode.entries[readInt()],readUTF(),s());3->{val c=ErrorCode.entries[readInt()];ActionResult.UnknownOutcome(readUTF(),c)};else->error("result")}}
 }

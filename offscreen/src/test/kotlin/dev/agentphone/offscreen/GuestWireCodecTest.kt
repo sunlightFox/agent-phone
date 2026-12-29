@@ -25,9 +25,9 @@ class GuestWireCodecTest {
             val request=UiActionRequest(lease,"w",19,if(a==UiAction.Back)null else "h","op$i",a,321)
             assertEquals(request,GuestWireCodec.decodeAction(GuestWireCodec.encodeAction(request)))
         }
-        val results=listOf<ActionResult>(ActionResult.Verified("changed",20),ActionResult.DispatchedUnverified("sent"),ActionResult.Rejected(ErrorCode.STALE_TREE,"old"),ActionResult.UnknownOutcome("maybe",ErrorCode.TRANSPORT_DIED))
+        val results=listOf<ActionResult>(ActionResult.Verified("changed",20),ActionResult.DispatchedUnverified("sent"),ActionResult.Rejected(ErrorCode.STALE_TREE,"old","window-2"),ActionResult.Rejected(ErrorCode.PAUSED_USER_TAKEOVER,"user owns window"),ActionResult.UnknownOutcome("maybe",ErrorCode.TRANSPORT_DIED))
         results.forEach { assertEquals(it,GuestWireCodec.decodeActionResult(GuestWireCodec.encodeActionResult(it))) }
-        val error=PortResult<TreeSnapshot>(code=ErrorCode.SESSION_EXPIRED,message="expired")
+        val error=PortResult<TreeSnapshot>(code=ErrorCode.STALE_TREE,message="changed",currentWindowId="window-2")
         assertEquals(error,GuestWireCodec.decodeTreeResult(GuestWireCodec.encodeTreeResult(error)))
         assertEquals(PortResult<Unit>(code=ErrorCode.TRANSPORT_DIED,message="gone"),GuestWireCodec.decodeUnitResult(GuestWireCodec.encodeUnitResult(PortResult(code=ErrorCode.TRANSPORT_DIED,message="gone"))))
     }

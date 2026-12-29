@@ -53,6 +53,15 @@
         android:networkSecurityConfig="@xml/loopback_network_security"
         android:theme="@style/Theme.AgentPhone">
 
+        <!-- guest（如应用宝 daemon）依赖 org.apache.http.legacy：宿主
+             targetSdk 35 必须声明 uses-library，系统才把 legacy jar
+             解析进宿主 sharedLibraryFiles/classloader namespace；
+             guest 侧再由引擎 fixJar + bind 时 addDexPath 补入其
+             DexPathList。required=false 不阻断无此库设备安装。 -->
+        <uses-library
+            android:name="org.apache.http.legacy"
+            android:required="false" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

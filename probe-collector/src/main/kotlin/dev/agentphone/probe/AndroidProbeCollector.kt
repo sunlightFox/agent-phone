@@ -16,16 +16,27 @@ import android.view.Window
 import android.view.Window.OnFrameMetricsAvailableListener
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.URI
 import java.net.URL
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
-import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
-import org.json.JSONObject
 
 class AndroidProbeCollector(
     private val context: Context,
@@ -37,7 +48,10 @@ class AndroidProbeCollector(
         require(request.side == "native" || request.side == "container") { "side must be native or container" }
         require(request.pairId?.isNotBlank() == true) { "pairId is required" }
         val rawSample = when (request.kind) {
-            "network" -> network(request)
+            "network" -> if (request.side == "container") {
+                if (guestProbePort == null) UnavailableGuestProbePort.networkProbe(request.endpointUrl.orEmpty())
+                else guestProbePort.networkProbe(request.endpointUrl.orEmpty())
+            } else network(request)
             "cold_launch" -> coldLaunch(request)
             "frames" -> frames(request)
             "crash_count" -> crashCount(request)
@@ -51,7 +65,7 @@ class AndroidProbeCollector(
             when (request.kind) {
                 "cold_launch" -> port.launchCallbacks()
                 "frames" -> port.frameSnapshot()
-                "network" -> port.networkSnapshot()
+                "network" -> emptyMap()
                 else -> port.exitReason()
             }
         } else emptyMap()
@@ -232,65 +246,39 @@ class AndroidProbeCollector(
             "private_dns_mode" to if (privateDns == null) null else if (!privateDns) "off" else if (privateHost.isNullOrBlank()) "opportunistic" else "hostname",
             "private_dns_hostname" to if (privateDns == null) null else if (!privateDns) "off" else privateHost,
             "network_id" to active?.toString(), "transports" to transports,
+            "network_type" to transports?.let { it.sorted().joinToString("+").ifBlank { "UNKNOWN" } },
             "validated" to caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
             "metered" to caps?.let { !it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) },
             "roaming" to caps?.let { !it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING) },
             "proxy" to proxy, "vpn_active" to caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
             "sni" to sniHost.takeUnless { ipLiteral },
-            "sni_note" to if (ipLiteral) "IP literal host, SNI omitted from independent TLS handshake" else "SNI set to endpoint host on independent TLS handshake",
+            "sni_note" to if (ipLiteral) "IP literal host, SNI omitted" else "SNI set to endpoint host",
             "tls_source" to TLS_SOURCE,
             "nat_change_explained" to false, "explanation_note" to "",
         )
-        return collectEndpoint(
-            fields,
-            resolveDns = { InetAddress.getAllByName(sniHost).mapNotNull { it.hostAddress }.distinct().sorted() },
-            httpsGet = { response -> httpsGet(url, response) },
-            tlsHandshake = { tlsHandshake(sniHost, url.port.takeIf { it >= 0 } ?: 443) },
+        val endpointFields = runCatching {
+            val proxy = selectEndpointProxy(url, lp?.httpProxy?.host, lp?.httpProxy?.port ?: 0,
+                lp?.httpProxy?.pacFileUrl?.toString())
+            EndpointProbeRunner(
+                EndpointClock { SystemClock.elapsedRealtime() }, AndroidEndpointConnector(proxy),
+            ).collect(endpoint, sniHost, url.port.takeIf { it >= 0 } ?: 443, ipLiteral)
+        }.getOrElse { failure -> mapOf(
+            "dns_answers" to null, "dns_ms" to null, "dns_error" to "",
+            "tcp_connect_ms" to null, "tcp_error" to failure.javaClass.simpleName,
+            "tls_handshake_ms" to null, "tls_error" to "not_run_after_proxy_resolution_failure",
+            "https_ttfb_ms" to null, "https_total_ms" to null, "total_ms" to null,
+            "http_status" to null, "error" to failure.javaClass.simpleName,
+            "tls_version" to null, "tls_cipher" to null, "cert_sha256" to null,
+            "server_observed_ip" to null, "server_observed_ip_reason" to "proxy_resolution_unavailable",
+            "server_time_iso" to null,
+        ) }
+        val merged = fields + endpointFields + mapOf(
+            "sni" to sniHost.takeUnless { ipLiteral },
+            "sni_note" to if (ipLiteral) "IP literal host, SNI omitted" else "SNI set to endpoint host",
+            "tls_source" to "single platform-default SSLSocket connection for TCP, TLS, and HTTPS",
         )
-    }
-
-    private fun httpsGet(url: URL, fields: MutableMap<String, Any?>) {
-        val connection = url.openConnection() as HttpsURLConnection
-        try {
-            connection.connectTimeout = 15_000
-            connection.readTimeout = 15_000
-            connection.requestMethod = "GET"
-            val status = connection.responseCode
-            fields["http_status"] = status
-            fields["tls_cipher"] = runCatching { connection.cipherSuite }.getOrNull()
-            val host = url.host.removePrefix("[").removeSuffix("]")
-            val ipLiteral = isIpLiteral(host)
-            fields["sni"] = host.takeUnless { ipLiteral }
-            fields["sni_note"] = if (ipLiteral) "IP literal host, SNI omitted from independent TLS handshake" else "SNI set to endpoint host on independent TLS handshake"
-            fields["cert_sha256"] = runCatching {
-                connection.serverCertificates.firstOrNull()?.encoded?.let(::sha256)
-            }.getOrNull()
-            val stream = if (status >= 400) connection.errorStream else connection.inputStream
-            val body = stream?.use { readEndpointBody(it) }
-            if (!body.isNullOrBlank()) runCatching {
-                val json = JSONObject(body)
-                fields["server_observed_ip"] = json.optString("server_observed_ip").takeIf { it.isNotBlank() }
-                fields["server_time_iso"] = json.optString("server_time_iso").takeIf { it.isNotBlank() }
-            }
-        } finally {
-            connection.disconnect()
-        }
-    }
-
-    private fun tlsHandshake(host: String, port: Int): TlsHandshakeResult {
-        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-        val socket = factory.createSocket() as SSLSocket
-        socket.use {
-            it.connect(InetSocketAddress(host, port), TLS_TIMEOUT_MS)
-            it.soTimeout = TLS_TIMEOUT_MS
-            val parameters = it.sslParameters
-            parameters.endpointIdentificationAlgorithm = "HTTPS"
-            if (!isIpLiteral(host)) parameters.serverNames = listOf(SNIHostName(host))
-            it.sslParameters = parameters
-            it.startHandshake()
-            val session = it.session
-            return TlsHandshakeResult(session.protocol, session.cipherSuite)
-        }
+        val missing = merged.filterValues { it == null }.keys.toList()
+        return merged + ("api_unavailable" to missing)
     }
 
     private fun isIpLiteral(host: String): Boolean {
@@ -299,10 +287,6 @@ class AndroidProbeCollector(
         return parts.size == 4 && parts.all { part ->
             part.isNotEmpty() && part.all(Char::isDigit) && part.toIntOrNull()?.let { it in 0..255 } == true
         }
-    }
-
-    private companion object {
-        const val TLS_TIMEOUT_MS = 15_000
     }
 
     private fun perfBase(request: ProbeRequest, unavailable: List<String> = emptyList()): Map<String, Any?> {
@@ -336,7 +320,207 @@ class AndroidProbeCollector(
             if (value == Int.MIN_VALUE) null else value / 10.0
         } catch (_: Exception) { null }
     }
-    private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+}
+
+fun selectEndpointProxy(url: URL, linkProxyHost: String?, linkProxyPort: Int, pacUrl: String?): Proxy {
+    val selected = runCatching { ProxySelector.getDefault()?.select(URI(url.toString()))?.firstOrNull() }.getOrNull()
+    if (selected != null && selected.type() != Proxy.Type.DIRECT) return selected
+    if (!pacUrl.isNullOrBlank()) throw IOException("PAC proxy selector unavailable")
+    // LinkProperties is authoritative when Android exposes an explicit proxy but
+    // the JVM selector does not reflect it. Never silently send the sample direct.
+    return if (!linkProxyHost.isNullOrBlank() && linkProxyPort in 1..65535) {
+        Proxy(Proxy.Type.HTTP, InetSocketAddress(linkProxyHost, linkProxyPort))
+    } else Proxy.NO_PROXY
+}
+
+class AndroidEndpointConnector(private val proxy: Proxy) : TimedEndpointConnector {
+    override fun resolve(host: String, timeoutMs: Long): List<String> {
+        val future = dnsExecutor.submit<List<String>> {
+            InetAddress.getAllByName(host).mapNotNull { it.hostAddress }.distinct().sorted()
+        }
+        return try {
+            future.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (failure: Exception) {
+            future.cancel(true)
+            if (failure is java.util.concurrent.ExecutionException && failure.cause is Exception) {
+                throw failure.cause as Exception
+            }
+            if (failure is TimeoutException) throw SocketTimeoutException("DNS timeout")
+            throw failure
+        }
+    }
+
+    override fun connect(address: String, host: String, port: Int, timeoutMs: Long): TimedEndpointSession {
+        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        val socket: SSLSocket
+        if (proxy.type() == Proxy.Type.HTTP) {
+            val proxyAddress = proxy.address() as? InetSocketAddress
+                ?: throw IOException("HTTP proxy address unavailable")
+            val tunnel = Socket()
+            val connectDeadline = SystemClock.elapsedRealtime() + timeoutMs
+            fun useRemainingConnectBudget() {
+                val remaining = connectDeadline - SystemClock.elapsedRealtime()
+                if (remaining <= 0) throw SocketTimeoutException("Proxy connect timeout")
+                tunnel.soTimeout = remaining.toInt().coerceAtLeast(1)
+            }
+            tunnel.connect(proxyAddress, timeoutMs.toInt().coerceAtLeast(1))
+            useRemainingConnectBudget()
+            // Match normal HTTPS-over-HTTP-proxy behavior. The proxy resolves
+            // the origin hostname for CONNECT, while TLS still uses that same
+            // hostname for SNI and certificate verification.
+            val destination = if (host.contains(':')) "[$host]" else host
+            val out = tunnel.getOutputStream()
+            out.write("CONNECT $destination:$port HTTP/1.1\r\nHost: $destination:$port\r\nProxy-Connection: Keep-Alive\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            out.flush()
+            val input = BufferedInputStream(tunnel.getInputStream())
+            val statusLine = readAsciiLine(input, 8192, beforeRead = ::useRemainingConnectBudget)
+            while (readAsciiLine(input, 8192, beforeRead = ::useRemainingConnectBudget).isNotEmpty()) Unit
+            if (!statusLine.startsWith("HTTP/") || statusLine.split(' ').getOrNull(1)?.toIntOrNull() != 200) {
+                tunnel.close()
+                throw IOException("ProxyConnectRejected")
+            }
+            socket = factory.createSocket(tunnel, host, port, true) as SSLSocket
+        } else if (proxy.type() == Proxy.Type.DIRECT) {
+            val transport = Socket()
+            transport.connect(InetSocketAddress(InetAddress.getByName(address), port), timeoutMs.toInt().coerceAtLeast(1))
+            socket = factory.createSocket(transport, host, port, true) as SSLSocket
+        } else {
+            throw IOException("UnsupportedProxyType_${proxy.type()}")
+        }
+        return AndroidEndpointSession(socket)
+    }
+
+    private companion object {
+        // getAllByName can outlive interruption. A synchronous handoff bounds
+        // resolver workers so timed-out probes cannot accumulate queued work.
+        val dnsExecutor = ThreadPoolExecutor(0, 2, 20, TimeUnit.SECONDS, SynchronousQueue()) { runnable ->
+            Thread(runnable, "agentphone-endpoint-dns").apply { isDaemon = true }
+        }
+    }
+}
+
+private class AndroidEndpointSession(private val socket: SSLSocket) : TimedEndpointSession {
+    override fun handshake(host: String, includeSni: Boolean, timeoutMs: Long): TlsHandshakeResult {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        socket.soTimeout = timeoutMs.toInt().coerceAtLeast(1)
+        val parameters = socket.sslParameters
+        parameters.endpointIdentificationAlgorithm = "HTTPS"
+        if (includeSni) parameters.serverNames = listOf(SNIHostName(host))
+        socket.sslParameters = parameters
+        // SO_TIMEOUT limits each individual read. A peer that trickles TLS
+        // records could otherwise stretch the whole handshake beyond its
+        // stage/total budget, so close the same socket at the absolute deadline.
+        val timeoutTask: ScheduledFuture<*> = handshakeTimeouts.schedule(
+            { runCatching { socket.close() } }, timeoutMs, TimeUnit.MILLISECONDS,
+        )
+        try {
+            socket.startHandshake()
+            if (SystemClock.elapsedRealtime() > deadline) throw SocketTimeoutException("TLS handshake timeout")
+            val session = socket.session
+            val certificate = session.peerCertificates.firstOrNull()?.encoded
+            val digest = certificate?.let { MessageDigest.getInstance("SHA-256").digest(it).joinToString("") { b -> "%02x".format(b) } }
+            return TlsHandshakeResult(session.protocol, session.cipherSuite, digest)
+        } catch (failure: Exception) {
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                throw SocketTimeoutException("TLS handshake timeout").also { it.initCause(failure) }
+            }
+            throw failure
+        } finally {
+            timeoutTask.cancel(false)
+        }
+    }
+
+    override fun get(url: String, timeoutMs: Long, onFirstByte: () -> Unit): EndpointHttpResponse {
+        socket.soTimeout = timeoutMs.toInt().coerceAtLeast(1)
+        val target = URL(url)
+        val path = (target.file.takeIf { it.isNotEmpty() } ?: "/")
+        val host = target.host.removePrefix("[").removeSuffix("]")
+        val hostValue = if (host.contains(':')) "[$host]" else host
+        val hostHeader = if (target.port >= 0 && target.port != 443) "$hostValue:${target.port}" else hostValue
+        socket.getOutputStream().apply {
+            write("GET $path HTTP/1.1\r\nHost: $hostHeader\r\nAccept: application/json\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            flush()
+        }
+        val input = BufferedInputStream(socket.getInputStream())
+        val httpDeadline = SystemClock.elapsedRealtime() + timeoutMs
+        fun useRemainingHttpBudget() {
+            val remaining = httpDeadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0) throw SocketTimeoutException("HTTPS read timeout")
+            socket.soTimeout = remaining.toInt().coerceAtLeast(1)
+        }
+        useRemainingHttpBudget()
+        val first = input.read()
+        if (first < 0) throw IOException("HTTP response ended before first byte")
+        onFirstByte()
+        val statusLine = readAsciiLine(input, 8192, first, ::useRemainingHttpBudget)
+        val status = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: throw IOException("InvalidHttpStatus")
+        val headers = linkedMapOf<String, String>()
+        var headerBytes = 0
+        while (true) {
+            val line = readAsciiLine(input, 8192, beforeRead = ::useRemainingHttpBudget)
+            headerBytes += line.length
+            if (headerBytes > 64 * 1024) throw IOException("HTTP headers too large")
+            if (line.isEmpty()) break
+            val separator = line.indexOf(':')
+            if (separator > 0) headers[line.substring(0, separator).trim().lowercase()] = line.substring(separator + 1).trim()
+        }
+        val body = readHttpBody(input, headers, 64 * 1024, ::useRemainingHttpBudget)
+        return EndpointHttpResponse(status, String(body, Charsets.UTF_8))
+    }
+
+    override fun close() { socket.close() }
+
+    private companion object {
+        val handshakeTimeouts = Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "agentphone-endpoint-tls-timeout").apply { isDaemon = true }
+        }
+    }
+}
+
+private fun readAsciiLine(input: BufferedInputStream, max: Int, first: Int? = null, beforeRead: () -> Unit = {}): String {
+    val bytes = ByteArrayOutputStream()
+    var next = first ?: run { beforeRead(); input.read() }
+    while (next >= 0 && next != '\n'.code) {
+        if (bytes.size() >= max) throw IOException("HTTP line too long")
+        if (next != '\r'.code) bytes.write(next)
+        beforeRead()
+        next = input.read()
+    }
+    if (next < 0 && bytes.size() == 0) throw IOException("Unexpected HTTP EOF")
+    return bytes.toString(Charsets.US_ASCII.name())
+}
+
+private fun readHttpBody(input: BufferedInputStream, headers: Map<String, String>, maxBytes: Int, beforeRead: () -> Unit): ByteArray {
+    val result = ByteArrayOutputStream()
+    val length = headers["content-length"]?.toLongOrNull()
+    if (headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true) {
+        while (result.size() < maxBytes) {
+            val count = readAsciiLine(input, 128, beforeRead = beforeRead).substringBefore(';').trim().toIntOrNull(16)
+                ?: throw IOException("InvalidChunkLength")
+            if (count == 0) break
+            val room = maxBytes - result.size()
+            var remaining = minOf(count, room)
+            val buffer = ByteArray(4096)
+            while (remaining > 0) {
+                beforeRead()
+                val read = input.read(buffer, 0, minOf(buffer.size, remaining))
+                if (read < 0) throw IOException("TruncatedChunk")
+                result.write(buffer, 0, read); remaining -= read
+            }
+            if (count > room) break
+            readAsciiLine(input, 8, beforeRead = beforeRead)
+        }
+    } else {
+        var remaining = (length ?: Long.MAX_VALUE).coerceAtMost(maxBytes.toLong()).toInt()
+        val buffer = ByteArray(4096)
+        while (remaining > 0) {
+            beforeRead()
+            val read = input.read(buffer, 0, minOf(buffer.size, remaining))
+            if (read < 0) break
+            result.write(buffer, 0, read); remaining -= read
+        }
+    }
+    return result.toByteArray()
 }
 
 class FrameMetricsCapture(private val window: Window) {

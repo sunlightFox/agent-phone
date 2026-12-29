@@ -6,19 +6,36 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SessionPolicyTest {
-    @Test fun stateMachineAndTakeoverInvalidateOldLease() {
+    @Test fun readyCanPauseAndResumeWithTheSameLeaseAndWindowCanAdvance() {
         val state = LeaseStateMachine(); val starting = state.begin(AppId("probe")); assertFalse(state.valid(starting.lease))
+        state.displayAllocated(starting.lease, 17)
         state.ready(starting.lease, "w", 17); assertTrue(state.valid(starting.lease))
-        state.takeover(starting.lease); assertFalse(state.valid(starting.lease))
-        state.close(starting.lease)
-        try { state.ready(starting.lease, "w2", 17); fail() } catch (_: IllegalArgumentException) {}
+        state.pauseForTakeover(starting.lease)
+        assertFalse(state.valid(starting.lease))
+        assertTrue(state.owns(starting.lease))
+        assertEquals(starting.lease, state.current?.lease)
+        assertEquals(SessionState.PAUSED_USER_TAKEOVER, state.current?.state)
+        val resumed = state.resume(starting.lease, "w2", 17)
+        assertEquals(starting.lease, resumed.lease)
+        assertEquals(SessionState.READY, resumed.state)
+        assertEquals("w2", resumed.windowId)
+        assertTrue(state.valid(starting.lease))
     }
-    @Test fun takeoverBlocksBeginAndClosedSessionAllowsNextBegin() {
+    @Test fun pausedSessionBlocksSecondWriterAndCanCloseButCannotResumeAfterClose() {
         val state = LeaseStateMachine(); val first = state.begin(AppId("probe"))
-        state.ready(first.lease, "w", 17); state.takeover(first.lease)
+        state.displayAllocated(first.lease, 17)
+        state.ready(first.lease, "w", 17); state.pauseForTakeover(first.lease)
         try { state.begin(AppId("second")); fail() } catch (_: IllegalStateException) {}
         state.close(first.lease)
+        assertFalse(state.owns(first.lease))
         assertEquals(SessionState.STARTING, state.begin(AppId("second")).state)
+        try { state.resume(first.lease, "w2", 17); fail() } catch (_: IllegalArgumentException) {}
+    }
+    @Test fun legacyTakeoverStateRemainsTerminalForStatus2Compatibility() {
+        SessionTransitions.requireAllowed(SessionState.READY, SessionState.USER_TAKEOVER)
+        SessionTransitions.requireAllowed(SessionState.USER_TAKEOVER, SessionState.CLOSED)
+        try { SessionTransitions.requireAllowed(SessionState.USER_TAKEOVER, SessionState.READY); fail() }
+        catch (_: IllegalArgumentException) {}
     }
     @Test fun displayMismatchFailsClosedAndNeverOffersFallback() {
         assertNull(DisplayLaunchPolicy.verify(8, 8))

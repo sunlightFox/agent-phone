@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -19,6 +20,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 SIDES = {"native", "container"}
 LIST_FIELDS = {"dns_answers", "dns_servers", "transports"}
+TIMING_FIELDS = {"dns_ms", "tcp_connect_ms", "tls_handshake_ms", "https_ttfb_ms", "https_total_ms", "total_ms"}
 COMPARE_FIELDS = [
     "endpoint_id",
     "dns_query_name",
@@ -28,6 +30,7 @@ COMPARE_FIELDS = [
     "private_dns_hostname",
     "network_id",
     "transports",
+    "network_type",
     "validated",
     "metered",
     "roaming",
@@ -41,6 +44,55 @@ COMPARE_FIELDS = [
 ]
 OBS_REQUIRED = {"probe_id", "pair_id", "side", "app_id", "timestamp_iso"}
 SERVER_FIELDS = {"server_observed_ip", "server_time_iso", "tls_version", "cert_sha256"}
+APP_METADATA_ALIASES = {
+    "probeId": "probe_id", "pairId": "pair_id", "appId": "app_id",
+    "timestampIso": "timestamp_iso", "evidenceLevel": "evidence_level",
+}
+APP_NETWORK_ALIASES = {
+    "networkId": "network_id", "transports": "transports", "validated": "validated",
+    "metered": "metered", "roaming": "roaming", "vpn": "vpn_active",
+    "dnsServers": "dns_servers", "privateDnsMode": "private_dns_mode",
+    "privateDnsHostname": "private_dns_hostname", "httpProxy": "proxy",
+    "host": "endpoint_id", "dnsAnswers": "dns_answers", "networkType": "network_type",
+    "dnsMs": "dns_ms", "dnsError": "dns_error", "tcpConnectMs": "tcp_connect_ms",
+    "tcpError": "tcp_error", "tlsHandshakeMs": "tls_handshake_ms", "tlsError": "tls_error",
+    "httpsTtfbMs": "https_ttfb_ms", "httpsTotalMs": "https_total_ms", "totalMs": "total_ms",
+    "httpStatus": "http_status", "tlsVersion": "tls_version", "tlsCipher": "tls_cipher",
+    "certSha256": "cert_sha256", "exitIp": "server_observed_ip",
+    "serverTimeIso": "server_time_iso", "serverObservedIpReason": "server_observed_ip_reason",
+    "sni": "sni", "tlsSource": "tls_source", "error": "error",
+}
+
+
+def flatten_app_probe(value: Dict[str, Any]) -> Dict[str, Any]:
+    """Read the app's nested camelCase tool result without inventing pairing IDs."""
+    nested = value.get("network")
+    if not isinstance(nested, dict):
+        return value
+    result = dict(value)
+    result.pop("network", None)
+    for source, target in APP_METADATA_ALIASES.items():
+        if target not in result and source in result:
+            result[target] = result[source]
+    for source, target in APP_NETWORK_ALIASES.items():
+        if target not in result and source in nested:
+            result[target] = nested[source]
+    if "dns_query_name" not in result and isinstance(nested.get("host"), str):
+        result["dns_query_name"] = nested["host"]
+    # App tool unavailable values are a field -> reason map. Convert only
+    # network fields that this parser understands, keeping all values null.
+    raw_unavailable = result.get("api_unavailable")
+    unavailable = set(raw_unavailable) if isinstance(raw_unavailable, list) else set()
+    reasons = result.get("unavailable")
+    if isinstance(reasons, dict):
+        reverse = {source: target for source, target in APP_NETWORK_ALIASES.items()}
+        unavailable.update(reverse[field] for field in reasons if field in reverse)
+    nested_unavailable = nested.get("api_unavailable")
+    if isinstance(nested_unavailable, list):
+        unavailable.update(nested_unavailable)
+    if unavailable:
+        result["api_unavailable"] = sorted(unavailable)
+    return result
 
 
 def parse_timestamp(value: Any) -> Optional[datetime]:
@@ -68,6 +120,14 @@ def _set_value(value: Any) -> set[str]:
     return {json.dumps(item, sort_keys=True, separators=(",", ":")) for item in value}
 
 
+def _nearest_rank(values: List[float], percentile: int) -> Optional[float]:
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = max(0, (percentile * len(ordered) + 99) // 100 - 1)
+    return ordered[index]
+
+
 def read_jsonl(path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     observations: List[Dict[str, Any]] = []
     server_records: List[Dict[str, Any]] = []
@@ -88,6 +148,27 @@ def read_jsonl(path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], 
             if not isinstance(value, dict):
                 invalid.append({"line": line_number, "reasons": ["JSON line must be an object"]})
                 continue
+            # probe-collector MCP returns sample/sample_json inside an
+            # evidence envelope. Flatten only that measured sample object so
+            # the same JSONL can be paired without hand-copying fields.
+            if isinstance(value.get("sample"), dict):
+                envelope = value
+                value = dict(envelope["sample"])
+                for field in ("evidence_level", "claim"):
+                    if field in envelope:
+                        value.setdefault(field, envelope[field])
+            elif isinstance(value.get("sample_json"), str):
+                try:
+                    sample = json.loads(value["sample_json"])
+                except json.JSONDecodeError:
+                    sample = None
+                if isinstance(sample, dict):
+                    envelope = value
+                    value = dict(sample)
+                    for field in ("evidence_level", "claim"):
+                        if field in envelope:
+                            value.setdefault(field, envelope[field])
+            value = flatten_app_probe(value)
             if value.get("record_type") == "server":
                 reasons: List[str] = []
                 if not isinstance(value.get("probe_id"), str) or not value.get("probe_id"):
@@ -118,6 +199,13 @@ def read_jsonl(path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], 
                 reasons.append("nat_change_explained must be boolean")
             if "http_status" in value and value["http_status"] is not None and not isinstance(value["http_status"], int):
                 reasons.append("http_status must be an integer or null")
+            if "network_type" in value and value["network_type"] is not None and not isinstance(value["network_type"], str):
+                reasons.append("network_type must be a string or null")
+            for field in TIMING_FIELDS:
+                if field in value and value[field] is not None:
+                    timing = value[field]
+                    if isinstance(timing, bool) or not isinstance(timing, (int, float)) or not math.isfinite(timing) or timing < 0:
+                        reasons.append(f"{field} must be a non-negative number or null")
             if reasons:
                 invalid.append({"line": line_number, "reasons": reasons, "record": value})
                 continue
@@ -206,6 +294,7 @@ def compare_pair(pair_id: str, observations: Sequence[Dict[str, Any]], max_inter
     elif interval > max_interval_seconds:
         reasons.append(f"stale_pair interval {interval:g}s exceeds {max_interval_seconds:g}s")
     comparisons = {field: compare_field(native, container, field) for field in COMPARE_FIELDS}
+    timing_comparisons = {field: compare_field(native, container, field) for field in sorted(TIMING_FIELDS)}
     if (
         comparisons["server_observed_ip"]["category"] == "MISMATCH"
         and any(o.get("nat_change_explained") is True and isinstance(o.get("explanation_note"), str) and o["explanation_note"].strip() for o in (native, container))
@@ -219,8 +308,10 @@ def compare_pair(pair_id: str, observations: Sequence[Dict[str, Any]], max_inter
     elif "MISMATCH" in categories:
         verdict = "FAIL"
         reasons.append("one or more compared fields mismatch")
-    elif any(reason.startswith("stale_pair") for reason in reasons) or "UNAVAILABLE" in categories or "timestamp unavailable" in reasons:
+    elif any(reason.startswith("stale_pair") for reason in reasons) or "UNAVAILABLE" in categories or "timestamp unavailable" in reasons or any(item["category"] == "UNAVAILABLE" for item in timing_comparisons.values()):
         verdict = "INSUFFICIENT"
+        if any(item["category"] == "UNAVAILABLE" for item in timing_comparisons.values()):
+            reasons.append("new timing fields are unavailable")
     elif "EXPLAINED" in categories:
         verdict = "PASS_WITH_EXPLAINED_EGRESS"
     else:
@@ -234,6 +325,7 @@ def compare_pair(pair_id: str, observations: Sequence[Dict[str, Any]], max_inter
         "max_interval_seconds": max_interval_seconds,
         "reasons": reasons,
         "comparisons": comparisons,
+        "timing_comparisons": timing_comparisons,
         "verdict": verdict,
     }
 
@@ -272,6 +364,19 @@ def build_report(observations: List[Dict[str, Any]], server_records: List[Dict[s
     else:
         overall = "PASS"
         exit_code = 0
+    timing_summary: Dict[str, Any] = {}
+    timing_groups: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
+    for observation in merged:
+        timing_groups[(str(observation.get("app_id", "")), observation.get("actor", "unknown"), observation["side"])].append(observation)
+    for (app_id, actor, side), values in sorted(timing_groups.items()):
+        timing_summary.setdefault(app_id, {}).setdefault(actor, {})[side] = {
+            field: {
+                "n": len(samples := [o[field] for o in values if isinstance(o.get(field), (int, float)) and not isinstance(o.get(field), bool)]),
+                "n_missing": len(values) - len(samples),
+                "p50": _nearest_rank(samples, 50), "p95": _nearest_rank(samples, 95),
+            }
+            for field in sorted(TIMING_FIELDS)
+        }
     return {
         "input": input_name,
         "max_interval_seconds": max_interval_seconds,
@@ -281,6 +386,7 @@ def build_report(observations: List[Dict[str, Any]], server_records: List[Dict[s
         "server_conflicts": conflicts,
         "invalid_lines": invalid,
         "pairs": pairs,
+        "timing_summary": timing_summary,
         "overall_verdict": overall,
         "exit_code": exit_code,
     }

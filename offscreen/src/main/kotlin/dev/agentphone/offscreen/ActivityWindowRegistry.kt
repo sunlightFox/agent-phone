@@ -131,6 +131,7 @@ class ActivityWindowRegistry : TargetWindowProbe {
 
     override fun awaitTargetWindow(appId: AppId, lease: SessionLease, expectedDisplay: Int, timeoutMillis: Long): TargetWindow? {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+        var pollAttempt = 0
         while (System.nanoTime() < deadline && blocked != lease) {
             val window = onMain(minOf(250L, ((deadline - System.nanoTime()) / 1_000_000).coerceAtLeast(1))) {
                 val (activity, windowId) = binding.lookup(lease) ?: return@onMain null
@@ -138,12 +139,12 @@ class ActivityWindowRegistry : TargetWindowProbe {
                 val display = root.display?.displayId ?: return@onMain null
                 if (activity.isDestroyed || activity.isFinishing) return@onMain null
                 if (display != expectedDisplay || (root.isAttachedToWindow && root.isLaidOut &&
-                        root.windowToken != null && root.isShown && root.width > 0 && root.height > 0)) {
+                        root.windowToken != null && root.visibility == android.view.View.VISIBLE && root.width > 0 && root.height > 0)) {
                     TargetWindow(windowId, display)
                 } else null
             }
             if (window != null && windowIdFor(lease) == window.windowId) return window
-            Thread.sleep(25)
+            Thread.sleep(waitPollDelayMs(pollAttempt++, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()), initialMs = 25, maxMs = 200))
         }
         return null
     }

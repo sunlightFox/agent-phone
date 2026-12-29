@@ -105,39 +105,35 @@ produce `status=fail` rows. A capture that never starts has null elapsed time.
 ## Network Collection
 
 Network uses the active `ConnectivityManager` Network, NetworkCapabilities,
-and LinkProperties. It records transports, validated, metered, roaming,
-VPN-active, DNS server list, Private DNS mode/hostname, proxy, default resolver
-answers, HTTPS status, TLS version and cipher, leaf certificate SHA-256, URL
-host as SNI, and optional endpoint JSON echo values.
-No resolver, proxy, user-agent, certificate verifier, or custom TLS trust
-configuration is installed. Direct proxy is `DIRECT`. Disabled Private DNS is `off` for both
-mode and hostname. Resolver failures put the exception class in `dns_error`
-and leave `dns_answers` unavailable. The GET still runs and only HTTPS
-request failures populate `error`.
+and LinkProperties. It records transports, `network_type`, validated, metered,
+roaming, VPN-active, DNS server list, Private DNS mode/hostname, proxy, DNS
+answers, HTTP status, TLS version/cipher, leaf certificate SHA-256, URL host as
+SNI, and optional endpoint JSON echo values. Timing fields are `dns_ms`,
+`tcp_connect_ms`, `tls_handshake_ms`, `https_ttfb_ms`, `https_total_ms`, and
+`total_ms`.
 
-The collector opens the normal `HttpsURLConnection` GET and one independent
-connection from the platform-default `SSLSocketFactory`. That socket connects
-to the endpoint host and explicit port, or port 443 when the URL omits one,
-with a 15-second connect/read timeout. Its `SSLParameters` set
-`endpointIdentificationAlgorithm="HTTPS"` and set SNI to
-`SNIHostName(host)` for a DNS host. IP literal hosts omit SNI and carry that
-fact in `sni_note`. No custom TrustManager or HostnameVerifier is installed.
-`tls_version` comes from the independent handshake session protocol.
-`tls_cipher` and `cert_sha256` come from the HTTPS URLConnection. The
-`tls_source` field states this split. If both connections report different
-ciphers, the independent value is retained as `tls_probe_cipher`.
+The collector records one device resolver lookup. For a direct route it opens
+one socket to the returned address. For an explicit HTTP proxy it opens one
+socket to the proxy and sends `CONNECT endpoint-host:port`, leaving origin
+resolution to the proxy as normal HTTPS proxy traffic does. The collector then
+layers the platform-default `SSLSocketFactory` on that route, handshakes once,
+and sends the HTTPS GET on that TLS session. In proxy mode `dns_ms` describes
+the device resolver observation, not the proxy's unobservable origin lookup.
+Total budget is 7.5 seconds with
+1.5/2/2/2.5 second DNS/TCP/TLS/HTTPS stage caps. `SSLParameters` set
+`endpointIdentificationAlgorithm="HTTPS"` and SNI for DNS names. IP literal
+hosts omit SNI. No custom trust manager or hostname verifier is installed. A
+configured explicit HTTP proxy uses CONNECT. A PAC selection failure is
+reported unavailable instead of silently bypassed.
 
-An independent handshake failure leaves `tls_version` null, lists it in
-`api_unavailable`, and stores only the exception class in `tls_error`.
-`error` and `http_status` continue to describe the HTTPS GET, while
-`dns_error` continues to describe resolver failure. These samples still
-require real paired rounds before a network parity claim.
-
-The collector reads at most 65,536 bytes of either response stream before
-UTF-8 decoding. Use a team-controlled endpoint with a small JSON body
-containing optional `server_observed_ip` and
-`server_time_iso` for client-side echo capture. Keep its server access logs
-with the JSONL. No endpoint is contacted by unit tests.
+A failed stage has a null duration and stage-specific error. `tls_version`,
+`tls_cipher`, and `cert_sha256` come from the same TLS session. HTTPS TTFB is
+measured at the first response byte. The body read is bounded to 65,536 bytes.
+An endpoint without `server_observed_ip` leaves it null with
+`server_observed_ip_reason=endpoint_echo_missing`. Use a team-controlled
+endpoint with a small JSON body containing optional `server_observed_ip` and
+`server_time_iso`, then keep server access logs with the JSONL. No endpoint is
+contacted by unit tests.
 
 ## Host ADB
 
@@ -269,7 +265,7 @@ injected port, `guest_ownership=unverified` is emitted. Engine wiring checklist:
 | Guest process identity | Engine process supervisor | Real guest pid and process name |
 | Launch dispatch, first frame, interactive | Engine launch adapter and actual callbacks | Feed `LaunchTimer`; timestamps use `SystemClock.elapsedRealtime()` milliseconds |
 | Guest frame counts | Guest window/surface instrumentation | FrameMetrics or equivalent counters, with guest surface scope explicitly labeled |
-| Guest network | Guest network stack observer | Existing network field structure, with unavailable fields left null |
+| Guest network | Guest network stack observer | Existing network fields plus per-phase timing, with unavailable fields left null |
 | Guest exit reason | Engine process supervisor | Actual exit reason and timestamp, no inferred zero |
 
 Frame source scope must distinguish guest window/surface from collector process.
@@ -284,8 +280,10 @@ with evidence. Build properties are never used to select L3.
 No real device or controlled endpoint was available in this lane. The
 following remain unclosed:
 
-* The app integration lane must add the app dependency, merge permissions,
-  create a real `ToolRegistry`, and register the tool.
+* The host app now depends on `probe-collector` and registers its
+  `probe_collect` tool. App manifest permissions are present in the existing
+  app integration. This does not provide guest-kernel network or launch
+  observations.
 * The engine lane must inject its container launch port and actual first-frame
   and interactive callbacks. This lane contains no container launch
   implementation.
@@ -297,8 +295,8 @@ following remain unclosed:
 * No cold 20-pair, hot 30-pair, five 60-second frame-pair, or per-common-app
   30-minute stability round was collected.
 * API below 30 has no historical process exit API. Exit counts for another
-  package are explicitly unavailable. The independent TLS handshake still
-  needs real-device validation in this lane.
+  package are explicitly unavailable. The single-session SSLSocket timing and
+  proxy route still need real-device validation in this lane.
 * `adb_collect.py` can inspect visible host output but cannot establish guest
   ownership or perform the guest's default-stack HTTPS request.
 

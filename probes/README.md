@@ -17,6 +17,8 @@ clearly labelled examples and are not device evidence.
 | `collect/adb_collect.py` | Host-side adb collection and parsers |
 | `collect/collect_report.py` | Combined performance/network evidence-gated report |
 | `collect/paired_run.py` | Interleaved adb collection plan, preflight, and metadata |
+| `scripts/perfnet-wqf.sh` | wqf device preflight, retained logs, paired-run wrapper, and dry-run command plan |
+| `docs/perfnet-device-checklist.md` | Xiaomi 14/wqf agent scenario, evidence, and redline checklist |
 | `collect/fixtures/` | Explicitly synthetic adb command output fixtures |
 | `../probe-collector/` | Android SDK collector module, pure logic and unit tests |
 | `docs/collection-wiring.md` | Integration, adb commands, and outstanding real-device work |
@@ -66,7 +68,8 @@ changes device networking, mocks an endpoint, or fills missing values.
 ## Collection
 
 `probe-collector` provides Android collection through `AndroidProbeCollector`
-and a synchronous Kotlin API. MCP hosts can register `probe_collect` using
+and a synchronous Kotlin API. The app's host `probe_collect` uses the same
+endpoint timing runner and Android socket adapter. MCP hosts can register `probe_collect` using
 `ProbeTools.register`. It records a single sample and always returns
 `claim=NOT_CLAIMED`. The bridge marks the tool `SESSION_CONTROL` because
 launching an app and making an HTTPS request have observable side effects.
@@ -87,14 +90,15 @@ measurements use engine-injected `LaunchTimer` callbacks or `adb am start -W`.
 Android frame rows retain measured capture time and distinguish
 collector-process vsync from target-window metrics.
 
-Network collection keeps the normal `HttpsURLConnection` GET and adds one
-independent platform-default `SSLSocketFactory` handshake. `tls_version` is
-the handshake session protocol. `tls_cipher` and `cert_sha256` come from the
-HTTPS connection, with `tls_source` documenting the split. SNI is configured
-with `SNIHostName` and HTTPS endpoint identification for DNS hosts. IP literal
-hosts omit SNI and are annotated in `sni_note`. Handshake failures leave the
-version null, add it to `api_unavailable`, and record the exception class in
-`tls_error` without changing the HTTPS `error` field.
+Network collection measures one resolver lookup, one TCP connection, one
+platform-default `SSLSocketFactory` handshake, and one HTTPS GET on that same
+socket. It records `dns_ms`, `tcp_connect_ms`, `tls_handshake_ms`,
+`https_ttfb_ms`, `https_total_ms`, and `total_ms`, along with the existing
+TLS/certificate/status fields. SNI and HTTPS endpoint identification use the
+original URL host, including when TCP connected to a resolved address. IP
+literal hosts omit SNI. Explicit HTTP proxies use CONNECT. If PAC selection
+cannot be obtained the probe returns unavailable and does not make a direct
+request. Failed phases leave their duration null with a stage error.
 
 For an adb-visible sample, for example:
 

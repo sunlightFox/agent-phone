@@ -71,7 +71,9 @@ class FullToolsHandshakeTest {
                 assertEquals("ENGINE_UNAVAILABLE", content["code"])
                 assertEquals("needs_ui_action", content["status"])
                 assertEquals("market.test", content["targetAppId"])
-                assertFalse(content.containsKey("session"))
+                // status2: session is always present, explicit null when none.
+                assertTrue(content.containsKey("session"))
+                assertNull(content["session"])
                 return content["installId"]
             }
             assertNotEquals(install(), install())

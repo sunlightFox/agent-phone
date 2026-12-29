@@ -8,7 +8,7 @@ data class SessionId(val value: String) {
     companion object { fun create() = SessionId(UUID.randomUUID().toString()) }
 }
 
-enum class SessionState { STARTING, READY, USER_TAKEOVER, CLOSED, FAILED }
+enum class SessionState { STARTING, READY, PAUSED_USER_TAKEOVER, USER_TAKEOVER, CLOSED, FAILED }
 
 /** A lease is valid only while its session id and epoch still match the active writer. */
 data class SessionLease(val sessionId: SessionId, val epoch: Long) {
@@ -17,8 +17,9 @@ data class SessionLease(val sessionId: SessionId, val epoch: Long) {
 
 object SessionTransitions {
     private val allowed = mapOf(
-        SessionState.STARTING to setOf(SessionState.READY, SessionState.FAILED, SessionState.USER_TAKEOVER, SessionState.CLOSED),
-        SessionState.READY to setOf(SessionState.USER_TAKEOVER, SessionState.CLOSED, SessionState.FAILED),
+        SessionState.STARTING to setOf(SessionState.READY, SessionState.PAUSED_USER_TAKEOVER, SessionState.FAILED, SessionState.USER_TAKEOVER, SessionState.CLOSED),
+        SessionState.READY to setOf(SessionState.PAUSED_USER_TAKEOVER, SessionState.USER_TAKEOVER, SessionState.CLOSED, SessionState.FAILED),
+        SessionState.PAUSED_USER_TAKEOVER to setOf(SessionState.READY, SessionState.CLOSED, SessionState.FAILED),
         SessionState.USER_TAKEOVER to setOf(SessionState.CLOSED),
         SessionState.FAILED to setOf(SessionState.CLOSED),
         SessionState.CLOSED to emptySet(),
@@ -99,11 +100,19 @@ enum class ErrorCode {
     USER_ACTIVE, STALE_TREE, AMBIGUOUS_NODE, UNSUPPORTED_SEMANTICS, NEEDS_USER,
     DISPLAY_REJECTED, SESSION_EXPIRED, UNKNOWN_OUTCOME, TIMEOUT, NOT_READY,
     ENGINE_UNAVAILABLE, NOT_INSTALLED, TRANSPORT_DIED,
+    // Guest main process crashed/died while opening; fail fast, do not
+    // wait out the window timeout as UNKNOWN_OUTCOME. Appended at the
+    // tail: GuestWireCodec encodes ErrorCode by ordinal.
+    GUEST_CRASHED,
+    // User took over the guest in the foreground; session is paused and
+    // recoverable, not closed. Also appended at the tail for ordinal.
+    PAUSED_USER_TAKEOVER,
 }
 sealed interface ActionResult {
     data class Verified(val evidence: String, val revision: Long) : ActionResult
     data class DispatchedUnverified(val detail: String) : ActionResult
-    data class Rejected(val code: ErrorCode, val detail: String) : ActionResult
+    /** currentWindowId is set on STALE_TREE so the caller can re-snapshot the successor window directly. */
+    data class Rejected(val code: ErrorCode, val detail: String, val currentWindowId: String? = null) : ActionResult
     data class UnknownOutcome(val detail: String, val code: ErrorCode = ErrorCode.UNKNOWN_OUTCOME) : ActionResult
 }
 
@@ -113,6 +122,9 @@ data class PortResult<out T>(
     val message: String? = null,
     // Preserve engine-specific errors without coupling this JVM module to engine-api.
     val sourceCode: String? = null,
+    // Successor window inside the same session, set on STALE_TREE so the
+    // caller can retry against the current window without guessing.
+    val currentWindowId: String? = null,
 ) {
     val isSuccess get() = code == null && sourceCode == null && value != null
 }

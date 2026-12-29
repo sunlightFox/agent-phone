@@ -5,6 +5,7 @@ import android.os.Bundle;
 import android.os.Process;
 import android.os.SystemClock;
 import android.view.View;
+import android.view.ViewTreeObserver;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
@@ -48,8 +49,13 @@ public final class GuestActivityEvidence extends AppLifecycleCallback {
             info.putInt("pid", Process.myPid());
             info.putInt("displayId", decor.getDisplay().getDisplayId());
             info.putInt("appliedDisplayId", OffscreenDisplay.lastAppliedDisplay);
+            info.putBoolean("windowFocused", decor.hasWindowFocus());
             info.putLong("resumedAtMs", SystemClock.elapsedRealtime());
             current = info;
+            ViewTreeObserver observer = decor.getViewTreeObserver();
+            if (observer.isAlive()) observer.addOnWindowFocusChangeListener(hasFocus -> {
+                if (resumed == activity && current != null) current.putBoolean("windowFocused", hasFocus);
+            });
             EngineDiag.log("offscreen", "stage=guest_resumed pkg=" + info.getString("package")
                     + " activity=" + activity.getClass().getSimpleName()
                     + " decorDisplay=" + info.getInt("displayId")

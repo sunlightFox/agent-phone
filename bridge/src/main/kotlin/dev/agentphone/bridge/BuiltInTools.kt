@@ -35,11 +35,15 @@ private fun ToolRegistry.add(
 private fun PortResult<*>.error(): ToolResult {
     val reason = sourceCode ?: code?.name ?: "UNKNOWN_OUTCOME"
     val body = mutableMapOf<String, Any?>("code" to reason, "message" to (message ?: "未确认结果"))
+    currentWindowId?.let { body["currentWindowId"] = it }
     when (reason) {
-        "STALE_TREE" -> body["nextStep"] = "从头 ui_snapshot，使用新窗口、版本和句柄"
+        "USER_ACTIVE" -> body["nextStep"] = "已有 guest session 占用操作权。若为 PAUSED_USER_TAKEOVER，请先 session_status 等它恢复，或 session_close 后再打开其他应用。"
+        "PAUSED_USER_TAKEOVER" -> body["nextStep"] = "用户正在前台操作此应用。不要重试 UI 动作，等待 session_status 返回 READY 后重新 ui_snapshot。"
+        "STALE_TREE" -> body["nextStep"] = "用 currentWindowId 从头 ui_snapshot（省略 windowId 也会自动跟随到新窗口），使用新版本和句柄"
         "NOT_INSTALLED" -> body["nextStep"] = "先调用 app_install"
         "NOT_READY" -> body["nextStep"] = "核对 apps_list 和已有会话的 session_status"
         "ENGINE_UNAVAILABLE" -> body["nextStep"] = "停止操作，向用户报告 guest 内核不可用"
+        "GUEST_CRASHED" -> body["nextStep"] = "guest 主进程已崩溃，勿自动重放；查 logs/engine.log 的 guest_crash/process_died/exit_reason 后报告"
     }
     return ToolResult(body, true, code)
 }
@@ -47,7 +51,14 @@ private fun PortResult<*>.error(): ToolResult {
 private inline fun <T : Any> PortResult<T>.encode(content: (T) -> Map<String, Any?>): ToolResult =
     if (isSuccess) ToolResult(content(requireNotNull(value))) else error()
 
-private fun PortResult<SessionInfo>.sessionResult() = encode { mapOf("session" to sessionMap(it)) }
+private fun PortResult<SessionInfo>.sessionResult() = encode {
+    buildMap<String, Any?> {
+        put("session", sessionMap(it))
+        if (it.state == SessionState.PAUSED_USER_TAKEOVER) {
+            put("nextStep", "用户正在前台操作此应用。不要派发 UI 动作，等用户切走后调用 session_status，READY 后重新 ui_snapshot。")
+        }
+    }
+}
 private fun InstallOutcome.result() = ToolResult(
     installMap(this), status == InstallStatus.FAILED || code != null, ErrorCode.entries.find { it.name == code },
 )
@@ -84,7 +95,7 @@ internal fun ToolRegistry.registerApps(apps: AppManagerPort) {
         }
         apps.install(AppInstallRequest(pkg, name, source, paths, call.timeout())).result()
     }
-    add("app_install_status", "用 installId 续查装入状态、错误和 nextSteps。记录保存在进程内，重启后请查 apps_list。",
+    add("app_install_status", "用 installId 续查装入状态、错误和 nextSteps。needs_ui_action 每次回读真实 session（windowId 跟随当前窗口）和目录：session 已关闭时返回 CLOSED 或 session=null 及重新 app_install/app_open 的下一步，勿重试旧 session；下载已接管装入时返回 installed。记录保存在进程内，重启后请查 apps_list。",
         SideEffect.READ_ONLY, mapOf("installId" to string("app_install 返回的唯一 ID"), timeoutField), setOf("installId")) { call ->
         val result = apps.installStatus(call.arguments["installId"] as String, call.timeout())
         if (result.isSuccess) requireNotNull(result.value).result() else result.error()
@@ -113,7 +124,7 @@ internal fun ToolRegistry.registerOpen(sessions: OffscreenSessionManager?, apps:
 }
 
 internal fun ToolRegistry.registerSessions(sessions: OffscreenSessionManager) {
-    add("session_status", "传 sessionId 和 epoch 查询 session 的状态、窗口和显示。租约过期返回 SESSION_EXPIRED。",
+    add("session_status", "传 sessionId 和 epoch 查询 session 的状态、窗口和显示。用户接管时返回 PAUSED_USER_TAKEOVER，等用户切走后再次查询可自动恢复。租约过期返回 SESSION_EXPIRED。",
         SideEffect.READ_ONLY, leaseFields + timeoutField, leaseFields.keys) { call ->
         sessions.status(call.lease(), call.timeout()).sessionResult()
     }
@@ -146,7 +157,7 @@ internal fun ToolRegistry.registerGuest(guest: GuestBridge) {
         SideEffect.READ_ONLY, fields, leaseFields.keys, inspect)
     add("ui_inspect", "ui_snapshot 的兼容同义名。传相同会话和分页参数，返回同一结构的 snapshot。",
         SideEffect.READ_ONLY, fields, leaseFields.keys, inspect)
-    add("ui_wait", "用 sessionId、epoch 等待 text、resourceId、role 至少一项，多个条件同时完全匹配。返回命中页 snapshot，超时返回 TIMEOUT。",
+    add("ui_wait", "用 sessionId、epoch 等待 text、resourceId、role 至少一项，多个条件同时完全匹配。用户接管期间立即返回 PAUSED_USER_TAKEOVER，不在用户操作时等待或派发。",
         SideEffect.READ_ONLY, leaseFields + mapOf(
             "text" to string("节点文本"), "resourceId" to string("节点资源 ID"),
             "role" to string("节点角色", UiRole.entries.map { it.name }), timeoutField,
@@ -207,8 +218,10 @@ private fun perform(guest: GuestBridge, request: UiActionRequest): ToolResult {
         is ActionResult.Rejected -> {
             content["status"] = "rejected"
             content["detail"] = outcome.detail
+            outcome.currentWindowId?.let { content["currentWindowId"] = it }
             content["nextStep"] = when (outcome.code) {
-                ErrorCode.STALE_TREE -> "重新 ui_snapshot，使用最新 handle 和 treeRevision"
+                ErrorCode.PAUSED_USER_TAKEOVER -> "用户正在前台操作此应用。不要重试动作，等 session_status 返回 READY 后重新 ui_snapshot。"
+                ErrorCode.STALE_TREE -> "用 currentWindowId 重新 ui_snapshot，使用最新 handle 和 treeRevision"
                 ErrorCode.ENGINE_UNAVAILABLE -> "停止操作，向用户报告 guest 内核不可用"
                 else -> "检查 session_status 和拒绝原因"
             }

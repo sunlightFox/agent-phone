@@ -48,7 +48,7 @@ class OffscreenRouteTest {
         assertNull(GuestWireCodec.decodeWindowInfo(GuestWireCodec.encodeWindowInfo(null)))
     }
 
-    @Test fun managerForwardsControlToAttachedChannel() {
+    @Test fun managerRejectsControlWithoutAReadySessionLease() {
         val lease = SessionLease(SessionId("s-1"), 1)
         val tree = TreeSnapshot(lease.sessionId, 1, "win", 5, emptyList(), false, null)
         val channel = object : GuestUiChannel {
@@ -70,12 +70,12 @@ class OffscreenRouteTest {
                 override fun closeTargetWindow(lease: SessionLease) {}
             },
         )
-        // No channel yet: fail closed, never a host-side fallback.
-        assertEquals(ErrorCode.ENGINE_UNAVAILABLE,
+        assertEquals(ErrorCode.SESSION_EXPIRED,
             manager.inspect(InspectRequest(lease), 100).code)
         manager.attachGuestUiChannel(channel)
-        assertEquals(tree, manager.inspect(InspectRequest(lease), 100).value)
-        assertTrue(manager.perform(UiActionRequest(lease, "win", 5, "h", "op", UiAction.Click, 100))
-            is ActionResult.Verified)
+        assertEquals(ErrorCode.SESSION_EXPIRED, manager.inspect(InspectRequest(lease), 100).code)
+        assertEquals(ErrorCode.SESSION_EXPIRED, manager.waitFor(WaitRequest(lease, NodePredicate(text = "x"), 100)).code)
+        assertEquals(ErrorCode.SESSION_EXPIRED,
+            (manager.perform(UiActionRequest(lease, "win", 5, "h", "op", UiAction.Click, 100)) as ActionResult.Rejected).code)
     }
 }

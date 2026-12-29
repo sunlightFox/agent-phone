@@ -246,6 +246,16 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
         return BlackBoxCore.getBActivityManager().service?.guestActivity(pkg, USER)
     }
 
+    /** True only when lifecycle evidence says the guest currently owns a physical display-0 window. */
+    fun guestOnDefaultDisplay(appId: AppId): Boolean? {
+        val pkg = packages[appId]?.identity?.packageName ?: return null
+        return try {
+            val service = BlackBoxCore.getBActivityManager().service ?: return null
+            val info = service.guestActivity(pkg, USER) ?: return false
+            info.getInt("displayId", -1) == 0 && info.getBoolean("windowFocused", false)
+        } catch (_: Throwable) { null }
+    }
+
     /** Guest-process offscreen control binder (null until guest registers). */
     fun guestUiBinder(appId: AppId): android.os.IBinder? {
         val pkg = packages[appId]?.identity?.packageName ?: return null
@@ -261,6 +271,37 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
         }.getOrDefault(false)
         EngineDiag.log("offscreen", "stage=move_task_to_back pkg=$pkg ok=$ok")
         return ok
+    }
+
+    /** Reconfigure the existing guest task onto its leased VD without launching it to the foreground. */
+    fun restoreGuestOffscreen(appId: AppId, sessionId: String, epoch: Long, displayId: Int): Boolean {
+        val installed = packages[appId] ?: return false
+        if (displayId <= 0) return false
+        val pkg = installed.identity.packageName
+        if (sessionId.isBlank() || epoch <= 0) return false
+        if (!OffscreenDisplay.writeConfig(app, pkg, displayId, epoch, sessionId, appId.value)) {
+            EngineDiag.log("offscreen", "stage=resume_config_failed app=$appId epoch=$epoch display=$displayId")
+            return false
+        }
+        val recreated = runCatching {
+            BlackBoxCore.getBActivityManager().service?.recreateGuest(pkg, USER) == true
+        }.getOrDefault(false)
+        EngineDiag.log("offscreen", "stage=resume_recreate app=$appId pkg=$pkg epoch=$epoch" +
+            " display=$displayId recreated=$recreated foreground=false")
+        return recreated
+    }
+
+    /** Migrate a guest selected directly from recents/notification onto the physical display. */
+    fun revealGuestForeground(appId: AppId): Boolean {
+        val installed = packages[appId] ?: return false
+        val pkg = installed.identity.packageName
+        val cleared = OffscreenDisplay.clearConfig(app, pkg)
+        if (!cleared) return false
+        val recreated = runCatching {
+            BlackBoxCore.getBActivityManager().service?.recreateGuest(pkg, USER) == true
+        }.getOrDefault(false)
+        EngineDiag.log("offscreen", "stage=takeover_reveal app=$appId pkg=$pkg configCleared=$cleared recreated=$recreated")
+        return recreated
     }
 
     private fun release(pkg: String, id: String) =

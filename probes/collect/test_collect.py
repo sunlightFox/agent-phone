@@ -142,6 +142,55 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn("| synthetic.reader | cold_guest | manual |", rendered)
         self.assertEqual(sum(1 for row in report["comparison_table"] if row["kind"] == "perf"), 3)
         self.assertIn("| syn-pair-1 | synthetic.reader | manual | endpoint_id |", rendered)
+        paired = report["paired_comparison_table"][0]
+        self.assertEqual("manual", paired["actor"])
+        self.assertEqual(12, paired["native_dns_ms_p50"])
+        self.assertEqual(13, paired["container_dns_ms_p50"])
+        self.assertEqual(1, paired["dns_diff_ms"])
+        self.assertEqual(5, paired["drop_diff_pp"])
+        self.assertEqual(500, paired["drop_diff_percent"])
+        self.assertTrue(paired["egress_ip_consistent"])
+        self.assertTrue(paired["network_type_consistent"])
+        self.assertEqual("PASS", paired["network_status"])
+        self.assertEqual("MISMATCH", report["network_report"]["pairs"][0]["timing_comparisons"]["dns_ms"]["category"])
+        self.assertIn("Paired native/container table", rendered)
+
+    def test_combined_table_marks_egress_mismatch_as_fail(self):
+        records = [json.loads(line) for line in NET_EXAMPLE.read_text().splitlines()]
+        for record in records:
+            if record.get("record_type") == "server" and record.get("probe_id") == "syn-container-1":
+                record["server_observed_ip"] = "198.51.100.21"
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "mismatch.jsonl"
+            path.write_text("".join(json.dumps(record) + "\n" for record in records))
+            report = build_report(PERF_EXAMPLE, path, {"evidence_level": "L0_SYNTHETIC"})
+        row = report["paired_comparison_table"][0]
+        self.assertFalse(row["egress_ip_consistent"])
+        self.assertEqual("FAIL", row["network_status"])
+        self.assertEqual("FAIL", row["redline_verdict"])
+
+    def test_combined_table_keeps_manual_and_agent_rows_separate(self):
+        records = [json.loads(line) for line in NET_EXAMPLE.read_text().splitlines()]
+        records.extend({**record, "actor": "agent", "pair_id": record.get("pair_id", "") + "-agent",
+                        "probe_id": record.get("probe_id", "") + "-agent"}
+                       for record in list(records) if record.get("record_type") != "server")
+        records.extend({**record, "probe_id": record["probe_id"] + "-agent"}
+                       for record in list(records) if record.get("record_type") == "server")
+        with tempfile.TemporaryDirectory() as temp:
+            net_path = Path(temp) / "both.jsonl"
+            net_path.write_text("".join(json.dumps(record) + "\n" for record in records))
+            perf_path = Path(temp) / "both.csv"
+            with PERF_EXAMPLE.open(newline="", encoding="utf-8") as source:
+                reader = csv.DictReader(source)
+                rows = list(reader)
+                headers = reader.fieldnames
+            agent_rows = [{**row, "actor": "agent", "pair_id": row["pair_id"] + "-agent"} for row in rows]
+            with perf_path.open("w", newline="", encoding="utf-8") as target:
+                writer = csv.DictWriter(target, fieldnames=headers)
+                writer.writeheader(); writer.writerows(rows + agent_rows)
+            report = build_report(perf_path, net_path, {"evidence_level": "L0_SYNTHETIC"})
+        self.assertEqual({"manual", "agent"}, {row["actor"] for row in report["paired_comparison_table"]})
+        self.assertEqual(2, len(report["paired_comparison_table"]))
 
     def test_dispatch_only_is_retained_but_never_counts_as_successful_t1(self):
         # One complete pair, zero successful pairs. The 4 ms dispatch is not T1.

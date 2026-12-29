@@ -61,6 +61,20 @@ class BinderGuestUiChannelTest {
         assertEquals(1, transport.actionCalls)
     }
 
+    @Test fun successorWindowInspectFollowsAndStaleActionCarriesCurrentWindowId() {
+        val transport = FakeTransport()
+        val channel = BinderGuestUiChannel(transport, { info })
+        assertTrue(channel.declareWindow(GuestWindowDeclaration(info.appId, lease, 31, "window", "guest")).isSuccess)
+        // Guest moved Splash -> Main: host cache still says "window".
+        transport.successorWindow = "window-2"
+        val followed = channel.inspect(InspectRequest(lease, "window"), 500)
+        assertTrue(followed.isSuccess)
+        assertEquals("window-2", followed.value!!.windowId)
+        val rejected = channel.perform(action("stale-op", 500)) as ActionResult.Rejected
+        assertEquals(ErrorCode.STALE_TREE, rejected.code)
+        assertEquals("window-2", rejected.currentWindowId)
+    }
+
     private fun action(id: String, timeout: Long) = UiActionRequest(lease, "window", 1, null, id, UiAction.Back, timeout)
 
     private class FakeTransport : GuestBinderTransport {
@@ -68,6 +82,7 @@ class BinderGuestUiChannelTest {
         @Volatile var failure: Exception? = null
         @Volatile var hang = false
         @Volatile var actionCalls = 0
+        @Volatile var successorWindow: String? = null
         override fun linkToDeath(recipient: IBinder.DeathRecipient) { this.recipient = recipient }
         fun die() { recipient?.binderDied() }
 
@@ -75,8 +90,15 @@ class BinderGuestUiChannelTest {
             if (code == 4) actionCalls++
             failure?.let { throw it }
             if (hang) Thread.sleep(10_000)
-            return if (code == 4) GuestWireCodec.encodeActionResult(ActionResult.DispatchedUnverified("sent"))
-            else GuestWireCodec.encodeUnitResult(PortResult(Unit))
+            val successor = successorWindow
+            return when {
+                code == 2 && successor != null -> GuestWireCodec.encodeTreeResult(
+                    PortResult(TreeSnapshot(SessionId("binder-channel"), 2, successor, 5, emptyList(), false, null)))
+                code == 4 && successor != null -> GuestWireCodec.encodeActionResult(
+                    ActionResult.Rejected(ErrorCode.STALE_TREE, "Window changed", successor))
+                code == 4 -> GuestWireCodec.encodeActionResult(ActionResult.DispatchedUnverified("sent"))
+                else -> GuestWireCodec.encodeUnitResult(PortResult(Unit))
+            }
         }
     }
 }

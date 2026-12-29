@@ -426,6 +426,21 @@ public class IActivityManagerProxy extends ClassInvocationStub {
     public static class bindServiceInstance extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            // Chrome renderer launcher 用 bindIsolatedService/
+            // bindServiceInstance(instanceName="0") 拉起
+            // sandboxed_process；代理 service 非 isolated，系统拒绝
+            // instance name（"Can't use instance name '0' with
+            // non-isolated service"），异常穿回 libchrome 成为
+            // JniAndroid UncaughtException native crash。旧容器
+            // v107 已清 args[6]，compat2 漏了 bindServiceInstance
+            // 这条（bindIsolatedService 已清）。落盘归因后清掉。
+            if (args != null && args.length > 6 && args[6] != null) {
+                top.niunaijun.blackbox.EngineDiag.log("compat",
+                        "stage=bind_instance_name_dropped instanceName="
+                                + args[6] + " process="
+                                + BActivityThread.getAppProcessName());
+                args[6] = null;
+            }
             return BindServiceCommon(who,method,args,7);
         }
 

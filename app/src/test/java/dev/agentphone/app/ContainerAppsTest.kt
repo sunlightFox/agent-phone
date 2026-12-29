@@ -89,7 +89,11 @@ class ContainerAppsTest {
             window = window?.copy(state = SessionState.CLOSED)
             return PortResult(Unit)
         }
-        override fun status(lease: SessionLease, timeoutMillis: Long) = PortResult<SessionInfo>(window)
+        override fun status(lease: SessionLease, timeoutMillis: Long): PortResult<SessionInfo> {
+            val current = window?.takeIf { it.lease == lease }
+                ?: return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "Lease expired")
+            return PortResult(current)
+        }
     }
     private val apps = ContainerApps(
         store, engine,
@@ -208,6 +212,83 @@ class ContainerAppsTest {
         assertEquals(ErrorCode.NOT_READY, chrome.navigate(requireNotNull(outcome.session).lease, "https://example.test", 5000).code)
     }
 
+    @Test fun needsUiActionFollowsWindowAndCloseInvalidatesBothInstallIds() {
+        ready(BuiltInApps.QQ_DOWNLOADER)
+        accepted = true
+        allowWindow = true
+        val request = AppInstallRequest("com.sankuai.meituan", "美团", InstallSource.YINGYONGBAO, emptyList(), 5000)
+        val first = apps.install(request)
+        assertEquals(InstallStatus.NEEDS_UI_ACTION, first.status)
+        assertNull(first.code)
+        assertEquals(SessionState.READY, first.session?.state)
+        assertEquals(BuiltInApps.QQ_DOWNLOADER.appId, first.session?.appId)
+        // A second attempt reuses the open store session instead of USER_ACTIVE with no session.
+        val second = apps.install(request)
+        assertEquals(InstallStatus.NEEDS_UI_ACTION, second.status)
+        assertEquals(first.session?.lease, second.session?.lease)
+        // Window replacement is followed on lookup, not served from the snapshot.
+        window = window?.copy(windowId = "w2")
+        assertEquals("w2", apps.installStatus(first.installId, 1000).value?.session?.windowId)
+        // After session_close both records report the real CLOSED state.
+        sessions.close(requireNotNull(first.session).lease, 1000)
+        for (installId in listOf(first.installId, second.installId)) {
+            val status = requireNotNull(apps.installStatus(installId, 1000).value)
+            assertEquals(InstallStatus.NEEDS_UI_ACTION, status.status)
+            assertEquals("SESSION_CLOSED", status.code)
+            assertEquals(SessionState.CLOSED, status.session?.state)
+            assertNull(status.session?.windowId)
+            assertTrue(status.nextSteps.any { it.contains("重新 app_install") })
+            assertTrue(status.nextSteps.any { it.contains("勿再用旧") })
+        }
+        // A superseding session makes the old lease SESSION_EXPIRED; still CLOSED, never READY.
+        window = SessionInfo(SessionLease(SessionId("other"), 2), BuiltInApps.CHROME.appId, SessionState.READY, "w3", 42)
+        val expired = requireNotNull(apps.installStatus(first.installId, 1000).value)
+        assertEquals(SessionState.CLOSED, expired.session?.state)
+        assertNull(expired.session?.windowId)
+    }
+
+    @Test fun catalogReadbackResolvesNeedsUiActionAfterTakeoverInstall() {
+        ready(BuiltInApps.QQ_DOWNLOADER)
+        accepted = true
+        allowWindow = true
+        val pending = apps.install(AppInstallRequest(null, "示例", InstallSource.YINGYONGBAO, emptyList(), 5000))
+        assertEquals(InstallStatus.NEEDS_UI_ACTION, pending.status)
+        // Download taken over via a separate host_reference install.
+        assertEquals(InstallStatus.INSTALLED, apps.install(auto).status)
+        val resolved = requireNotNull(apps.installStatus(pending.installId, 1000).value)
+        assertEquals(InstallStatus.INSTALLED, resolved.status)
+        assertEquals(id, resolved.appId)
+        assertNull(resolved.code)
+        assertEquals(SessionState.READY, resolved.session?.state)
+        assertTrue(resolved.nextSteps.any { it.contains("session_close") })
+        sessions.close(requireNotNull(pending.session).lease, 1000)
+        val afterClose = requireNotNull(apps.installStatus(pending.installId, 1000).value)
+        assertEquals(InstallStatus.INSTALLED, afterClose.status)
+        assertEquals(SessionState.CLOSED, afterClose.session?.state)
+        assertNull(afterClose.session?.windowId)
+        assertFalse(afterClose.nextSteps.any { it.contains("session_close") })
+    }
+
+    @Test fun downloadBlockedByOtherSessionRecoversWhenStoreOpens() {
+        ready(BuiltInApps.QQ_DOWNLOADER)
+        window = SessionInfo(SessionLease(SessionId("c"), 1), BuiltInApps.CHROME.appId, SessionState.READY, "wc", 42)
+        val blocked = apps.install(AppInstallRequest("com.sankuai.meituan", "美团", InstallSource.YINGYONGBAO, emptyList(), 5000))
+        assertEquals(InstallStatus.NEEDS_UI_ACTION, blocked.status)
+        assertEquals("USER_ACTIVE", blocked.code)
+        assertNull(blocked.session)
+        assertTrue(blocked.nextSteps.any { it.contains("session_close") })
+        window = window?.copy(state = SessionState.CLOSED)
+        val closed = requireNotNull(apps.installStatus(blocked.installId, 1000).value)
+        assertNull(closed.session)
+        assertTrue(closed.nextSteps.any { it.contains("重新 app_install") })
+        // Store opened separately afterwards: status attaches the live session.
+        window = SessionInfo(SessionLease(SessionId("q"), 2), BuiltInApps.QQ_DOWNLOADER.appId, SessionState.READY, "wq", 42)
+        val attached = requireNotNull(apps.installStatus(blocked.installId, 1000).value)
+        assertNull(attached.code)
+        assertEquals("wq", attached.session?.windowId)
+        assertEquals(SessionState.READY, attached.session?.state)
+    }
+
     @Test fun inProgressHandleSurvivesCompletionAndRevokeFailureKeepsCatalog() {
         val gate = CountDownLatch(1)
         worker.execute { gate.await() }
@@ -229,5 +310,34 @@ class ContainerAppsTest {
         assertEquals("uninstalled", apps.uninstall(BuiltInApps.CHROME.appId, 5000).value?.status)
         assertTrue(store.isUserRemoved(BuiltInApps.CHROME.appId))
         assertFalse(store.containerApps().any { it.appId == BuiltInApps.CHROME.appId })
+    }
+
+    @Test fun pausedTakeoverInstallStatusStaysRecoverableNotClosed() {
+        ready(BuiltInApps.QQ_DOWNLOADER)
+        accepted = true
+        allowWindow = true
+        val request = AppInstallRequest("com.sankuai.meituan", "美团", InstallSource.YINGYONGBAO, emptyList(), 5000)
+        val first = apps.install(request)
+        assertEquals(SessionState.READY, first.session?.state)
+        // User takes over the store in the foreground: PAUSED is recoverable,
+        // install_status must not converge it to SESSION_CLOSED.
+        window = window?.copy(state = SessionState.PAUSED_USER_TAKEOVER)
+        val paused = requireNotNull(apps.installStatus(first.installId, 1000).value)
+        assertEquals(InstallStatus.NEEDS_UI_ACTION, paused.status)
+        assertEquals("PAUSED_USER_TAKEOVER", paused.code)
+        assertEquals(SessionState.PAUSED_USER_TAKEOVER, paused.session?.state)
+        assertEquals(first.session?.lease, paused.session?.lease)
+        assertEquals("w", paused.session?.windowId)
+        assertTrue(paused.nextSteps.any { it.contains("READY") })
+        // A fresh install attempt while paused reports the same paused session.
+        val again = apps.install(request)
+        assertEquals("PAUSED_USER_TAKEOVER", again.code)
+        assertEquals(first.session?.lease, again.session?.lease)
+        // User leaves; session resumes and the same installId continues.
+        window = window?.copy(state = SessionState.READY, windowId = "w2")
+        val resumed = requireNotNull(apps.installStatus(first.installId, 1000).value)
+        assertNull(resumed.code)
+        assertEquals(SessionState.READY, resumed.session?.state)
+        assertEquals("w2", resumed.session?.windowId)
     }
 }

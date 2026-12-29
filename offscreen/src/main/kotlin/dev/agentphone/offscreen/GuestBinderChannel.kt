@@ -52,19 +52,33 @@ class GuestEndpoint(
         if(d.windowId.isBlank()||d.processId.isBlank()||d.processId!=processId) return PortResult(code=ErrorCode.NOT_READY,message="Process identity mismatch")
         window=d.windowId; PortResult(Unit)
     }
-    fun inspect(r:InspectRequest,t:Long):PortResult<TreeSnapshot> = when { !isLeaseValid(r.lease)||r.lease!=lease||currentWindow()==null->PortResult(code=ErrorCode.SESSION_EXPIRED,message="Lease/window expired"); r.windowId!=null&&r.windowId!=currentWindow()->PortResult(code=ErrorCode.STALE_TREE,message="Window changed; read current tree"); else->try{checkTree(r.lease,r.windowId,bounded(t){guest.inspect(r,t)})}catch(_:TimeoutException){PortResult(code=ErrorCode.TIMEOUT,message="Guest inspect timed out")}catch(e:Exception){PortResult(code=ErrorCode.UNSUPPORTED_SEMANTICS,message=e.message?:"Guest inspect failed")} }
-    fun waitFor(r:WaitRequest):PortResult<TreeSnapshot> = if(!valid(r.lease,null)) PortResult(code=ErrorCode.SESSION_EXPIRED,message="Lease/window expired") else try{checkTree(r.lease,null,bounded(r.timeoutMillis){guest.waitFor(r)})}catch(_:TimeoutException){PortResult(code=ErrorCode.TIMEOUT,message="Guest wait timed out")}catch(e:Exception){PortResult(code=ErrorCode.UNSUPPORTED_SEMANTICS,message=e.message?:"Guest wait failed")}
+    fun inspect(r:InspectRequest,t:Long):PortResult<TreeSnapshot> {
+        if(!isLeaseValid(r.lease)||r.lease!=lease) return PortResult(code=ErrorCode.SESSION_EXPIRED,message="Lease expired")
+        val current=currentWindow() ?: return PortResult(code=ErrorCode.NOT_READY,message="Guest window transitioning; retry ui_snapshot")
+        // In-session window change (Splash -> Main): a cursor-less read
+        // with the old windowId follows onto the successor and returns
+        // its tree; a paginated read cannot follow, so it rejects with
+        // currentWindowId for an immediate restart.
+        if(r.windowId!=null&&r.windowId!=current&&r.cursor!=null)
+            return PortResult(code=ErrorCode.STALE_TREE,message="Window changed; re-snapshot currentWindowId=$current",currentWindowId=current)
+        val effective=if(r.windowId!=null&&r.windowId!=current) r.copy(windowId=current) else r
+        if(effective!==r) OffscreenDiag.log("offscreen","stage=window_follow source=guest_inspect old=${r.windowId} new=$current")
+        return try{checkTree(r.lease,current,bounded(t){guest.inspect(effective,t)})}
+            catch(_:TimeoutException){PortResult(code=ErrorCode.TIMEOUT,message="Guest inspect timed out")}
+            catch(e:Exception){PortResult(code=ErrorCode.UNSUPPORTED_SEMANTICS,message=e.message?:"Guest inspect failed")}
+    }
+    fun waitFor(r:WaitRequest):PortResult<TreeSnapshot> = if(!isLeaseValid(r.lease)||r.lease!=lease) PortResult(code=ErrorCode.SESSION_EXPIRED,message="Lease expired") else if(currentWindow()==null) PortResult(code=ErrorCode.NOT_READY,message="Guest window transitioning; retry") else try{checkTree(r.lease,null,bounded(r.timeoutMillis){guest.waitFor(r)})}catch(_:TimeoutException){PortResult(code=ErrorCode.TIMEOUT,message="Guest wait timed out")}catch(e:Exception){PortResult(code=ErrorCode.UNSUPPORTED_SEMANTICS,message=e.message?:"Guest wait failed")}
     fun perform(r:UiActionRequest):ActionResult {
         if(!isLeaseValid(r.lease)||r.lease!=lease) return ActionResult.Rejected(ErrorCode.SESSION_EXPIRED,"Lease expired")
-        if(currentWindow()==null) return ActionResult.Rejected(ErrorCode.SESSION_EXPIRED,"Window expired")
-        if(!valid(r.lease,r.windowId)) return ActionResult.Rejected(ErrorCode.STALE_TREE,"Window changed")
+        val current=currentWindow() ?: return ActionResult.Rejected(ErrorCode.NOT_READY,"Guest window transitioning; retry after ui_snapshot")
+        if(r.windowId!=current) return ActionResult.Rejected(ErrorCode.STALE_TREE,"Window changed; re-snapshot currentWindowId=$current",current)
         val future=rpcExecutor.submit<ActionResult>{guest.perform(r)}
         return try { future.get(r.timeoutMillis,TimeUnit.MILLISECONDS) }
         catch(_:TimeoutException){future.cancel(true);ActionResult.UnknownOutcome("Guest dispatch timed out; do not replay",ErrorCode.UNKNOWN_OUTCOME)}
         catch(_:Exception){ActionResult.UnknownOutcome("Guest dispatch failed; outcome unknown",ErrorCode.TRANSPORT_DIED)}
     }
     fun gone(l:SessionLease,id:String,proc:String):PortResult<Unit> = synchronized(lock) {
-        if(l!=lease||window!=id||proc!=processId) return PortResult(code=ErrorCode.STALE_TREE,message="Window/process mismatch")
+        if(l!=lease||window!=id||proc!=processId) return PortResult(code=ErrorCode.STALE_TREE,message="Window/process mismatch; currentWindowId=$window",currentWindowId=window)
         window=null; PortResult(Unit)
     }
     fun revoke(l:SessionLease):PortResult<Unit> = synchronized(lock) { if(l!=lease) PortResult(code=ErrorCode.SESSION_EXPIRED) else {window=null;PortResult(Unit)} }
@@ -73,7 +87,8 @@ class GuestEndpoint(
     private fun checkTree(l:SessionLease,requested:String?,result:PortResult<TreeSnapshot>):PortResult<TreeSnapshot> {
         val tree=result.value?:return result
         if(tree.sessionId!=l.sessionId||tree.epoch!=l.epoch)return PortResult(code=ErrorCode.SESSION_EXPIRED,message="Snapshot lease mismatch")
-        if(tree.windowId!=currentWindow()||(requested!=null&&tree.windowId!=requested))return PortResult(code=ErrorCode.STALE_TREE,message="Snapshot window mismatch")
+        val current=currentWindow()
+        if(tree.windowId!=current)return PortResult(code=ErrorCode.STALE_TREE,message="Snapshot window mismatch; re-snapshot currentWindowId=$current",currentWindowId=current)
         return result
     }
     private fun <T> bounded(t:Long,block:()->T):T { if(t<=0) throw TimeoutException(); val f=rpcExecutor.submit<T>(block); return try{f.get(t,TimeUnit.MILLISECONDS)}catch(e:Exception){f.cancel(true);throw e} }
@@ -113,6 +128,8 @@ class BinderGuestUiChannel internal constructor(private val transport:GuestBinde
     private val actions=LinkedHashMap<Pair<SessionLease,String>,ActionResult>(); private val windows=mutableMapOf<SessionLease,String>()
     init { try { transport.linkToDeath { lastLease.get()?.let(::died) ?: dead.set(true) } } catch(_:RemoteException){dead.set(true)} }
     override fun setDeathListener(listener:GuestUiChannelDeathListener?){this.listener=listener}
+    /** True once the guest binder died or a transact failed fatally. */
+    fun isDead():Boolean=dead.get()
     override fun declareWindow(declaration:GuestWindowDeclaration):PortResult<Unit> {
         val result=unit(declaration.lease,DECLARE,GuestWireCodec.encodeDeclaration(declaration),1000)
         if(result.isSuccess) synchronized(windows){windows[declaration.lease]=declaration.windowId}
@@ -124,27 +141,49 @@ class BinderGuestUiChannel internal constructor(private val transport:GuestBinde
     override fun revoke(lease:SessionLease,timeoutMillis:Long)=unit(lease,REVOKE,GuestWireCodec.encodeLease(lease),timeoutMillis)
     /** Valid during STARTING too: host polls this for window readiness. */
     fun queryWindowInfo(lease:SessionLease,timeoutMillis:Long):GuestWindowInfo? =
-        try { GuestWireCodec.decodeWindowInfo(rpc(lease,WINDOW_INFO,GuestWireCodec.encodeLease(lease),timeoutMillis)) }
+        try { GuestWireCodec.decodeWindowInfo(rpc(lease,WINDOW_INFO,GuestWireCodec.encodeLease(lease),timeoutMillis))
+            .also { syncWindow(lease,it?.declaration?.windowId,"probe") } }
         catch(e:Exception){ if(e !is TimeoutException) died(lease); null }
-    override fun inspect(request:InspectRequest,timeoutMillis:Long):PortResult<TreeSnapshot> { if(!ready(request.lease))return PortResult(code=ErrorCode.SESSION_EXPIRED);if(request.windowId!=null&&synchronized(windows){windows[request.lease]!=request.windowId})return PortResult(code=ErrorCode.STALE_TREE,message="Window changed; read current tree");return try{validateTree(request.lease,request.windowId,GuestWireCodec.decodeTreeResult(rpc(request.lease,INSPECT,GuestWireCodec.encodeInspect(request),timeoutMillis,timeoutMillis)))}catch(e:TimeoutException){PortResult(code=ErrorCode.TIMEOUT,message="Binder inspect timed out")}catch(e:Exception){died(request.lease);PortResult(code=ErrorCode.TRANSPORT_DIED,message=e.message)} }
+    private fun syncWindow(lease:SessionLease,windowId:String?,source:String){
+        if(windowId.isNullOrBlank())return
+        val old=synchronized(windows){windows.put(lease,windowId)}
+        if(old!=null&&old!=windowId) OffscreenDiag.log("offscreen","stage=window_follow source=host_$source old=$old new=$windowId")
+    }
+    override fun inspect(request:InspectRequest,timeoutMillis:Long):PortResult<TreeSnapshot> {
+        if(!ready(request.lease))return PortResult(code=ErrorCode.SESSION_EXPIRED)
+        // No host-side stale rejection: the host window map only updates
+        // on declare, so after an in-session window change it lags the
+        // guest. The guest endpoint follows cursor-less reads onto the
+        // successor window; sync the cache from whatever it returns.
+        return try{
+            val result=validateTree(request.lease,GuestWireCodec.decodeTreeResult(rpc(request.lease,INSPECT,GuestWireCodec.encodeInspect(request),timeoutMillis,timeoutMillis)))
+            syncWindow(request.lease,result.value?.windowId ?: result.currentWindowId,"inspect")
+            result
+        }catch(e:TimeoutException){PortResult(code=ErrorCode.TIMEOUT,message="Binder inspect timed out")}
+        catch(e:Exception){died(request.lease);PortResult(code=ErrorCode.TRANSPORT_DIED,message=e.message)}
+    }
     override fun waitFor(request:WaitRequest):PortResult<TreeSnapshot> {
         if(!ready(request.lease)) return PortResult(code=ErrorCode.SESSION_EXPIRED)
-        return try { validateTree(request.lease,null,GuestWireCodec.decodeTreeResult(rpc(request.lease,WAIT,GuestWireCodec.encodeWait(request),request.timeoutMillis))) }
+        return try { val result=validateTree(request.lease,GuestWireCodec.decodeTreeResult(rpc(request.lease,WAIT,GuestWireCodec.encodeWait(request),request.timeoutMillis))); syncWindow(request.lease,result.value?.windowId ?: result.currentWindowId,"wait"); result }
         catch(e:TimeoutException){PortResult(code=ErrorCode.TIMEOUT)}
         catch(e:Exception){died(request.lease);PortResult(code=ErrorCode.TRANSPORT_DIED,message=e.message)}
     }
     override fun perform(request:UiActionRequest):ActionResult {
         if(!ready(request.lease))return ActionResult.Rejected(ErrorCode.SESSION_EXPIRED,"Lease expired")
-        if(synchronized(windows){windows[request.lease]!=request.windowId})return ActionResult.Rejected(ErrorCode.STALE_TREE,"Window changed")
+        // Forward even when the host cache disagrees: the guest endpoint
+        // is the window authority and rejects stale actions (with
+        // currentWindowId) without dispatching, while a request that is
+        // actually current still dispatches despite a lagging cache.
         synchronized(actions){actions[request.lease to request.operationId]?.let{return it}}
         val out=try{GuestWireCodec.decodeActionResult(rpc(request.lease,PERFORM,GuestWireCodec.encodeAction(request),request.timeoutMillis))}
             catch(_:TimeoutException){ActionResult.UnknownOutcome("Binder action timed out; do not replay")}
             catch(e:Exception){died(request.lease);ActionResult.UnknownOutcome("Binder died; do not replay",ErrorCode.TRANSPORT_DIED)}
+        if(out is ActionResult.Rejected) syncWindow(request.lease,out.currentWindowId,"perform")
         synchronized(actions){actions[request.lease to request.operationId]=out;while(actions.size>512)actions.remove(actions.entries.first().key)}
         return out
     }
     private fun ready(l:SessionLease):Boolean {lastLease.set(l);return !dead.get()&&session()?.let{it.lease==l&&it.state==SessionState.READY}==true}
-    private fun validateTree(l:SessionLease,w:String?,r:PortResult<TreeSnapshot>):PortResult<TreeSnapshot>{val tree=r.value?:return r;if(tree.sessionId!=l.sessionId||tree.epoch!=l.epoch)return PortResult(code=ErrorCode.SESSION_EXPIRED,message="Snapshot lease mismatch");if(w!=null&&tree.windowId!=w)return PortResult(code=ErrorCode.STALE_TREE,message="Snapshot window mismatch");return r}
+    private fun validateTree(l:SessionLease,r:PortResult<TreeSnapshot>):PortResult<TreeSnapshot>{val tree=r.value?:return r;if(tree.sessionId!=l.sessionId||tree.epoch!=l.epoch)return PortResult(code=ErrorCode.SESSION_EXPIRED,message="Snapshot lease mismatch");return r}
     private fun unit(l:SessionLease,c:Int,b:ByteArray,t:Long):PortResult<Unit> = try{GuestWireCodec.decodeUnitResult(rpc(l,c,b,t))}catch(e:Exception){if(e !is TimeoutException)died(l);PortResult(code=if(e is TimeoutException)ErrorCode.TIMEOUT else ErrorCode.TRANSPORT_DIED,message=e.message)}
     private fun rpc(l:SessionLease,c:Int,b:ByteArray,t:Long,operationTimeout:Long?=null):ByteArray {lastLease.set(l);if(t<=0)throw TimeoutException();if(dead.get())throw DeadObjectException();val f=rpcExecutor.submit<ByteArray>{transport.transact(c,b,operationTimeout)};return try{f.get(t,TimeUnit.MILLISECONDS)}catch(e:ExecutionException){throw (e.cause?:e)}catch(e:TimeoutException){f.cancel(true);throw e} }
     private fun died(l:SessionLease){dead.set(true);if(deathSent.compareAndSet(false,true)){onTransportDied(l);listener?.onTransportDied(l)}}

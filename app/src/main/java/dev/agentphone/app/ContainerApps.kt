@@ -71,7 +71,10 @@ internal class ContainerApps(
     private val publishBuiltInHost: (CatalogRecord) -> Unit,
     private val removeBuiltIn: (AppId) -> Unit,
 ) : AppManagerPort {
-    private val installs = ConcurrentHashMap<String, InstallOutcome>()
+    /** Cached outcome plus the original request, so status lookups can re-read live state. */
+    private data class InstallRecord(val outcome: InstallOutcome, val request: AppInstallRequest)
+
+    private val installs = ConcurrentHashMap<String, InstallRecord>()
 
     override fun list(timeoutMillis: Long) = PortResult(store.containerApps())
 
@@ -114,6 +117,11 @@ internal class ContainerApps(
             return failure("ENGINE_UNAVAILABLE", "离屏启动失败，guest 内核尚未就绪。${result.message.orEmpty()} 请报告阻碍并停止")
         }
         val info = result.value
+        // User took over during startup: the paused session is live and
+        // recoverable. Surface it as-is; closing it here would kill the
+        // takeover session the user is actively using.
+        if (result.isSuccess && info != null && info.appId == id &&
+            info.state == SessionState.PAUSED_USER_TAKEOVER) return result
         if (result.isSuccess && info != null && info.appId == id && info.state == SessionState.READY &&
             !info.windowId.isNullOrBlank() && (info.displayId ?: 0) > 0 &&
             System.nanoTime() < deadline) return result
@@ -125,26 +133,184 @@ internal class ContainerApps(
     override fun install(request: AppInstallRequest): InstallOutcome {
         val id = UUID.randomUUID().toString()
         val pending = InstallOutcome(id, InstallStatus.IN_PROGRESS, message = "正在核验来源或登记",
-            nextSteps = listOf("用 app_install_status 查询 installId，勿重复提交"))
-        installs[id] = pending
+            nextSteps = listOf("用 app_install_status 查询 installId，勿重复提交"),
+            targetAppId = when (request.source) {
+                InstallSource.CHROME -> BuiltInApps.CHROME.appId
+                InstallSource.YINGYONGBAO -> BuiltInApps.QQ_DOWNLOADER.appId
+                else -> null
+            })
+        installs[id] = InstallRecord(pending, request)
         val future = worker.submit<InstallOutcome> {
             val result = try {
                 installNow(id, request)
             } catch (_: Exception) {
                 failed(id, "UNKNOWN_OUTCOME", "装入异常中断，请先用 apps_list 回读目录")
             }
-            installs[id] = result
+            installs[id] = InstallRecord(result, request)
             result
         }
         return try {
             future.get(minOf(1500L, request.timeoutMillis), TimeUnit.MILLISECONDS)
         } catch (_: TimeoutException) {
-            installs.getValue(id)
+            installs.getValue(id).outcome
         }
     }
 
-    override fun installStatus(installId: String, timeoutMillis: Long): PortResult<InstallOutcome> =
-        installs[installId]?.let { PortResult(it) } ?: failure("NOT_READY", "找不到 installId，进程重启后记录丢失。请回读 apps_list")
+    override fun installStatus(installId: String, timeoutMillis: Long): PortResult<InstallOutcome> {
+        val record = installs[installId]
+            ?: return failure("NOT_READY", "找不到 installId，进程重启后记录丢失。请回读 apps_list")
+        // Terminal and in-progress outcomes are authoritative as stored. A
+        // needs_ui_action outcome embeds a session snapshot that goes stale
+        // the moment the session closes or its window is replaced, so it is
+        // re-read against live session and catalog state on every lookup.
+        val needsRefresh = record.outcome.status == InstallStatus.NEEDS_UI_ACTION ||
+            (record.outcome.status == InstallStatus.INSTALLED && record.outcome.session != null)
+        if (!needsRefresh) return PortResult(record.outcome)
+        val refreshed = if (record.outcome.status == InstallStatus.NEEDS_UI_ACTION) {
+            refreshNeedsUiAction(record, timeoutMillis)
+        } else {
+            val cached = requireNotNull(record.outcome.session)
+            val live = liveSession(cached, timeoutMillis).value?.takeIf { it.lease == cached.lease }
+            if (live?.state == SessionState.READY || live?.state == SessionState.PAUSED_USER_TAKEOVER) {
+                record.outcome.copy(session = live)
+            }
+            else record.outcome.copy(
+                session = (live ?: cached.copy(state = SessionState.CLOSED)).copy(windowId = null, displayId = null),
+                nextSteps = record.outcome.nextSteps.filterNot { it.contains("session_close") },
+            )
+        }
+        installs.compute(installId) { _, current ->
+            if (current != null && current.outcome.status == record.outcome.status) {
+                InstallRecord(refreshed, record.request)
+            } else current
+        }
+        return PortResult(refreshed)
+    }
+
+    private fun queryOf(request: AppInstallRequest) = request.packageName ?: request.appName ?: "目标应用"
+
+    private fun continueSteps(query: String) = listOf(
+        "用 session 的 sessionId、epoch、windowId 调 ui_snapshot 回读当前离屏页",
+        "按 handle 用 ui_input 和 ui_click 搜索「$query」，每步回读",
+        "确认官方来源并下载。需授权或系统交互时停止并报告",
+        "取得可读 APK 后 app_install source=apk_path，或确认宿主安装后按包名用 host_reference 装入；再用本 installId 调 app_install_status 回读目录是否已装入出图标",
+        "装入确认后 session_close 关闭下载会话，再 app_open 目标应用",
+    )
+
+    private fun reopenSteps(record: InstallRecord): List<String> {
+        val target = record.outcome.targetAppId
+        val source = when (target) {
+            BuiltInApps.CHROME.appId -> "chrome"
+            else -> "yingyongbao"
+        }
+        return listOf(
+            "旧 session 和 windowId 已失效，勿再用旧 sessionId/epoch/windowId 操作或重试",
+            "重新 app_install source=$source 继续下载「${queryOf(record.request)}」，或 app_open $target 后按原步骤搜索",
+            "若 APK 已下载到可读路径，直接 app_install source=apk_path；宿主已安装则按包名 host_reference",
+            "装入后可用本 installId 调 app_install_status 回读目录确认，或查 apps_list",
+        )
+    }
+
+    /** Live session for [cached], or null when it can no longer be verified as usable. */
+    private fun liveSession(cached: SessionInfo, timeoutMillis: Long): PortResult<SessionInfo> =
+        sessions.status(cached.lease, timeoutMillis.coerceIn(100, 2_000))
+
+    /** PAUSED_USER_TAKEOVER is recoverable: keep the live session and
+     * windowId, never converge it to SESSION_CLOSED. */
+    private fun pausedOutcome(record: InstallRecord, session: SessionInfo) =
+        record.outcome.copy(
+            code = "PAUSED_USER_TAKEOVER",
+            message = "用户正在前台接管操作下载会话，目标应用尚未装入。会话未关闭，用户切走后自动恢复",
+            session = session,
+            nextSteps = listOf(
+                "不要重试 UI 动作或重新 app_install；等待用户切走",
+                "用 app_install_status 或 session_status 回读，session 回到 READY 后按原步骤继续",
+                "若必须放弃，先 session_close 再重新 app_install",
+            ),
+        )
+
+    private fun closedOutcome(record: InstallRecord, session: SessionInfo?, code: String, message: String) =
+        record.outcome.copy(
+            code = code, message = message,
+            session = session?.copy(windowId = null, displayId = null),
+            nextSteps = reopenSteps(record),
+        )
+
+    private fun refreshNeedsUiAction(record: InstallRecord, timeoutMillis: Long): InstallOutcome {
+        val outcome = record.outcome
+        val cached = outcome.session
+        val live = cached?.let { liveSession(it, timeoutMillis) }
+        val liveInfo = live?.value?.takeIf { it.lease == cached?.lease }
+        // Catalog read-back first: the download may have been taken over and
+        // registered through a separate apk_path/host_reference install.
+        val installedApp = store.containerApps().firstOrNull { app ->
+            app.ready && !app.isSelf && app.appId != outcome.targetAppId && when {
+                record.request.packageName != null -> app.packageName == record.request.packageName
+                record.request.appName != null -> app.displayName == record.request.appName
+                else -> false
+            }
+        }
+        if (installedApp != null) {
+            val stillOpen = liveInfo?.takeIf {
+                it.state == SessionState.READY || it.state == SessionState.PAUSED_USER_TAKEOVER
+            }
+            return outcome.copy(
+                status = InstallStatus.INSTALLED, appId = installedApp.appId,
+                code = if (stillOpen?.state == SessionState.PAUSED_USER_TAKEOVER) "PAUSED_USER_TAKEOVER" else null,
+                message = "目录回读已确认装入 ${installedApp.displayName}（${installedApp.packageName}），桌面图标已发布，尚未验证 guest 启动",
+                session = stillOpen ?: liveInfo?.copy(windowId = null, displayId = null),
+                nextSteps = listOfNotNull(
+                    if (stillOpen?.state == SessionState.PAUSED_USER_TAKEOVER) {
+                        "用户正接管下载会话；等 session_status 回到 READY 后先 session_close 关闭下载会话"
+                    } else stillOpen?.let { "先 session_close 关闭下载会话" },
+                    "用 app_open 离屏打开 ${installedApp.appId}，成功后调用 ui_snapshot",
+                ),
+            )
+        }
+        if (cached == null) {
+            // Opening the store failed originally; it may since have been
+            // opened by app_open or another install attempt.
+            val current = active()
+            return when {
+                current != null && current.appId == outcome.targetAppId -> {
+                    val info = liveSession(current, timeoutMillis).value?.takeIf { it.lease == current.lease }
+                    if (info?.state == SessionState.READY) outcome.copy(
+                        code = null, session = info,
+                        message = "离屏下载会话已就绪，目标应用尚未下载或登记",
+                        nextSteps = continueSteps(queryOf(record.request)),
+                    ) else if (info?.state == SessionState.PAUSED_USER_TAKEOVER) pausedOutcome(record, info)
+                    else closedOutcome(record, info ?: current, "SESSION_CLOSED",
+                        "离屏下载会话已关闭，目标应用尚未装入")
+                }
+                current != null -> outcome.copy(
+                    code = "USER_ACTIVE", session = null,
+                    message = "当前离屏会话是 ${current.appId}，下载会话未打开，目标应用尚未装入",
+                    nextSteps = listOf(
+                        "先 session_close 关闭 ${current.appId} 的会话",
+                        "再重新 app_install 继续下载「${queryOf(record.request)}」",
+                    ),
+                )
+                else -> outcome.copy(session = null, nextSteps = reopenSteps(record))
+            }
+        }
+        return when {
+            liveInfo?.state == SessionState.READY -> outcome.copy(
+                code = null, session = liveInfo,
+                message = "离屏下载会话仍在运行，目标应用尚未下载或登记",
+                nextSteps = continueSteps(queryOf(record.request)),
+            )
+            liveInfo?.state == SessionState.PAUSED_USER_TAKEOVER -> pausedOutcome(record, liveInfo)
+            liveInfo != null -> closedOutcome(record, liveInfo,
+                if (liveInfo.state == SessionState.USER_TAKEOVER) "USER_TAKEOVER" else "SESSION_CLOSED",
+                "离屏下载会话已${if (liveInfo.state == SessionState.USER_TAKEOVER) "被用户接管" else "关闭"}，目标应用尚未装入")
+            live?.code == ErrorCode.SESSION_EXPIRED -> closedOutcome(record,
+                cached.copy(state = SessionState.CLOSED), "SESSION_CLOSED",
+                "离屏下载会话已关闭或被新会话取代，目标应用尚未装入")
+            else -> closedOutcome(record, null,
+                live?.sourceCode ?: live?.code?.name ?: "UNKNOWN_OUTCOME",
+                "无法核实离屏下载会话状态，已不返回旧 session。${live?.message.orEmpty()}目标应用尚未确认装入")
+        }
+    }
 
     private fun failed(id: String, code: String, message: String) =
         InstallOutcome(id, InstallStatus.FAILED, code = code, message = message,
@@ -219,18 +385,54 @@ internal class ContainerApps(
     private fun downloadSteps(id: String, request: AppInstallRequest): InstallOutcome {
         val target = if (request.source == InstallSource.CHROME) BuiltInApps.CHROME else BuiltInApps.QQ_DOWNLOADER
         val query = request.packageName ?: request.appName ?: return failed(id, "INVALID_PACKAGE", "请提供包名或应用名")
+        val record = InstallRecord(
+            InstallOutcome(id, InstallStatus.NEEDS_UI_ACTION, message = "", targetAppId = target.appId), request)
+        // A store session left open by an earlier install attempt is reused
+        // instead of failing USER_ACTIVE with no session to continue on.
+        active()?.let { current ->
+            if (current.appId != target.appId) {
+                return InstallOutcome(id, InstallStatus.NEEDS_UI_ACTION, code = "USER_ACTIVE",
+                    message = "当前离屏会话是 ${current.appId}，未打开${target.displayName}。目标应用尚未下载或登记",
+                    session = null, targetAppId = target.appId,
+                    nextSteps = listOf(
+                        "先 session_close 关闭 ${current.appId} 的会话",
+                        "再重新 app_install 继续下载「$query」",
+                    ))
+            }
+            val info = liveSession(current, request.timeoutMillis).value?.takeIf { it.lease == current.lease }
+            if (info?.state == SessionState.READY) {
+                return InstallOutcome(id, InstallStatus.NEEDS_UI_ACTION, code = null,
+                    message = "复用已打开的离屏${target.displayName}会话，需继续查找下载。目标应用尚未下载或登记",
+                    session = info, targetAppId = target.appId, nextSteps = continueSteps(query))
+            }
+            if (info?.state == SessionState.PAUSED_USER_TAKEOVER) {
+                return pausedOutcome(record, info).copy(targetAppId = target.appId)
+            }
+            return closedOutcome(record, info ?: current, "SESSION_CLOSED",
+                "离屏${target.displayName}会话已关闭，目标应用尚未装入")
+        }
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(request.timeoutMillis)
         val opened = openNow(target.appId, deadline)
-        val message = if (opened.isSuccess) "已打开离屏${target.displayName}，需继续查找下载"
-            else "卡在离屏打开${target.displayName}。${opened.message}"
-        return InstallOutcome(id, InstallStatus.NEEDS_UI_ACTION, code = opened.sourceCode ?: opened.code?.name,
-            message = "$message。目标应用尚未下载或登记", session = opened.value, targetAppId = target.appId,
-            nextSteps = listOf(
-                "已有 session 时直接使用，否则须先解决启动阻碍，再 app_open ${target.appId}",
-                "ui_snapshot 后按 handle 用 ui_input 和 ui_click 搜索「$query」，每步回读",
-                "确认官方来源并下载。需授权或系统交互时停止并报告",
-                "取得可读 APK 后 app_install source=apk_path，或确认宿主安装后按包名用 host_reference 复查",
-            ))
+        val paused = opened.value?.takeIf { opened.isSuccess && it.state == SessionState.PAUSED_USER_TAKEOVER }
+        if (paused != null) return pausedOutcome(record, paused).copy(targetAppId = target.appId)
+        val session = opened.value?.takeIf { opened.isSuccess && it.state == SessionState.READY }
+        if (session != null) {
+            return InstallOutcome(id, InstallStatus.NEEDS_UI_ACTION, code = null,
+                message = "已打开离屏${target.displayName}，需继续查找下载。目标应用尚未下载或登记",
+                session = session, targetAppId = target.appId, nextSteps = continueSteps(query))
+        }
+        val code = opened.sourceCode ?: opened.code?.name ?: "NOT_READY"
+        return InstallOutcome(id, InstallStatus.NEEDS_UI_ACTION, code = code,
+            message = "卡在离屏打开${target.displayName}。${opened.message.orEmpty()}。目标应用尚未下载或登记",
+            session = null, targetAppId = target.appId,
+            nextSteps = when (code) {
+                "ENGINE_UNAVAILABLE" -> listOf("停止操作，向用户报告 guest 内核不可用，勿重试旧 session")
+                "NOT_INSTALLED", "NOT_READY" -> listOf(
+                    "用 apps_list 核对 ${target.appId} 是否已装入就绪",
+                    "就绪后重新 app_install 继续下载「$query」，或 app_open ${target.appId}",
+                )
+                else -> reopenSteps(record)
+            })
     }
 
     private fun closeSession(id: AppId, timeoutMillis: Long): PortResult<Unit> {

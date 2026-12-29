@@ -22,6 +22,7 @@ def observation(probe, pair="pair", side="native", timestamp="2026-01-01T00:00:0
         "private_dns_hostname": "off",
         "network_id": "network-1",
         "transports": ["WIFI"],
+        "network_type": "WIFI",
         "validated": True,
         "metered": False,
         "roaming": False,
@@ -32,6 +33,12 @@ def observation(probe, pair="pair", side="native", timestamp="2026-01-01T00:00:0
         "cert_sha256": "cert-hash",
         "sni": "service.example",
         "http_status": 200,
+        "dns_ms": 12,
+        "tcp_connect_ms": 8,
+        "tls_handshake_ms": 18,
+        "https_ttfb_ms": 31,
+        "https_total_ms": 44,
+        "total_ms": 72,
         "server_observed_ip": "198.51.100.1",
         "server_time_iso": "2026-01-01T00:00:01Z",
         "error": "",
@@ -58,6 +65,94 @@ def run_records(records, max_interval=60):
 
 
 class NetProbeTests(unittest.TestCase):
+    def test_probe_collect_sample_envelope_is_flattened_without_claim_promotion(self):
+        sample = observation("envelope-native")
+        sample.update({"dns_ms": 12, "tcp_connect_ms": 8, "tls_handshake_ms": 18,
+                       "https_ttfb_ms": 31, "https_total_ms": 44, "total_ms": 72})
+        envelope = {"sample": sample, "sample_json": json.dumps(sample),
+                    "evidence_level": "L0_HOST", "claim": "NOT_CLAIMED"}
+        container = observation("envelope-container", side="container")
+        container.update({"dns_ms": 12, "tcp_connect_ms": 8, "tls_handshake_ms": 18,
+                          "https_ttfb_ms": 31, "https_total_ms": 44, "total_ms": 72})
+        directory, report = run_records([envelope, {"sample_json": json.dumps(container),
+                                                    "evidence_level": "L0_HOST", "claim": "NOT_CLAIMED"}])
+        try:
+            self.assertEqual([], report["invalid_lines"])
+            self.assertEqual("PASS", report["pairs"][0]["verdict"])
+            self.assertEqual("NOT_CLAIMED", report["observations"][0]["claim"])
+        finally:
+            directory.cleanup()
+
+    def test_nested_app_camel_case_network_is_flattened_when_pair_metadata_is_supplied(self):
+        app_result = {
+            "probeId": "app-probe-native", "pairId": "app-pair", "side": "native",
+            "actor": "agent", "appId": "app", "timestampIso": "2026-01-01T00:00:00Z",
+            "claim": "NOT_CLAIMED", "evidenceLevel": "UNKNOWN",
+            "network": {
+                "host": "service.example", "dnsAnswers": ["192.0.2.1"],
+                "dnsMs": 12, "tcpConnectMs": 8, "tlsHandshakeMs": 18,
+                "httpsTtfbMs": 31, "httpsTotalMs": 44, "totalMs": 72,
+                "httpStatus": 200, "networkType": "WIFI", "transports": ["WIFI"],
+                "exitIp": "198.51.100.1", "error": "",
+            },
+        }
+        directory, report = run_records([app_result])
+        try:
+            self.assertEqual([], report["invalid_lines"])
+            parsed = report["observations"][0]
+            self.assertEqual("app-pair", parsed["pair_id"])
+            self.assertEqual("service.example", parsed["dns_query_name"])
+            self.assertEqual(12, parsed["dns_ms"])
+            self.assertEqual(31, parsed["https_ttfb_ms"])
+            self.assertEqual("198.51.100.1", parsed["server_observed_ip"])
+            self.assertEqual("NOT_CLAIMED", parsed["claim"])
+        finally:
+            directory.cleanup()
+
+    def test_nested_app_network_does_not_invent_missing_pair_metadata(self):
+        directory, report = run_records([{"network": {"dnsMs": 12, "httpsTtfbMs": 31}}])
+        try:
+            self.assertEqual(1, len(report["invalid_lines"]))
+            self.assertTrue(any("pair_id" in reason for reason in report["invalid_lines"][0]["reasons"]))
+        finally:
+            directory.cleanup()
+
+    def test_new_timing_fields_parse_summarize_and_missing_legacy_fields_cap(self):
+        records = [observation("n"), observation("c", side="container", dns_ms=14, https_ttfb_ms=39)]
+        directory, report = run_records(records)
+        try:
+            self.assertEqual(12, report["timing_summary"]["app"]["manual"]["native"]["dns_ms"]["p50"])
+            self.assertEqual(14, report["timing_summary"]["app"]["manual"]["container"]["dns_ms"]["p50"])
+            self.assertEqual("PASS", report["pairs"][0]["verdict"])
+            self.assertEqual("MATCH", report["pairs"][0]["comparisons"]["network_type"]["category"])
+        finally:
+            directory.cleanup()
+        old_native = observation("old-n")
+        old_container = observation("old-c", side="container")
+        for record in (old_native, old_container):
+            for field in ("dns_ms", "tcp_connect_ms", "tls_handshake_ms", "https_ttfb_ms", "https_total_ms", "total_ms"):
+                record.pop(field)
+        directory, report = run_records([old_native, old_container])
+        try:
+            self.assertEqual("INSUFFICIENT", report["pairs"][0]["verdict"])
+            self.assertIn("new timing fields are unavailable", report["pairs"][0]["reasons"])
+        finally:
+            directory.cleanup()
+
+    def test_invalid_timing_is_rejected_and_network_type_mismatch_fails(self):
+        directory, report = run_records([observation("n", dns_ms="fast"), observation("c", side="container")])
+        try:
+            self.assertTrue(report["invalid_lines"])
+            self.assertIn("dns_ms must be a non-negative number or null", report["invalid_lines"][0]["reasons"])
+        finally:
+            directory.cleanup()
+        directory, report = run_records([observation("n"), observation("c", side="container", network_type="CELLULAR")])
+        try:
+            self.assertEqual("MISMATCH", report["pairs"][0]["comparisons"]["network_type"]["category"])
+            self.assertEqual("FAIL", report["pairs"][0]["verdict"])
+        finally:
+            directory.cleanup()
+
     def test_actor_is_part_of_pair_key_and_unknown_is_insufficient(self):
         directory, report = run_records([observation("n", actor="manual"), observation("c", side="container", actor="agent")])
         try:

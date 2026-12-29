@@ -239,11 +239,21 @@ public class BActivityThread extends IBActivityThread.Stub {
                 Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
             try {
-                EngineDiag.log("process", "stage=guest_crash pkg=" + appConfig.packageName
+                String detail = "stage=guest_crash pkg=" + appConfig.packageName
                         + " process=" + appConfig.processName
                         + " pid=" + android.os.Process.myPid()
                         + " bpid=" + appConfig.bpid
-                        + " thread=" + thread.getName(), error);
+                        + " thread=" + thread.getName();
+                // Chromium sandboxed/privileged 子进程自装 seccomp-bpf
+                // 白名单，崩溃处理里再做文件 IO（mkdirs/FileWriter，
+                // SELinux setxattr 路径）可能触发 SIGSYS 二次杀进程
+                // （旧容器 v521 tombstone 实证）；子进程只打 logcat，
+                // 主进程照常落盘 engine.log 供快速失败判定。
+                if (isChromiumChildProcess(appConfig.processName)) {
+                    Slog.e(TAG, detail + " cause=" + error);
+                } else {
+                    EngineDiag.log("process", detail, error);
+                }
             } catch (Throwable ignored) {
             }
             if (previous != null) {
@@ -253,6 +263,97 @@ public class BActivityThread extends IBActivityThread.Stub {
                 System.exit(10);
             }
         });
+    }
+
+    /** Chromium 子进程名后缀：:sandboxed_processN / :privileged_processN
+     *  （旧容器 AgentProcessPolicy 同判定）。这类进程自装 seccomp，
+     *  引擎注入代码在其中不得做周期/崩溃文件 IO。 */
+    static boolean isChromiumChildProcess(String processName) {
+        if (processName == null) return false;
+        int colon = processName.lastIndexOf(':');
+        if (colon < 0 || colon == processName.length() - 1) return false;
+        return processName.substring(colon + 1)
+                .matches("(sandboxed|privileged)_process\\d+");
+    }
+
+    /**
+     * 把 ai.sharedLibraryFiles 中实际存在的 jar/apk 补进 guest
+     * 类加载器 dex 路径（BaseDexClassLoader.addDexPath 反射）。
+     * 真机实证 guest DexPathList 只有 base.apk：
+     * ai.sharedLibraryFiles（fixJar 已补 apache legacy + guest
+     * uses-library 如 trichrome）未进入类加载器——LoadedApk
+     * 缓存/classloader-context 均可能丢弃，单靠 ai 注入不可靠
+     * （旧容器 v526 美团同实证）。每个 stub 进程 bind 时在此
+     * 显式补入，覆盖主进程与 daemon/renderer 子进程；失败
+     * 如实落盘归因，不阻断 guest 启动。
+     */
+    private static void ensureSharedLibraryDexPaths(Object loadedApk,
+            ApplicationInfo applicationInfo, String packageName,
+            String processName) {
+        boolean chromiumChild = isChromiumChildProcess(processName);
+        try {
+            List<String> paths = top.niunaijun.blackbox.utils
+                    .SharedLibraryLogic.dexPathsToAdd(
+                            applicationInfo == null ? null
+                                    : applicationInfo.sharedLibraryFiles,
+                            path -> new File(path).exists());
+            if (paths.isEmpty()) {
+                String detail = "stage=shared_lib_none pkg=" + packageName
+                        + " process=" + processName
+                        + " sharedLibraryFiles=" + Arrays.toString(
+                                applicationInfo == null ? null
+                                        : applicationInfo.sharedLibraryFiles);
+                Slog.w(TAG, detail);
+                if (!chromiumChild) EngineDiag.log("compat", detail);
+                return;
+            }
+            ClassLoader loader = BRLoadedApk.get(loadedApk).getClassLoader();
+            if (loader == null) {
+                Slog.w(TAG, "shared_lib classloader null pkg=" + packageName
+                        + " process=" + processName);
+                return;
+            }
+            String dexPath = "";
+            try {
+                Method getDexPath = loader.getClass().getMethod("getDexPath");
+                Object v = getDexPath.invoke(loader);
+                if (v != null) dexPath = String.valueOf(v);
+            } catch (Throwable ignored) {}
+            Method addDexPath = null;
+            try {
+                addDexPath = loader.getClass().getMethod("addDexPath", String.class);
+            } catch (Throwable ignored) {
+                try {
+                    addDexPath = loader.getClass()
+                            .getDeclaredMethod("addDexPath", String.class);
+                    addDexPath.setAccessible(true);
+                } catch (Throwable ignored2) {}
+            }
+            List<String> added = new ArrayList<>();
+            List<String> failed = new ArrayList<>();
+            for (String path : paths) {
+                if (dexPath.contains(path)) continue;
+                if (addDexPath == null) {
+                    failed.add(path + ":addDexPath_unreachable");
+                    continue;
+                }
+                try {
+                    addDexPath.invoke(loader, path);
+                    added.add(path);
+                } catch (Throwable t) {
+                    failed.add(path + ":" + t);
+                }
+            }
+            String detail = "stage=shared_lib_dex pkg=" + packageName
+                    + " process=" + processName
+                    + " added=" + added + " failed=" + failed
+                    + " dexPathBefore=" + dexPath;
+            if (failed.isEmpty()) Slog.i(TAG, detail); else Slog.w(TAG, detail);
+            if (!chromiumChild) EngineDiag.log("compat", detail);
+        } catch (Throwable t) {
+            Slog.w(TAG, "shared_lib dex ensure failed pkg=" + packageName
+                    + " process=" + processName + " err=" + t);
+        }
     }
 
     public boolean isInit() {
@@ -477,6 +578,10 @@ public class BActivityThread extends IBActivityThread.Stub {
         }
         Application application;
         try {
+            // 共享库（apache legacy/trichrome 等）显式补进 guest
+            // 类加载器，须在 makeApplication 前，daemon 子进程同理。
+            ensureSharedLibraryDexPaths(loadedApk, applicationInfo,
+                    packageName, processName);
             onBeforeCreateApplication(packageName, processName, packageContext);
             
             

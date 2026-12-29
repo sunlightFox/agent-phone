@@ -36,6 +36,25 @@ def write_rows(rows):
 
 
 class PerfProbeTests(unittest.TestCase):
+    def test_optional_network_timing_columns_parse_without_breaking_legacy_csv(self):
+        rows = [make_row("legacy", "native"), make_row("legacy", "container")]
+        directory, path = write_rows(rows)
+        try:
+            parsed, invalid = read_csv_rows(path)
+            self.assertFalse(invalid)
+            self.assertIsNone(parsed[0]["dns_ms"])
+        finally:
+            directory.cleanup()
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "timed.csv"
+            with path.open("w", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=HEADERS + ["dns_ms", "https_ttfb_ms"])
+                writer.writeheader()
+                writer.writerow({**make_row("timed", "native"), "dns_ms": "12.5", "https_ttfb_ms": "31"})
+            parsed, invalid = read_csv_rows(path)
+            self.assertFalse(invalid)
+            self.assertEqual((12.5, 31), (parsed[0]["dns_ms"], parsed[0]["https_ttfb_ms"]))
+
     def test_legacy_csv_actor_is_unknown_and_cannot_pass(self):
         rows = [make_row("p", "native"), make_row("p", "container")]
         for row in rows: row.pop("actor")

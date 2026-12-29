@@ -68,6 +68,9 @@ class BridgeTest {
         SessionTransitions.requireAllowed(SessionState.STARTING, SessionState.READY)
         try { SessionTransitions.requireAllowed(SessionState.CLOSED, SessionState.READY); fail() } catch (_: IllegalArgumentException) {}
     }
+    @Test fun takeoverErrorIsAppendedToPreserveExistingWireOrdinals() {
+        assertEquals(ErrorCode.entries.size - 1, ErrorCode.PAUSED_USER_TAKEOVER.ordinal)
+    }
     @Test fun passwordValueRejected() {
         try { UiNode("h", null, UiRole.TEXT_FIELD, null, "secret", null, null, UiBounds(0,0,1,1), true,true,true,null,false,false,emptySet(),true); fail() } catch (_: IllegalArgumentException) {}
     }

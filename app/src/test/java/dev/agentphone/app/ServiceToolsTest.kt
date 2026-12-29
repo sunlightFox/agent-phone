@@ -62,7 +62,13 @@ class ServiceToolsTest {
         assertEquals("requires_api_30", unavailable["crashCount"])
         assertEquals(false, network["metered"])
         assertNull(network["httpProxy"])
+        assertNull(network["dnsMs"])
+        assertNull(network["httpsTtfbMs"])
+        assertNull(network["exitIp"])
         assertTrue(unavailable.containsKey("httpProxy"))
+        assertEquals("unavailable", unavailable["dnsMs"])
+        assertEquals("unavailable", unavailable["httpsTtfbMs"])
+        assertEquals("unavailable", unavailable["exitIp"])
         assertFalse(unavailable.containsKey("dropped"))
     }
 }

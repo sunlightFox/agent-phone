@@ -66,6 +66,13 @@ internal class AppServices private constructor(private val context: Context) {
         sessionProvider = { sessions.currentSession() },
         onChannel = { channel -> sessions.attachGuestUiChannel(channel) },
         backgroundGuest = { id -> MainActivity.bcoreBridgeFor(context).moveGuestTaskToBack(id) },
+        // Crash fast-fail filters engine.log by exact guest package.
+        packageNameProvider = { id -> catalog.store.record(id)?.packageName },
+        guestOnDefaultDisplay = { id -> MainActivity.bcoreBridgeFor(context).guestOnDefaultDisplay(id) },
+        restoreOffscreen = { id, lease, display ->
+            MainActivity.bcoreBridgeFor(context).restoreGuestOffscreen(id, lease.sessionId.value, lease.epoch, display)
+        },
+        revealForeground = { id -> MainActivity.bcoreBridgeFor(context).revealGuestForeground(id) },
     )
     val sessions: AndroidOffscreenSessionManager = AndroidOffscreenSessionManager(
         factory = DisplayBackendFactory {
@@ -106,7 +113,7 @@ internal class AppServices private constructor(private val context: Context) {
     }
 
     fun manualLaunch(request: LaunchRequest): LaunchResult {
-        sessions.currentSession()?.takeIf { it.appId == request.appId }?.let { sessions.userTookOver(it.lease) }
+        sessions.userTookOver(request.appId)
         return router.route(request)
     }
 

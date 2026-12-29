@@ -18,9 +18,6 @@ import android.content.res.AssetManager;
 import android.content.res.Resources;
 import android.os.Build;
 
-import java.util.HashSet;
-import java.util.Set;
-
 import black.android.content.pm.BRApplicationInfoL;
 import black.android.content.pm.BRApplicationInfoN;
 import black.android.content.pm.BRPackageParserSigningDetails;
@@ -295,6 +292,30 @@ public class PackageManagerCompat {
             p.applicationInfo = BlackBoxCore.getPackageManager()
                     .getPackageArchiveInfo(sourceDir, 0).applicationInfo;
         }
+        // 克隆引用自愈（旧容器 v0.4.16）：旧 fixJar 覆盖
+        // sharedLibraryFiles 会抹掉 trichrome 等宿主共享库且随
+        // BPackageSettings 持久化；生成时向宿主 PM 现查刷新
+        // 共享库/split/nativeLibraryDir。
+        if (p.installOption.isFlag(InstallOption.FLAG_SYSTEM)) {
+            try {
+                ApplicationInfo hostAi = BlackBoxCore.getPackageManager()
+                        .getApplicationInfo(p.packageName, 0);
+                if (hostAi != null) {
+                    if (hostAi.sharedLibraryFiles != null) {
+                        p.applicationInfo.sharedLibraryFiles = hostAi.sharedLibraryFiles.clone();
+                    }
+                    if (hostAi.splitSourceDirs != null) {
+                        p.applicationInfo.splitSourceDirs = hostAi.splitSourceDirs.clone();
+                    }
+                    if (hostAi.splitPublicSourceDirs != null) {
+                        p.applicationInfo.splitPublicSourceDirs = hostAi.splitPublicSourceDirs.clone();
+                    }
+                    if (hostAi.nativeLibraryDir != null) {
+                        p.applicationInfo.nativeLibraryDir = hostAi.nativeLibraryDir;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
         ApplicationInfo ai = new ApplicationInfo(p.applicationInfo);
         if ((flags & PackageManager.GET_META_DATA) != 0) {
             ai.metaData = p.mAppMetaData;
@@ -330,7 +351,7 @@ public class PackageManagerCompat {
                 BRApplicationInfoN.get(ai)._set_credentialProtectedDataDir(ai.dataDir);
             }
         }
-        fixJar(ai);
+        fixJar(ai, p);
         return ai;
     }
 
@@ -345,25 +366,82 @@ public class PackageManagerCompat {
         return true;
     }
 
-    private static void fixJar(ApplicationInfo info) {
-        String APACHE_LEGACY_JAR = "/system/framework/org.apache.http.legacy.boot.jar";
-        String APACHE_LEGACY_JAR_Q = "/system/framework/org.apache.http.legacy.jar";
-        Set<String> sharedLibraryFileList = new HashSet<>();
-        if (BuildCompat.isQ()) {
-            if (!FileUtils.isExist(APACHE_LEGACY_JAR_Q)) {
-                sharedLibraryFileList.add(APACHE_LEGACY_JAR);
-            } else {
-                sharedLibraryFileList.add(APACHE_LEGACY_JAR_Q);
-            }
-        } else {
-            sharedLibraryFileList.add(APACHE_LEGACY_JAR);
+    private static final java.util.concurrent.atomic.AtomicBoolean
+            APACHE_MISSING_WARNED = new java.util.concurrent.atomic.AtomicBoolean();
+
+    private static void fixJar(ApplicationInfo info, BPackage pkg) {
+        // 真机实证（应用宝 daemon NoClassDefFound
+        // org.apache.http.client.ClientProtocolException、DexPathList
+        // 只有 guest base.apk）：旧 fixJar 二选一覆盖
+        // sharedLibraryFiles——既抹掉 trichrome 等已有共享库
+        // （Chrome 嫌疑），存在性误判时还注入不存在的 boot.jar。
+        // 现按旧容器 v107：保留已有、通用解析 guest
+        // uses-library/uses-optional-library（系统共享库表），
+        // apache 全部存在的候选变体都补；bind 时
+        // BActivityThread 再 addDexPath 进 guest 类加载器，
+        // 不单靠 ai.sharedLibraryFiles 被 LoadedApk 采纳。
+        top.niunaijun.blackbox.utils.SharedLibraryLogic.Exists exists =
+                path -> FileUtils.isExist(path);
+        int sdk = android.os.Build.VERSION.SDK_INT;
+        java.util.List<String> declared = new java.util.ArrayList<>();
+        if (pkg != null) {
+            if (pkg.usesLibraries != null) declared.addAll(pkg.usesLibraries);
+            if (pkg.usesOptionalLibraries != null)
+                declared.addAll(pkg.usesOptionalLibraries);
         }
+        java.util.List<String> resolved = new java.util.ArrayList<>(
+                top.niunaijun.blackbox.utils.SharedLibraryLogic
+                        .resolveUsesLibraries(sdk, declared,
+                                systemSharedLibraryPaths(), exists));
+        for (String apache : top.niunaijun.blackbox.utils.SharedLibraryLogic
+                .resolvedApachePaths(sdk, exists))
+            if (!resolved.contains(apache)) resolved.add(apache);
+        info.sharedLibraryFiles = top.niunaijun.blackbox.utils
+                .SharedLibraryLogic.merge(info.sharedLibraryFiles, resolved);
+        if (top.niunaijun.blackbox.utils.SharedLibraryLogic.noneExists(sdk, exists)
+                && APACHE_MISSING_WARNED.compareAndSet(false, true)) {
+            android.util.Log.w("PackageManagerCompat",
+                    "org.apache.http.legacy 候选 jar 均不存在（sdk=" + sdk
+                            + "），已注入偏好路径 "
+                            + top.niunaijun.blackbox.utils.SharedLibraryLogic
+                                    .apacheCandidates(sdk).get(0)
+                            + "；依赖 org.apache.http 的 guest 仍可能 "
+                            + "NoClassDefFound，须按设备实际共享库路径归因");
+            top.niunaijun.blackbox.EngineDiag.log("compat",
+                    "stage=apache_legacy_missing sdk=" + sdk
+                            + " preferred=" + top.niunaijun.blackbox.utils
+                            .SharedLibraryLogic.apacheCandidates(sdk).get(0));
+        }
+    }
 
+    private static volatile java.util.Map<String, String> sSystemLibPaths;
 
-
-
-
-        info.sharedLibraryFiles = sharedLibraryFileList.toArray(new String[]{});
+    /** 系统共享库表（名称→路径，真实 PM getSharedLibraries，缓存一次）。 */
+    private static java.util.Map<String, String> systemSharedLibraryPaths() {
+        java.util.Map<String, String> cached = sSystemLibPaths;
+        if (cached != null) return cached;
+        java.util.Map<String, String> out = new java.util.HashMap<>();
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                for (android.content.pm.SharedLibraryInfo lib
+                        : BlackBoxCore.getPackageManager().getSharedLibraries(0)) {
+                    // getPath() 为隐藏 API，反射取（被拦则该库不解析，
+                    // apache 候选路径不依赖系统表仍可补）
+                    String path = null;
+                    try {
+                        Object v = lib.getClass().getMethod("getPath").invoke(lib);
+                        if (v != null) path = String.valueOf(v);
+                    } catch (Throwable ignored) {}
+                    if (lib != null && lib.getName() != null && path != null)
+                        out.put(lib.getName(), path);
+                }
+            }
+        } catch (Throwable ignored) {
+            // 拿不到系统表时只靠 apache 候选与已有 sharedLibraryFiles，
+            // 不假装已解析其余 uses-library。
+        }
+        sSystemLibPaths = out;
+        return out;
     }
 
     public static Resources getResources(Context context, ApplicationInfo appInfo) {
@@ -371,9 +449,20 @@ public class PackageManagerCompat {
         if (ps != null) {
             AssetManager assets = BRAssetManager.get()._new();
             BRAssetManager.get(assets).addAssetPath(ps.pkg.baseCodePath);
-            if (appInfo.splitSourceDirs != null) {
-                for (String split : appInfo.splitSourceDirs) BRAssetManager.get(assets).addAssetPath(split);
-            }
+            try {
+                if (appInfo.splitSourceDirs != null) {
+                    for (String split : appInfo.splitSourceDirs) BRAssetManager.get(assets).addAssetPath(split);
+                }
+                // 共享库 apk（如 trichrome 的 icudtl.dat）一并加入
+                // asset 路径，否则 guest assets 缺失（旧容器 v0.4.16）。
+                if (appInfo.sharedLibraryFiles != null) {
+                    for (String lib : appInfo.sharedLibraryFiles) {
+                        if (lib != null && lib.endsWith(".apk")) {
+                            BRAssetManager.get(assets).addAssetPath(lib);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
             Resources hostRes = context.getResources();
             return new Resources(assets, hostRes.getDisplayMetrics(), hostRes.getConfiguration());
         }

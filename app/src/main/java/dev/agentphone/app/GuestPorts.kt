@@ -21,14 +21,19 @@ internal class RegisteredGuestBridge(
     }
     private var binding: Binding? = null
 
-    private fun resolve(lease: SessionLease, windowId: String?): PortResult<GuestViewBridge> {
+    private fun resolve(lease: SessionLease, windowId: String?, followStale: Boolean = false): PortResult<GuestViewBridge> {
         val info = sessions.currentSession() ?: return unavailable()
+        if (info.lease == lease && info.state == SessionState.PAUSED_USER_TAKEOVER) {
+            return PortResult(code = ErrorCode.PAUSED_USER_TAKEOVER,
+                message = "用户正在前台操作此应用。不要重试 UI 动作，等待 session_status 返回 READY 后重新读取页面。")
+        }
         if (info.lease != lease || info.state != SessionState.READY) {
             return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "租约已失效，请重新 app_open")
         }
         val window = info.windowId ?: return unavailable()
-        if (windowId != null && windowId != window) {
-            return PortResult(code = ErrorCode.STALE_TREE, message = "窗口已变，请重新 ui_snapshot")
+        if (windowId != null && windowId != window && !followStale) {
+            return PortResult(code = ErrorCode.STALE_TREE,
+                message = "窗口已变，请用 currentWindowId=$window 重新 ui_snapshot", currentWindowId = window)
         }
         val activity = activityFor(lease, window) ?: return unavailable()
         binding?.takeIf { it.info == info && it.activity.get() === activity }?.guest?.get()?.let { return PortResult(it) }
@@ -51,16 +56,22 @@ internal class RegisteredGuestBridge(
     private fun unavailable() = PortResult<Nothing>(code = ErrorCode.ENGINE_UNAVAILABLE,
         message = "没有可操作的离屏 guest Activity，请先确认 app_open 已获得 READY 会话")
 
-    private fun read(lease: SessionLease, window: String?, action: (GuestBridge) -> PortResult<TreeSnapshot>): PortResult<TreeSnapshot> =
+    private fun read(lease: SessionLease, window: String?, followStale: Boolean = false,
+        action: (GuestBridge) -> PortResult<TreeSnapshot>): PortResult<TreeSnapshot> =
         try {
-            val result = resolve(lease, window)
-            result.value?.let(action) ?: PortResult(code = result.code, message = result.message)
+            val result = resolve(lease, window, followStale)
+            result.value?.let(action) ?: PortResult(code = result.code, message = result.message,
+                currentWindowId = result.currentWindowId)
         } catch (_: TimeoutException) {
             PortResult(code = ErrorCode.TIMEOUT, message = "等待 guest 主线程回读超时")
         }
 
     override fun inspect(request: InspectRequest, timeoutMillis: Long) =
-        read(request.lease, request.windowId) { it.inspect(request, timeoutMillis) }
+        // Cursor-less reads follow an in-session window change onto the
+        // successor tree; the bridge is bound to the current window.
+        read(request.lease, request.windowId, followStale = request.cursor == null) {
+            it.inspect(if (request.cursor == null) request.copy(windowId = null) else request, timeoutMillis)
+        }
 
     override fun waitFor(request: WaitRequest) = read(request.lease, null) { it.waitFor(request) }
 
@@ -69,7 +80,8 @@ internal class RegisteredGuestBridge(
             return ActionResult.Rejected(ErrorCode.TIMEOUT, "绑定 guest 窗口超时，未派发")
         }
         return result.value?.perform(request)
-            ?: ActionResult.Rejected(result.code ?: ErrorCode.NOT_READY, result.message.orEmpty())
+            ?: ActionResult.Rejected(result.code ?: ErrorCode.NOT_READY, result.message.orEmpty(),
+                result.currentWindowId)
     }
 }
 

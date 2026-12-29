@@ -12,8 +12,8 @@ android {
         applicationId = "dev.agentphone"
         minSdk = 28
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.1.7"
+        versionCode = 9
+        versionName = "0.1.8"
     }
 
     packaging {
@@ -48,6 +48,7 @@ dependencies {
     implementation(project(":mcp"))
     implementation(project(":bridge"))
     implementation(project(":offscreen"))
+    implementation(project(":probe-collector"))
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.material3)

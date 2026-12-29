@@ -6,7 +6,7 @@ import dev.agentphone.bridge.ToolDispatcher
 import dev.agentphone.bridge.ToolRegistry
 import java.io.ByteArrayInputStream
 import java.net.SocketTimeoutException
-import java.net.UnknownHostException
+import java.util.concurrent.atomic.AtomicLong
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -117,54 +117,146 @@ class ProbeCoreTest {
         assertEquals("{}", readEndpointBody(ByteArrayInputStream("{}".toByteArray())))
     }
 
-    @Test fun dnsFailureDoesNotOverwriteHttpsOutcomeOrSupplyTlsVersion() {
-        val ok = collectEndpoint(
-            emptyMap(),
-            { throw UnknownHostException() },
-            httpsGet = { fields ->
-                fields["http_status"] = 200
-                fields["tls_cipher"] = "synthetic"
-            },
-        )
-        assertEquals("UnknownHostException", ok["dns_error"])
-        assertEquals("", ok["error"])
-        assertEquals(200, ok["http_status"])
-        assertNull(ok["dns_answers"])
-        assertNull(ok["tls_version"])
-        val missing = ok["api_unavailable"] as List<*>
-        assertTrue(missing.contains("dns_answers"))
-        assertTrue(missing.contains("tls_version"))
-        assertFalse(missing.contains("tls_cipher"))
-        val failed = collectEndpoint(
-            emptyMap(),
-            { listOf("192.0.2.1") },
-            httpsGet = { throw SocketTimeoutException() },
-        )
-        assertEquals("", failed["dns_error"])
-        assertEquals("SocketTimeoutException", failed["error"])
+    @Test fun timedEndpointUsesOneSessionAndMonotonicSegments() {
+        val time = AtomicLong(100)
+        val budgets = mutableListOf<Long>()
+        var sni = true
+        var closes = 0
+        val connector = object : TimedEndpointConnector {
+            override fun resolve(host: String, timeoutMs: Long): List<String> {
+                budgets += timeoutMs; time.addAndGet(20); return listOf("192.0.2.10")
+            }
+            override fun connect(address: String, host: String, port: Int, timeoutMs: Long): TimedEndpointSession {
+                budgets += timeoutMs; time.addAndGet(30)
+                return object : TimedEndpointSession {
+                    override fun handshake(host: String, includeSni: Boolean, timeoutMs: Long): TlsHandshakeResult {
+                        sni = includeSni; budgets += timeoutMs; time.addAndGet(40)
+                        return TlsHandshakeResult("TLSv1.3", "cipher", "cert")
+                    }
+                    override fun get(url: String, timeoutMs: Long, onFirstByte: () -> Unit): EndpointHttpResponse {
+                        budgets += timeoutMs; time.addAndGet(10); onFirstByte(); time.addAndGet(15)
+                        return EndpointHttpResponse(200, "")
+                    }
+                    override fun close() { closes++ }
+                }
+            }
+        }
+        val sample = EndpointProbeRunner(EndpointClock { time.get() }, connector)
+            .collect("https://probe.example/echo", "probe.example", 443, false)
+        assertEquals(20L, sample["dns_ms"])
+        assertEquals(30L, sample["tcp_connect_ms"])
+        assertEquals(40L, sample["tls_handshake_ms"])
+        assertEquals(10L, sample["https_ttfb_ms"])
+        assertEquals(25L, sample["https_total_ms"])
+        assertEquals(115L, sample["total_ms"])
+        assertTrue(budgets.all { it in 1..7_500 })
+        assertTrue(sni)
+        assertEquals(1, closes)
     }
 
-    @Test fun tlsProbeMergeRecordsVersionAndKeepsErrorsSeparate() {
-        val success = mutableMapOf<String, Any?>(
-            "tls_cipher" to "HTTPS_CIPHER", "dns_error" to "", "error" to "",
-        )
-        mergeTlsProbe(success, Result.success(TlsHandshakeResult("TLSv1.3", "PROBE_CIPHER")))
-        assertEquals("TLSv1.3", success["tls_version"])
-        assertEquals("PROBE_CIPHER", success["tls_probe_cipher"])
-        assertEquals("", success["tls_error"])
-        assertFalse((success["api_unavailable"] as List<*>).contains("tls_version"))
-        assertEquals("", success["dns_error"])
-        assertEquals("", success["error"])
+    @Test fun timedEndpointFailureLeavesFailedStageNullWithReason() {
+        val time = AtomicLong(0)
+        val connector = object : TimedEndpointConnector {
+            override fun resolve(host: String, timeoutMs: Long) = listOf("192.0.2.20")
+            override fun connect(address: String, host: String, port: Int, timeoutMs: Long) = object : TimedEndpointSession {
+                override fun handshake(host: String, includeSni: Boolean, timeoutMs: Long): TlsHandshakeResult {
+                    throw SocketTimeoutException("synthetic timeout")
+                }
+                override fun get(url: String, timeoutMs: Long, onFirstByte: () -> Unit) = error("HTTP must not run")
+                override fun close() {}
+            }
+        }
+        val sample = EndpointProbeRunner(EndpointClock { time.get() }, connector)
+            .collect("https://probe.example/echo", "probe.example", 443, false)
+        assertNull(sample["tls_handshake_ms"])
+        assertEquals("SocketTimeoutException", sample["tls_error"])
+        assertEquals("SocketTimeoutException", sample["error"])
+        assertNull(sample["https_ttfb_ms"])
+        assertNull(sample["https_total_ms"])
+    }
 
-        val tlsFailure = mutableMapOf<String, Any?>(
-            "tls_cipher" to "HTTPS_CIPHER", "dns_error" to "UnknownHostException", "error" to "",
-        )
-        mergeTlsProbe(tlsFailure, Result.failure(java.net.SocketTimeoutException()))
-        assertNull(tlsFailure["tls_version"])
-        assertEquals("SocketTimeoutException", tlsFailure["tls_error"])
-        assertEquals("UnknownHostException", tlsFailure["dns_error"])
-        assertEquals("", tlsFailure["error"])
-        assertTrue((tlsFailure["api_unavailable"] as List<*>).contains("tls_version"))
+    @Test fun timedEndpointDnsTcpAndHttpFailuresLeaveStageDurationsNull() {
+        val dnsFailure = EndpointProbeRunner(EndpointClock { 0 }, object : TimedEndpointConnector {
+            override fun resolve(host: String, timeoutMs: Long): List<String> = throw java.net.UnknownHostException()
+            override fun connect(address: String, host: String, port: Int, timeoutMs: Long) = error("TCP must not run")
+        }).collect("https://probe.example/", "probe.example", 443, false)
+        assertNull(dnsFailure["dns_ms"])
+        assertEquals("UnknownHostException", dnsFailure["dns_error"])
+        assertEquals("UnknownHostException", dnsFailure["error"])
+
+        val tcpFailure = EndpointProbeRunner(EndpointClock { 0 }, object : TimedEndpointConnector {
+            override fun resolve(host: String, timeoutMs: Long) = listOf("192.0.2.1")
+            override fun connect(address: String, host: String, port: Int, timeoutMs: Long): TimedEndpointSession = throw SocketTimeoutException()
+        }).collect("https://probe.example/", "probe.example", 443, false)
+        assertNull(tcpFailure["tcp_connect_ms"])
+        assertEquals("SocketTimeoutException", tcpFailure["tcp_error"])
+        assertNull(tcpFailure["tls_handshake_ms"])
+
+        val httpFailure = EndpointProbeRunner(EndpointClock { 0 }, object : TimedEndpointConnector {
+            override fun resolve(host: String, timeoutMs: Long) = listOf("192.0.2.1")
+            override fun connect(address: String, host: String, port: Int, timeoutMs: Long) = object : TimedEndpointSession {
+                override fun handshake(host: String, includeSni: Boolean, timeoutMs: Long) = TlsHandshakeResult("TLSv1.3", "cipher")
+                override fun get(url: String, timeoutMs: Long, onFirstByte: () -> Unit): EndpointHttpResponse = throw SocketTimeoutException()
+                override fun close() {}
+            }
+        }).collect("https://probe.example/", "probe.example", 443, false)
+        assertNull(httpFailure["https_ttfb_ms"])
+        assertNull(httpFailure["https_total_ms"])
+        assertEquals("SocketTimeoutException", httpFailure["error"])
+    }
+
+    @Test fun timedEndpointBudgetsAreCappedByRemainingTotalAndIpSkipsSni() {
+        val time = AtomicLong(40)
+        val seen = mutableListOf<Long>()
+        var includeSni = true
+        val connector = object : TimedEndpointConnector {
+            override fun resolve(host: String, timeoutMs: Long): List<String> { seen += timeoutMs; time.addAndGet(30); return listOf(host) }
+            override fun connect(address: String, host: String, port: Int, timeoutMs: Long): TimedEndpointSession {
+                seen += timeoutMs
+                return object : TimedEndpointSession {
+                    override fun handshake(host: String, includeSniValue: Boolean, timeoutMs: Long): TlsHandshakeResult {
+                        includeSni = includeSniValue; seen += timeoutMs
+                        throw SocketTimeoutException()
+                    }
+                    override fun get(url: String, timeoutMs: Long, onFirstByte: () -> Unit) = error("HTTP must not run")
+                    override fun close() {}
+                }
+            }
+        }
+        val sample = EndpointProbeRunner(EndpointClock { time.get() }, connector,
+            EndpointTimeouts(dnsMs = 100, tcpMs = 100, tlsMs = 100, httpsMs = 100, totalMs = 50))
+            .collect("https://192.0.2.5/echo", "192.0.2.5", 443, true)
+        assertEquals(listOf(50L, 20L), seen.take(2))
+        assertFalse(includeSni)
+        assertEquals("SocketTimeoutException", sample["tls_error"])
+    }
+
+    @Test fun timedEndpointClosesAndStopsAfterAStageExceedsItsBudget() {
+        val time = AtomicLong(0)
+        var closed = false
+        var handshakeCalled = false
+        val connector = object : TimedEndpointConnector {
+            override fun resolve(host: String, timeoutMs: Long) = listOf("192.0.2.30")
+            override fun connect(address: String, host: String, port: Int, timeoutMs: Long): TimedEndpointSession {
+                time.addAndGet(timeoutMs + 1)
+                return object : TimedEndpointSession {
+                    override fun handshake(host: String, includeSni: Boolean, timeoutMs: Long): TlsHandshakeResult {
+                        handshakeCalled = true
+                        return TlsHandshakeResult("TLSv1.3")
+                    }
+                    override fun get(url: String, timeoutMs: Long, onFirstByte: () -> Unit) = error("HTTP must not run")
+                    override fun close() { closed = true }
+                }
+            }
+        }
+        val sample = EndpointProbeRunner(EndpointClock { time.get() }, connector,
+            EndpointTimeouts(dnsMs = 10, tcpMs = 5, tlsMs = 5, httpsMs = 5, totalMs = 100))
+            .collect("https://probe.example/echo", "probe.example", 443, false)
+
+        assertNull(sample["tcp_connect_ms"])
+        assertEquals("SocketTimeoutException", sample["tcp_error"])
+        assertTrue(closed)
+        assertFalse(handshakeCalled)
     }
 
     @Test fun registeredToolRequiresOperationIdAndKeepsEnvelopeUnclaimed() {
@@ -210,11 +302,20 @@ class ProbeCoreTest {
         val row = mapOf("actor" to "manual")
         val csv = ProbeSerialization.perfCsvHeader().split(',').zip(ProbeSerialization.perfCsvRow(row).split(',')).toMap()
         assertEquals("manual", csv["actor"])
+        val networkCsv = ProbeSerialization.networkCsvHeader().split(',')
+            .zip(ProbeSerialization.networkCsvRow(mapOf("dns_ms" to 3, "https_ttfb_ms" to 9)).split(',')).toMap()
+        assertEquals("3", networkCsv["dns_ms"])
+        assertEquals("9", networkCsv["https_ttfb_ms"])
         assertEquals("{\"actor\":\"manual\"}", ProbeSerialization.json(row))
         assertEquals(null, UnavailableGuestProbePort.processIdentity()["pid"])
         assertEquals(null, UnavailableGuestProbePort.launchCallbacks()["first_frame_ms"])
         assertEquals(null, UnavailableGuestProbePort.frameSnapshot()["frames_total"])
         assertEquals(listOf("guest_kernel_not_wired"), UnavailableGuestProbePort.networkSnapshot()["api_unavailable"])
+        val guestNetwork = UnavailableGuestProbePort.networkProbe("https://probe.example/echo")
+        assertNull(guestNetwork["dns_ms"])
+        assertNull(guestNetwork["https_ttfb_ms"])
+        assertNull(guestNetwork["server_observed_ip"])
+        assertEquals("guest_kernel_not_wired", guestNetwork["server_observed_ip_reason"])
         assertEquals(null, UnavailableGuestProbePort.exitReason()["exit_reason"])
         val container = guestOwnershipFields("container", false)
         assertEquals("unverified", container["guest_ownership"])
