@@ -26,6 +26,7 @@
     <!-- TODO: 正式应用图标就绪后替换系统默认占位图标。 -->
     <application
         android:name=".AgentPhoneApplication"
+        android:extractNativeLibs="true"
         android:icon="@android:drawable/sym_def_app_icon"
         android:label="agent-phone"
         android:networkSecurityConfig="@xml/loopback_network_security"

@@ -13,7 +13,9 @@ class NodeProcessLauncherTest {
     @Test fun webProfileUsesBundledCaAndEnvironmentOnlyCredentials() {
         val root = temp.root
         val dir = File(root, "generation")
-        val runtime = PreparationResult.Ready("v1", dir, File(dir, "node"), File(dir, "entry"))
+        val native = File(root, "installed/lib/arm64")
+        val links = File(root, "native-links")
+        val runtime = PreparationResult.Ready("v1", dir, File(native, "libnode.so"), File(dir, "entry"), links)
         val layout = RuntimeLayout(File(root, "home"), dir, File(root, "workspace"), File(root, "tmp"))
         val endpoint = "http://127.0.0.1:8081/mcp"
         val token = UUID.randomUUID().toString()
@@ -27,6 +29,10 @@ class NodeProcessLauncherTest {
         assertNotEquals("0", spec.environment["NODE_TLS_REJECT_UNAUTHORIZED"])
         assertEquals(endpoint, spec.environment["MCP_ENDPOINT"])
         assertEquals(token, spec.environment["MCP_TOKEN"])
+        assertEquals("127.0.0.1", spec.environment["DSH_WEB_HOST"])
+        assertEquals("8080", spec.environment["DSH_WEB_PORT"])
+        assertEquals(listOf(native, links, File(dir, "bin")).joinToString(File.pathSeparator), spec.environment["PATH"])
+        assertEquals(listOf(native, links).joinToString(File.pathSeparator), spec.environment["LD_LIBRARY_PATH"])
     }
 
     @Test fun onlyAcceptsWebAnnouncementForAssignedLoopbackPortWithToken() {
@@ -57,6 +63,8 @@ class NodeProcessLauncherTest {
         assertEquals(url, output.webUrl)
         assertEquals("echo <redacted> <redacted>", output.consume("echo $web $mcp"))
         assertEquals("ready", output.consume("ready"))
+        assertFalse(output.logTail().contains(web))
+        assertFalse(output.logTail().contains(mcp))
         assertFalse(SessionResult.Running(url, "session", 1).toString().contains(web))
     }
 
@@ -76,6 +84,9 @@ class NodeProcessLauncherTest {
             val text = log.readText()
             assertFalse(text.contains(web))
             assertFalse(text.contains(mcp))
+            assertTrue(output.logTail().contains("echo <redacted> <redacted>"))
+            assertTrue(output.logTail().length <= 1536)
+            assertTrue(output.logTail().lines().size <= 6)
         }
     }
 }

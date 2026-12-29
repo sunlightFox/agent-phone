@@ -1,0 +1,4 @@
+Status: ok
+Activity: synthetic.reader/.ReaderActivity
+TotalTime: 1000
+WaitTime: 1080

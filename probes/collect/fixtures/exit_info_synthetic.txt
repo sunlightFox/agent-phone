@@ -1,0 +1,4 @@
+Historical Process Exit for #1:
+  reason=4 (CRASH)
+Historical Process Exit for #2:
+  reason=6 (ANR)

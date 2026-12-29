@@ -1,0 +1,5 @@
+{
+  "evidence_level": "L0_SYNTHETIC",
+  "source": "checked-in synthetic performance and network fixtures",
+  "device": {"label": "synthetic fixture", "api": null, "abi": null}
+}

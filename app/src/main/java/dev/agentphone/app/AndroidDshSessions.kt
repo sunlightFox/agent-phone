@@ -28,6 +28,7 @@ internal object AndroidDshSessions {
         return DshSessionManager(
             prepare = catalog.dshRuntime::prepare,
             launcher = NodeProcessLauncher(File(root, "logs"), Redaction::text),
+            redact = Redaction::text,
             startMcp = { token ->
                 val registry = ToolRegistry.builtIns(sessions = null, guest = null, catalog = null, browser = null)
                 registry.register(ToolDescriptor("apps_list", ContractVersion("1.0"), "列出已就绪的容器应用",

@@ -1,0 +1,7 @@
+Active default network: 101
+Current Networks:
+  NetworkAgentInfo{network{1101} lp{{DnsAddresses: [/192.0.2.1]}} nc{[ Transports: TRANSPORT_CELLULAR Capabilities: INTERNET&VALIDATED&NOT_METERED ]}}
+  NetworkAgentInfo{network{101} lp{{InterfaceName: wlan0 DnsAddresses: [/192.0.2.53, /2001:db8::53]}} nc{[ Transports: WIFI Capabilities: INTERNET&NOT_ROAMING ]}}
+    Requests: 1
+      NetworkRequest [ Transports: VPN Capabilities: NOT_METERED&VALIDATED ]
+  NetworkAgentInfo{network{102} lp{{DnsAddresses: [/192.0.2.99]}} nc{[ Transports: TRANSPORT_VPN|TRANSPORT_CELLULAR Capabilities: NET_CAPABILITY_VALIDATED&NET_CAPABILITY_NOT_METERED ]}}

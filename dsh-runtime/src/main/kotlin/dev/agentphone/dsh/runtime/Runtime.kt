@@ -39,22 +39,33 @@ class AtomicGenerationPublisher(
         staging: File,
         beforeCommit: (File) -> Unit = {},
         verify: (File) -> ManifestVerification,
-    ): Boolean {
-        if (!staging.isDirectory || !verify(staging).valid) return false
-        val entries = staging.listFiles() ?: return false
-        root.mkdirs()
-        val target = try {
-            Files.createTempDirectory(root.toPath(), "generation-${System.currentTimeMillis()}-").toFile()
-        } catch (_: IOException) {
-            return false
+    ): Boolean = try {
+        publishOrThrow(staging, beforeCommit, verify)
+        true
+    } catch (_: Exception) {
+        false
+    }
+
+    internal fun publishOrThrow(
+        staging: File,
+        beforeCommit: (File) -> Unit,
+        verify: (File) -> ManifestVerification,
+    ): File {
+        fun checkGeneration(directory: File) {
+            val issue = verify(directory).issues.firstOrNull() ?: return
+            throw IOException("$directory/${issue.path} ${issue.code} ${issue.detail}")
         }
+        checkGeneration(staging)
+        val entries = staging.listFiles() ?: throw IOException("无法读取暂存目录 $staging")
+        Files.createDirectories(root.toPath())
+        val target = Files.createTempDirectory(root.toPath(), "generation-${System.currentTimeMillis()}-").toFile()
         val pointer = File(root, ".current-${target.name}")
         try {
             // COMPLETE belongs to the publisher. Never inherit a marker from staging.
             for (entry in entries) {
                 if (entry.name != "COMPLETE") entry.copyRecursively(File(target, entry.name))
             }
-            if (!verify(target).valid) throw IOException("Generation verification failed")
+            checkGeneration(target)
             beforeCommit(target)
             File(target, "COMPLETE").writeText(target.name.removePrefix("generation-"))
             try {
@@ -64,11 +75,11 @@ class AtomicGenerationPublisher(
                 pointer.writeText(target.absolutePath)
             }
             Files.move(pointer.toPath(), current.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            return true
-        } catch (_: Exception) {
+            return target
+        } catch (e: Exception) {
             pointer.delete()
             target.deleteRecursively()
-            return false
+            throw e
         }
     }
 
@@ -140,7 +151,20 @@ class WorkspaceRegistry(private val root: File) {
 }
 
 data class CaCheck(val ok:Boolean,val code:String,val message:String)
-fun validateCa(file:File, nowMillis:Long=System.currentTimeMillis()):CaCheck { if(!file.isFile)return CaCheck(false,"CA_MISSING","CA bundle missing"); if(file.length()==0L)return CaCheck(false,"CA_EMPTY","CA bundle empty"); return try { val certificates=java.security.cert.CertificateFactory.getInstance("X.509").let { factory -> file.inputStream().use { factory.generateCertificates(it) } }; if(certificates.isEmpty()) CaCheck(false,"CA_INVALID","CA bundle contains no certificates") else { certificates.forEach { (it as java.security.cert.X509Certificate).checkValidity(java.util.Date(nowMillis)) }; CaCheck(true,"OK","CA bundle valid") } } catch(_:java.security.cert.CertificateExpiredException) { CaCheck(false,"CA_EXPIRED","CA certificate expired") } catch(_:Exception) { CaCheck(false,"CA_INVALID","CA bundle invalid") } }
+fun validateCa(file: File, nowMillis: Long = System.currentTimeMillis()): CaCheck {
+    if (!file.isFile) return CaCheck(false, "CA_MISSING", "CA bundle missing $file")
+    if (file.length() == 0L) return CaCheck(false, "CA_EMPTY", "CA bundle empty $file")
+    return try {
+        val factory = java.security.cert.CertificateFactory.getInstance("X.509")
+        val certificates = file.inputStream().use { factory.generateCertificates(it) }
+        if (certificates.isEmpty()) return CaCheck(false, "CA_INVALID", "CA bundle contains no certificates $file")
+        certificates.forEach { (it as java.security.cert.X509Certificate).checkValidity(java.util.Date(nowMillis)) }
+        CaCheck(true, "OK", "CA bundle valid")
+    } catch (e: Exception) {
+        val code = if (e is java.security.cert.CertificateExpiredException) "CA_EXPIRED" else "CA_INVALID"
+        CaCheck(false, code, safeDiagnostic("$file\n${exceptionDetail(e)}"))
+    }
+}
 data class LinkCopyResult(val usedHardLink:Boolean,val destination:File)
 fun linkOrCopy(
     source: File,

@@ -75,6 +75,7 @@ class AndroidDshRuntimeProbe(context: Context) : DshRuntimeProbe {
         },
         root = File(appContext.filesDir, "dsh"),
         supportedAbis = Build.SUPPORTED_ABIS.toList(),
+        nativeLibraryDir = appContext.applicationInfo.nativeLibraryDir?.let { File(it) },
     )
 
     fun prepare(): PreparationResult = preparer.prepare()

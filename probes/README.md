@@ -14,6 +14,11 @@ clearly labelled examples and are not device evidence.
 | `net/net_probe.py` | Validate, merge, and compare network JSONL observations |
 | `net/test_net_probe.py` | Network probe unit tests |
 | `net/example_synthetic.jsonl` | Synthetic matching network pair and server records |
+| `collect/adb_collect.py` | Host-side adb collection and parsers |
+| `collect/collect_report.py` | Combined performance/network evidence-gated report |
+| `collect/fixtures/` | Explicitly synthetic adb command output fixtures |
+| `../probe-collector/` | Android SDK collector module, pure logic and unit tests |
+| `docs/collection-wiring.md` | Integration, adb commands, and outstanding real-device work |
 | `net/record-format.md` | Network client/server record schema |
 | `docs/network-probe-design.md` | Controlled endpoint and Android collection design |
 | `docs/native-baseline-collection.md` | Same-device native/container baseline protocol |
@@ -25,6 +30,7 @@ From the repository root, run the unit tests with
 ```sh
 python3 -B -m unittest discover -s probes/perf -p 'test_*.py' -v
 python3 -B -m unittest discover -s probes/net -p 'test_*.py' -v
+python3 -B -m unittest discover -s probes/collect -p 'test_*.py' -v
 ```
 
 Summarise a performance CSV and retain machine-readable output with
@@ -41,8 +47,77 @@ python3 probes/net/net_probe.py probes/net/example_synthetic.jsonl \
   --json /tmp/net-report.json
 ```
 
-The tools only recompute supplied observations. They do not collect Android
-telemetry, change device networking, mock an endpoint, or fill missing values.
+The existing performance and network tools only recompute supplied
+observations. The new collection module is described below. No collector
+changes device networking, mocks an endpoint, or fills missing values.
+
+## Collection
+
+`probe-collector` provides Android collection through `AndroidProbeCollector`
+and a synchronous Kotlin API. MCP hosts can register `probe_collect` using
+`ProbeTools.register`. It records a single sample and always returns
+`claim=NOT_CLAIMED`. The bridge marks the tool `SESSION_CONTROL` because
+launching an app and making an HTTPS request have observable side effects.
+The app integrating this library must already hold `INTERNET` and
+`ACCESS_NETWORK_STATE` permissions.
+
+The pure JVM helpers cover launch timing, frame counts, exit-reason mapping,
+and serialization. The Android collector supports PackageManager launch
+dispatch, Choreographer callback gaps, Window FrameMetrics total duration,
+API 30+ process exit reasons, active-network state, default DNS resolution,
+and a normal `HttpsURLConnection` GET. It does not use screenshots or OCR.
+Missing Android signals remain null and are named in `api_unavailable`.
+External launch dispatch records only `dispatch_ms`, sets
+`measurement_complete=false`, and cannot qualify as a successful interactive
+launch. It is a diagnostic dispatch-only row and must not be used as a T1 pair
+in `perf_probe.py`; `status=not_interactive` counts as a failure. Real T1
+measurements use engine-injected `LaunchTimer` callbacks or `adb am start -W`.
+Android frame rows retain measured capture time and distinguish
+collector-process vsync from target-window metrics.
+
+Network collection keeps the normal `HttpsURLConnection` GET and adds one
+independent platform-default `SSLSocketFactory` handshake. `tls_version` is
+the handshake session protocol. `tls_cipher` and `cert_sha256` come from the
+HTTPS connection, with `tls_source` documenting the split. SNI is configured
+with `SNIHostName` and HTTPS endpoint identification for DNS hosts. IP literal
+hosts omit SNI and are annotated in `sni_note`. Handshake failures leave the
+version null, add it to `api_unavailable`, and record the exception class in
+`tls_error` without changing the HTTPS `error` field.
+
+For an adb-visible sample, for example:
+
+```sh
+python3 probes/collect/adb_collect.py --kind cold_launch \
+  --package com.example.reader --app-id reader --side native \
+  --pair-id reader-cold-001 --perf-csv /tmp/perf.csv
+python3 probes/collect/adb_collect.py --kind network \
+  --package com.example.reader --app-id reader --side native \
+  --pair-id reader-net-001 --endpoint-url https://probe.example/echo \
+  --net-jsonl /tmp/net.jsonl
+```
+
+`gfxinfo` rows identify `source=gfxinfo_janky`. Its Janky frames counter is
+not equivalent to FrameTimeline late frames. An adb network row reports
+active-network state only and carries `error=endpoint_not_probed_via_adb`.
+Keep these partial observations out of paired HTTPS input. ADB exit counts
+use the run window and retain unwindowed history separately. Neither
+adb source is sufficient to establish the parity redlines.
+
+Combine supplied files and write both report formats with:
+
+```sh
+python3 probes/collect/collect_report.py probes/perf/example_synthetic.csv \
+  probes/net/example_synthetic.jsonl --meta /tmp/evidence.json \
+  --json /tmp/combined.json --markdown /tmp/combined.md
+```
+
+Without `evidence_level=L3_XIAOMI14`, the combined verdict is always
+`INSUFFICIENT_EVIDENCE`, the claim is `NOT_CLAIMED`, and the exit code is 2.
+At L3 with performance PASS, the combined verdict preserves either network
+success result, `PASS` or `PASS_WITH_EXPLAINED_EGRESS`, with exit code 0.
+Synthetic, host, and emulator values remain clearly
+labelled test evidence. Details and the wiring boundary are in
+`docs/collection-wiring.md`.
 
 ## Caliber summary
 

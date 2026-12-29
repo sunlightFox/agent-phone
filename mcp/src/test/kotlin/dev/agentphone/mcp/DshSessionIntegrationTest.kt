@@ -54,7 +54,12 @@ class DshSessionIntegrationTest {
             fixture.alive = false
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
             while (fixture.manager.status !is SessionResult.Failed && System.nanoTime() < deadline) Thread.sleep(25)
-            assertEquals("PROCESS_DIED", (fixture.manager.status as SessionResult.Failed).code)
+            val died = fixture.manager.status as SessionResult.Failed
+            assertEquals("PROCESS_DIED", died.code)
+            assertTrue(died.message.contains("exitCode=127"))
+            assertTrue(died.message.contains("libcrypto.so.4"))
+            assertFalse(died.message.contains(oldToken))
+            assertFalse(died.message.contains("fixture-1"))
             assertThrows(IOException::class.java) { post(oldEndpoint, oldToken, "initialize") }
             assertNotEquals(original.sessionId, fixture.start().sessionId)
             assertEquals(2, fixture.launches)
@@ -92,7 +97,7 @@ class DshSessionIntegrationTest {
     @Test fun commandPassesTokenOnlyInEnvironment() {
         val root = temp.root
         val generation = File(root, "generation")
-        val runtime = ready(generation).copy(nodeFile = File(generation, "node-dist/node"))
+        val runtime = ready(root)
         val layout = RuntimeLayout(File(root, "home"), generation, File(root, "work"), File(root, "tmp"))
         val token = "test-token"
         val endpoint = "http://127.0.0.1:8000/mcp"
@@ -108,14 +113,19 @@ class DshSessionIntegrationTest {
         assertEquals(spec.environment["NODE_EXTRA_CA_CERTS"], spec.environment["SSL_CERT_FILE"])
         assertEquals("danger-full-access", spec.environment["DSH_PERMISSION_MODE"])
         assertEquals("8080", spec.environment["DSH_WEB_PORT"])
-        assertEquals(listOf(runtime.nodeFile.parentFile.absolutePath, File(generation, "bin").absolutePath),
+        assertEquals(listOf(runtime.nodeFile.parentFile.absolutePath, runtime.nativeLinks.absolutePath,
+            File(generation, "bin").absolutePath),
             spec.environment.getValue("PATH").split(File.pathSeparator))
-        assertEquals(listOf(File(generation, "lib").absolutePath, runtime.nodeFile.parentFile.absolutePath),
+        assertEquals(listOf(runtime.nodeFile.parentFile.absolutePath, runtime.nativeLinks.absolutePath),
             spec.environment.getValue("LD_LIBRARY_PATH").split(File.pathSeparator))
 
         val searchPaths = mapOf("PATH" to "/custom/bin", "LD_LIBRARY_PATH" to "/custom/lib")
         val custom = nodeLaunchSpec(runtime, layout, RuntimeEnvironment(environment.values + searchPaths), 8080)
-        searchPaths.forEach { (name, value) -> assertEquals(value, custom.environment[name]) }
+        assertEquals(listOf(runtime.nodeFile.parentFile.absolutePath, runtime.nativeLinks.absolutePath,
+            File(generation, "bin").absolutePath, "/custom/bin"),
+            custom.environment.getValue("PATH").split(File.pathSeparator))
+        assertEquals(listOf(runtime.nodeFile.parentFile.absolutePath, runtime.nativeLinks.absolutePath, "/custom/lib"),
+            custom.environment.getValue("LD_LIBRARY_PATH").split(File.pathSeparator))
     }
 
     private class Fixture(
@@ -172,6 +182,8 @@ class DshSessionIntegrationTest {
 
                 override fun isAlive(handle: ProcessHandle) = alive
                 override fun webUrl(handle: ProcessHandle) = address
+                override fun exitInfo(handle: ProcessHandle) =
+                    "exitCode=127\nCANNOT LINK EXECUTABLE libcrypto.so.4 $token fixture-$launches"
             },
             startMcp = { bearer ->
                 token = bearer
@@ -189,6 +201,7 @@ class DshSessionIntegrationTest {
                 }
             },
             root = root,
+            redact = Redaction::text,
             allocatePort = { noWeb?.localPort ?: PortAllocator().allocate() },
             checkCa = { CaCheck(true, "OK", "") },
             webTimeoutMillis = if (web) 2_000 else 100,
@@ -204,7 +217,8 @@ class DshSessionIntegrationTest {
     }
 
     private companion object {
-        fun ready(root: File) = PreparationResult.Ready("r1", root, File(root, "node"), File(root, "entry"))
+        fun ready(root: File) = PreparationResult.Ready("r1", File(root, "generation"), File(root, "native/libnode.so"),
+            File(root, "generation/entry"), File(root, "native-links"))
 
         fun post(endpoint: String, token: String, method: String, session: String? = null): Pair<Int, String?> {
             val connection = URL(endpoint).openConnection(Proxy.NO_PROXY) as HttpURLConnection

@@ -19,9 +19,11 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import dev.agentphone.dsh.runtime.SessionResult
+import dev.agentphone.mcp.Redaction
 import java.net.URI
 
 class DshWebActivity : Activity() {
@@ -34,7 +36,7 @@ class DshWebActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val sessions by lazy { AndroidDshSessions.get(applicationContext) }
     private lateinit var screen: FrameLayout
-    private lateinit var statusPanel: LinearLayout
+    private lateinit var statusPanel: ScrollView
     private lateinit var statusText: TextView
     private lateinit var progress: ProgressBar
     private lateinit var retry: Button
@@ -59,19 +61,27 @@ class DshWebActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN)
         screen = FrameLayout(this)
-        statusPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-        }
         progress = ProgressBar(this)
-        statusText = TextView(this).apply { gravity = Gravity.CENTER }
+        statusText = TextView(this).apply {
+            gravity = Gravity.CENTER
+            val inset = (16 * resources.displayMetrics.density).toInt()
+            setPadding(inset, inset, inset, inset)
+        }
         retry = Button(this).apply {
             text = "重试"
             setOnClickListener { startSession() }
         }
-        statusPanel.addView(progress)
-        statusPanel.addView(statusText)
-        statusPanel.addView(retry)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            addView(progress)
+            addView(statusText, LinearLayout.LayoutParams(-1, -2))
+            addView(retry)
+        }
+        statusPanel = ScrollView(this).apply {
+            isFillViewport = true
+            addView(content)
+        }
         screen.addView(statusPanel, FrameLayout.LayoutParams(-1, -1))
         setContentView(screen)
         startSession()
@@ -89,6 +99,7 @@ class DshWebActivity : Activity() {
 
     private fun startSession() {
         showingFailure = false
+        statusText.gravity = Gravity.CENTER
         statusText.text = "正在打开应用…"
         statusPanel.visibility = View.VISIBLE
         progress.visibility = View.VISIBLE
@@ -127,9 +138,10 @@ class DshWebActivity : Activity() {
                 val restored = if (savedSession == result.sessionId) savedPage?.let { restoreState(it) } else null
                 if (restored == null) loadUrl(result.webUrl)
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             releaseWeb(false)
-            showFailure("WEBVIEW_FAILED", "无法打开网页", true)
+            val detail = Redaction.text(e.toString(), result.webUrl.substringAfter("?token=", "")).take(1024)
+            showFailure("WEBVIEW_FAILED", "无法打开网页\n$detail", true)
             return
         }
         view.visibility = View.VISIBLE
@@ -181,9 +193,10 @@ class DshWebActivity : Activity() {
         web?.visibility = View.GONE
         statusPanel.visibility = View.VISIBLE
         progress.visibility = View.GONE
+        statusText.gravity = Gravity.START
         statusText.text = "[$code] $message"
+        statusPanel.scrollTo(0, 0)
         retry.visibility = if (retryable) View.VISIBLE else View.GONE
-        Toast.makeText(this, statusText.text, Toast.LENGTH_LONG).show()
     }
 
     @Deprecated("Activity 的返回键回调")

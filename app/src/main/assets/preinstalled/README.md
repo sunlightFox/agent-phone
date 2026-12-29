@@ -24,4 +24,5 @@
 
 适配器接受平面字符串 JSON，键名使用 `market.qqdownloader.url`、`market.qqdownloader.sha256`、`market.qqdownloader.signingCertificateSha256`、`market.qqdownloader.packageName`。有有效配置时，宿主应用宝只有在签名证书匹配时才会被引用，否则走官方下载。配置存在但无效时报告可重试的 `FAILED` 和 `DOWNLOAD_CONFIG_INVALID`。配置缺失且宿主未安装时进入 `NEEDS_USER`，缺失配置不会再被当作可直接下载的来源。
 
-dsh 运行时探针当前检查 `assets/dsh/manifest.json` 与 `assets/dsh/runtime/`。这些资源尚未提供时会显示「dsh 本地运行时资源未随包提供」，不会启动 Node/MCP 或登记 READY。
+dsh 运行时探针检查 assets/dsh/manifest.json、assets/dsh/runtime.zip 和已提取的
+nativeLibraryDir 原生文件。这些资源尚未提供时会报告具体缺项，不会启动 Node/MCP 或登记 READY。

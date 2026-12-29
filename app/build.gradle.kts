@@ -12,8 +12,16 @@ android {
         applicationId = "dev.agentphone"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
+    }
+
+    packaging {
+        jniLibs {
+            // ProcessBuilder 需要安装时提取的真实文件。保留钉死的 Node PIE 与依赖库原字节。
+            useLegacyPackaging = true
+            keepDebugSymbols += "**/arm64-v8a/*.so"
+        }
     }
 
     buildFeatures {

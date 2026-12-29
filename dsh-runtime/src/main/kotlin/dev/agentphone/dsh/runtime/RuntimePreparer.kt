@@ -10,8 +10,10 @@ import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 sealed interface PreparationResult {
-    data class Ready(val version: String, val generationDir: File, val nodeFile: File, val entryFile: File) :
-        PreparationResult
+    data class Ready(
+        val version: String, val generationDir: File, val nodeFile: File, val entryFile: File,
+        val nativeLinks: File,
+    ) : PreparationResult
     data class Failed(val stage: String, val code: String, val message: String, val retryable: Boolean) :
         PreparationResult
 }
@@ -30,12 +32,14 @@ class RuntimePreparer(
     private val openAsset: (String) -> InputStream?,
     private val root: File,
     private val supportedAbis: List<String>,
+    private val nativeLibraryDir: File?,
     private val limits: UnpackLimits = UnpackLimits(),
     private val checkCa: (File) -> CaCheck = { validateCa(it) },
     private val publish: AtomicGenerationPublisher = AtomicGenerationPublisher(File(root, "runtime")),
 ) {
     private val runtime = File(root, "runtime")
     private val home = File(root, "home")
+    private val nativeLinks = File(root, "native-links")
 
     @Synchronized
     fun prepare(): PreparationResult {
@@ -61,10 +65,24 @@ class RuntimePreparer(
                 val files = manifest.files.associateBy { file -> file.path }
                 stage = "verify"
                 if (CA_PATH !in files) reject("ca", "CA_MISSING", "清单缺少 $CA_PATH")
-                val missing = (listOf(manifest.nodePath, manifest.entryPath) + manifest.executables).distinct()
+                if (manifest.nodePath != NODE_NAME || files.keys.any {
+                        it.substringBefore('/') in setOf("node", "lib", NODE_NAME)
+                    }) {
+                    reject("verify", "NATIVE_LAYOUT_INVALID", "需要 nativeLibraryDir/$NODE_NAME，请重新生成 final2 资产")
+                }
+                val missing = (listOf(manifest.entryPath) + manifest.executables).distinct()
                     .filterNot(files::containsKey)
                 if (missing.isNotEmpty()) reject("verify", "REQUIRED_EDGE_MISSING", missing.joinToString())
                 require(manifest.files.size <= limits.entries)
+                stage = "native"
+                val native = nativeLibraryDir?.takeIf { it.isAbsolute }
+                    ?: reject(stage, "NATIVE_FILES_INVALID", "nativeLibraryDir=$nativeLibraryDir 无效，$EXTRACTION_HINT")
+                checkNativeFiles(native)
+                stage = "links"
+                prepareNativeLinks(nativeLinks, native)
+                val node = File(native, NODE_NAME)
+
+                stage = "verify"
                 val digest = MessageDigest.getInstance("SHA-256").digest(manifestText.toByteArray())
                     .joinToString("") { byte -> "%02x".format(byte) }
                 val verifier = ManifestVerifier(abi)
@@ -76,7 +94,7 @@ class RuntimePreparer(
                     stage = "publish"
                     seedHome(current, manifest, newSeeds)
                     committed = true
-                    return ready(current, manifest)
+                    return ready(current, manifest, node)
                 }
 
                 stage = "unpack"
@@ -102,27 +120,26 @@ class RuntimePreparer(
                 File(staging, ".asset-manifest").writeText(digest)
 
                 stage = "publish"
-                var generation: File? = null
-                val published = publish.publish(staging, beforeCommit = { target ->
+                val generation = publish.publishOrThrow(staging, beforeCommit = { target ->
                     // 复制代次后重新设置模式，再准备可写 home。
                     makeExecutable(target, manifest)
                     seedHome(target, manifest, newSeeds)
-                    generation = target
                 }) { verifier.verify(it, manifest) }
-                if (!published) reject("publish", "PUBLISH_FAILED", "运行时代次发布失败")
                 committed = true
-                return ready(checkNotNull(generation), manifest)
+                return ready(generation, manifest, node)
             }
         } catch (e: PreparationException) {
-            return e.failure
+            return e.failure.copy(message = safeDiagnostic("${e.javaClass.simpleName}: ${e.failure.message}"))
         } catch (e: Exception) {
             val code = when (stage) {
                 "asset" -> "MANIFEST_INVALID"
+                "native" -> "NATIVE_FILES_INVALID"
+                "links" -> "NATIVE_LINK_FAILED"
                 "unpack" -> "UNPACK_FAILED"
                 "verify" -> "VERIFY_FAILED"
                 else -> "PUBLISH_FAILED"
             }
-            return PreparationResult.Failed(stage, code, e.message ?: "运行时准备失败", true)
+            return PreparationResult.Failed(stage, code, safeDiagnostic(exceptionDetail(e)), true)
         } finally {
             if (!committed) newSeeds.asReversed().forEach { it.delete() }
             scratch?.deleteRecursively()
@@ -143,7 +160,7 @@ class RuntimePreparer(
         } ?: false
         val clean = cleanTree(dir)
         return clean && verifier.verify(dir, manifest).valid &&
-            (manifest.executables + manifest.nodePath).all { File(dir, it).canExecute() }
+            manifest.executables.all { File(dir, it).canExecute() }
     }
 
     private fun checkDependencies(dir: File, manifest: RuntimeManifest) {
@@ -158,9 +175,8 @@ class RuntimePreparer(
     }
 
     private fun makeExecutable(dir: File, manifest: RuntimeManifest) {
-        for (path in (manifest.executables + manifest.nodePath).distinct()) {
-            val node = File(dir, path)
-            if (!node.setExecutable(true, true)) {
+        for (path in manifest.executables.distinct()) {
+            if (!File(dir, path).setExecutable(true, true)) {
                 reject("verify", "EXECUTABLE_MODE_FAILED", "无法设置执行位：$path")
             }
         }
@@ -177,7 +193,7 @@ class RuntimePreparer(
                 parent = parent.parentFile
             }
             if (destination.isFile) continue
-            require(!destination.exists()) { "种子目标已存在且不是文件" }
+            require(!destination.exists()) { "种子目标已存在且不是文件 $destination" }
             Files.createDirectories(destination.parentFile.toPath())
             val temporary = File.createTempFile(".seed-", ".tmp", destination.parentFile)
             try {
@@ -224,13 +240,13 @@ class RuntimePreparer(
         }
     }
 
-    private fun ready(dir: File, manifest: RuntimeManifest) =
-        PreparationResult.Ready(manifest.version, dir, File(dir, manifest.nodePath), File(dir, manifest.entryPath))
+    private fun ready(dir: File, manifest: RuntimeManifest, node: File) =
+        PreparationResult.Ready(manifest.version, dir, node, File(dir, manifest.entryPath), nativeLinks)
 
     private fun asset(path: String): InputStream? = try {
         openAsset(path)
-    } catch (_: java.io.IOException) {
-        reject("asset", "ASSET_READ_FAILED", "无法读取随包运行时资产：$path")
+    } catch (e: java.io.IOException) {
+        reject("asset", "ASSET_READ_FAILED", "无法读取随包运行时资产 $path\n${exceptionDetail(e)}")
     }
 
     private fun missing(path: String) =
@@ -239,7 +255,7 @@ class RuntimePreparer(
 
 private class PreparationException(val failure: PreparationResult.Failed) : IllegalArgumentException(failure.message)
 private fun reject(stage: String, code: String, message: String): Nothing =
-    throw PreparationException(PreparationResult.Failed(stage, code, message, true))
+    throw PreparationException(PreparationResult.Failed(stage, code, safeDiagnostic(message), true))
 
 private fun transfer(input: InputStream, limit: Long, write: (ByteArray, Int, Int) -> Unit): Long {
     val buffer = ByteArray(32 * 1024)

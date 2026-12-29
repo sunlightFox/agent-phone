@@ -1,0 +1,2 @@
+Total frames rendered: 100
+Janky frames: 4 (4.00%)
