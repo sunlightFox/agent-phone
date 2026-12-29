@@ -1,23 +1,343 @@
 package dev.agentphone.app
 
+import dev.agentphone.catalog.CatalogRecord
 import dev.agentphone.contracts.AppId
+import dev.agentphone.contracts.BootstrapError
+import dev.agentphone.contracts.BootstrapPhase
+import dev.agentphone.contracts.BootstrapSource
+import dev.agentphone.contracts.BootstrapState
+import dev.agentphone.contracts.IconSource
 import dev.agentphone.contracts.LaunchOrigin
 import dev.agentphone.contracts.LaunchRequest
 import dev.agentphone.contracts.LaunchResult
+import dev.agentphone.engine.api.ApkArtifact
+import dev.agentphone.engine.api.ApkRole
+import dev.agentphone.engine.api.EngineStatus
+import dev.agentphone.engine.api.InstallErrorCode
+import dev.agentphone.engine.api.InstallRequest
+import dev.agentphone.engine.api.InstallResult
+import dev.agentphone.engine.api.InstalledPackage
+import dev.agentphone.engine.api.OpenMode
+import dev.agentphone.engine.api.OpenResult
+import dev.agentphone.engine.api.PackageIdentity
+import dev.agentphone.engine.api.PackageSource
+import dev.agentphone.engine.api.RegistryEntry
+import dev.agentphone.engine.api.RegistryState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AndroidDesktopEntryRouterTest {
     @Test
-    fun missingBackendReportsUnsupportedForEveryOriginAndApp() {
-        val router = AndroidDesktopEntryRouter()
-        for (origin in LaunchOrigin.entries) {
-            for (appId in listOf(AppId("builtin.dsh"), AppId("guest.example"))) {
-                val result = router.route(LaunchRequest(appId, origin))
-                assertEquals(appId, result.appId)
-                assertTrue(result is LaunchResult.Unsupported && result.reason.isNotBlank())
-            }
+    fun manualLaunchInstallsHostReferenceBeforeOpeningInForeground() {
+        val fixture = Fixture(state = BootstrapState(guestId, BootstrapPhase.READY))
+
+        assertEquals(LaunchResult.Accepted(guestId), fixture.route())
+        assertEquals(hostLaunchCalls(guestId, OpenMode.MANUAL_FOREGROUND), fixture.engine.calls)
+    }
+
+    @Test
+    fun agentLaunchOpensOnlyOffscreen() {
+        val fixture = Fixture()
+
+        assertEquals(LaunchResult.Accepted(guestId), fixture.route(origin = LaunchOrigin.AGENT_OFFSCREEN))
+        assertEquals(hostLaunchCalls(guestId, OpenMode.AGENT_OFFSCREEN), fixture.engine.calls)
+    }
+
+    @Test
+    fun sameHostSourceUsesSameRouteForBuiltInsAndOtherApps() {
+        for (appId in appIds) {
+            val fixture = Fixture(record = hostRecord(appId))
+
+            assertEquals(LaunchResult.Accepted(appId), fixture.route(appId))
+            assertEquals(hostLaunchCalls(appId, OpenMode.MANUAL_FOREGROUND), fixture.engine.calls)
         }
+    }
+
+    @Test
+    fun anyLocalRuntimeSourceReportsUnsupportedWithoutCallingEngine() {
+        for (appId in appIds) {
+            val fixture = Fixture(record = hostRecord(appId).copy(source = BootstrapSource.LOCAL_RUNTIME))
+
+            assertEquals(
+                LaunchResult.Unsupported(appId, "本地运行时宿主页尚未接入"),
+                fixture.route(appId),
+            )
+            assertTrue(fixture.engine.calls.isEmpty())
+        }
+    }
+
+    @Test
+    fun missingRecordReportsUnknownAppBeforeQueryingStateOrEngine() {
+        val engine = FakeEngine()
+        val router = AndroidDesktopEntryRouter(
+            findRecord = { null },
+            findState = { error("State must not be queried for an unknown app") },
+            engine = engine,
+            isFile = { false },
+        )
+
+        val result = router.route(LaunchRequest(guestId, LaunchOrigin.MANUAL_DESKTOP))
+
+        assertTrue(result is LaunchResult.Failed)
+        val failure = result as LaunchResult.Failed
+        assertEquals("UNKNOWN_APP", failure.code)
+        assertEquals(guestId, failure.appId)
+        assertTrue(failure.message.isNotBlank())
+        assertTrue(engine.calls.isEmpty())
+    }
+
+    @Test
+    fun recordReadinessIsRequiredEvenIfStateIsReadyOrAbsent() {
+        for (state in listOf(null, BootstrapState(guestId, BootstrapPhase.READY))) {
+            val fixture = Fixture(record = hostRecord().copy(ready = false), state = state)
+
+            fixture.assertNotReady(state?.phase?.name ?: "未记录")
+        }
+    }
+
+    @Test
+    fun nonReadyBootstrapPhaseBlocksEvenAReadyRecordAndReportsError() {
+        val error = BootstrapError("VERIFY_FAILED", "校验失败，请重试", retryable = true)
+        val states = listOf(
+            BootstrapState(guestId, BootstrapPhase.ACQUIRING),
+            BootstrapState(guestId, BootstrapPhase.FAILED, error = error),
+            BootstrapState(guestId, BootstrapPhase.USER_REMOVED),
+        )
+
+        for (state in states) {
+            Fixture(state = state).assertNotReady(state.phase.name, state.error?.message)
+        }
+    }
+
+    @Test
+    fun registeredVersionIsReusedWhenMatchingOrCatalogVersionIsUnknown() {
+        for (version in listOf(null, 5L)) {
+            val fixture = Fixture(record = hostRecord().copy(versionCode = version))
+            fixture.engine.currentStatus = registered(versionCode = 5L)
+
+            assertEquals(LaunchResult.Accepted(guestId), fixture.route())
+            assertEquals(
+                listOf(StatusCall(guestId), OpenCall(guestId, OpenMode.MANUAL_FOREGROUND)),
+                fixture.engine.calls,
+            )
+        }
+    }
+
+    @Test
+    fun differentRegisteredVersionIsInstalledAgain() {
+        val fixture = Fixture(record = hostRecord().copy(versionCode = 5L))
+        fixture.engine.currentStatus = registered(versionCode = 4L)
+
+        assertEquals(LaunchResult.Accepted(guestId), fixture.route())
+        assertEquals(hostLaunchCalls(guestId, OpenMode.MANUAL_FOREGROUND), fixture.engine.calls)
+    }
+
+    @Test
+    fun fileSourcesPreserveBaseAndSplitOrder() {
+        val splits = listOf("/apks/split-language.apk", "/apks/split-abi.apk")
+        for (source in listOf(BootstrapSource.OFFICIAL_DOWNLOAD, BootstrapSource.PREINSTALLED_PACKAGE)) {
+            val fixture = Fixture(
+                record = hostRecord().copy(source = source, baseApkPath = basePath, splitApkPaths = splits),
+                files = setOf(basePath) + splits,
+            )
+
+            assertEquals(LaunchResult.Accepted(guestId), fixture.route())
+            assertEquals(
+                listOf(
+                    StatusCall(guestId),
+                    InstallRequest.ImportedFiles(guestId, listOf(basePath) + splits),
+                    OpenCall(guestId, OpenMode.MANUAL_FOREGROUND),
+                ),
+                fixture.engine.calls,
+            )
+        }
+    }
+
+    @Test
+    fun missingOrUnmaterializedBaseApkStopsBeforeEngine() {
+        for (path in listOf(null, "", "assets://preinstalled/base.apk", "/apks/missing.apk")) {
+            val fixture = Fixture(
+                record = hostRecord().copy(source = BootstrapSource.PREINSTALLED_PACKAGE, baseApkPath = path),
+                files = setOf("assets://preinstalled/base.apk"),
+            )
+
+            fixture.assertSourceUnavailable()
+        }
+    }
+
+    @Test
+    fun absentHostPackageNameStopsBeforeEngine() {
+        for (packageName in listOf(null, "", "  ")) {
+            Fixture(record = hostRecord().copy(packageName = packageName)).assertSourceUnavailable()
+        }
+    }
+
+    @Test
+    fun installRejectedOrNeedsUserKeepsCodeAndMessageWithoutOpening() {
+        val cases = listOf(
+            InstallResult.Rejected(InstallErrorCode.SIGNING_MISMATCH, "签名不匹配") to
+                LaunchResult.Failed(guestId, "SIGNING_MISMATCH", "签名不匹配"),
+            InstallResult.NeedsUser(InstallErrorCode.SOURCE_UNAVAILABLE, "需要选择安装文件") to
+                LaunchResult.Failed(guestId, "SOURCE_UNAVAILABLE", "需要选择安装文件"),
+        )
+        for ((engineResult, expectedResult) in cases) {
+            val fixture = Fixture()
+            fixture.engine.installBehavior = { engineResult }
+
+            assertEquals(expectedResult, fixture.route())
+            assertEquals(
+                listOf(StatusCall(guestId), InstallRequest.HostReference(hostPackage, guestId)),
+                fixture.engine.calls,
+            )
+        }
+    }
+
+    @Test
+    fun failedAgentOpenPreservesErrorWithoutFallingBack() {
+        val fixture = Fixture()
+        fixture.engine.openBehavior = { OpenResult.Failed(it, InstallErrorCode.ENGINE_UNAVAILABLE, "内核不可用") }
+
+        assertEquals(
+            LaunchResult.Failed(guestId, "ENGINE_UNAVAILABLE", "内核不可用"),
+            fixture.route(origin = LaunchOrigin.AGENT_OFFSCREEN),
+        )
+        assertEquals(hostLaunchCalls(guestId, OpenMode.AGENT_OFFSCREEN), fixture.engine.calls)
+    }
+
+    @Test
+    fun openNeedsUserPreservesErrorWithoutRetrying() {
+        val fixture = Fixture()
+        fixture.engine.openBehavior = { OpenResult.NeedsUser(it, InstallErrorCode.UNSUPPORTED_MODE, "需要用户操作") }
+
+        assertEquals(LaunchResult.Failed(guestId, "UNSUPPORTED_MODE", "需要用户操作"), fixture.route())
+        assertEquals(hostLaunchCalls(guestId, OpenMode.MANUAL_FOREGROUND), fixture.engine.calls)
+    }
+
+    @Test
+    fun engineExceptionReportsLaunchExceptionWithoutRetrying() {
+        val fixture = Fixture()
+        fixture.engine.openBehavior = { throw IllegalStateException("引擎抛出异常") }
+
+        assertEquals(LaunchResult.Failed(guestId, "LAUNCH_EXCEPTION", "引擎抛出异常"), fixture.route())
+        assertEquals(hostLaunchCalls(guestId, OpenMode.MANUAL_FOREGROUND), fixture.engine.calls)
+    }
+
+    @Test
+    fun injectedQueriesReportLaunchExceptionBeforeCallingEngine() {
+        val record = hostRecord().copy(source = BootstrapSource.OFFICIAL_DOWNLOAD, baseApkPath = basePath)
+        val engine = FakeEngine()
+        val routers = listOf(
+            AndroidDesktopEntryRouter({ error("目录读取失败") }, { null }, engine, { true }) to "目录读取失败",
+            AndroidDesktopEntryRouter({ record }, { throw IllegalStateException() }, engine, { true }) to
+                "java.lang.IllegalStateException",
+            AndroidDesktopEntryRouter({ record }, { null }, engine, { error("文件查询失败") }) to "文件查询失败",
+        )
+
+        for ((router, message) in routers) {
+            assertEquals(
+                LaunchResult.Failed(guestId, "LAUNCH_EXCEPTION", message),
+                router.route(LaunchRequest(guestId, LaunchOrigin.MANUAL_DESKTOP)),
+            )
+        }
+        assertTrue(engine.calls.isEmpty())
+    }
+
+    private class Fixture(
+        record: CatalogRecord = hostRecord(),
+        state: BootstrapState? = null,
+        files: Set<String> = emptySet(),
+    ) {
+        val engine = FakeEngine()
+        private val router = AndroidDesktopEntryRouter(
+            findRecord = { appId -> record.takeIf { it.appId == appId } },
+            findState = { appId -> state?.takeIf { it.appId == appId } },
+            engine = engine,
+            isFile = files::contains,
+        )
+
+        fun route(appId: AppId = guestId, origin: LaunchOrigin = LaunchOrigin.MANUAL_DESKTOP) =
+            router.route(LaunchRequest(appId, origin))
+
+        fun assertNotReady(expectedPhase: String, expectedError: String? = null) {
+            val result = route()
+            assertTrue(result is LaunchResult.NotReady)
+            assertEquals(guestId, result.appId)
+            val reason = (result as LaunchResult.NotReady).reason
+            assertTrue(reason.contains(expectedPhase))
+            if (expectedError != null) assertTrue(reason.contains(expectedError))
+            assertTrue(engine.calls.isEmpty())
+        }
+
+        fun assertSourceUnavailable() {
+            val result = route()
+            assertTrue(result is LaunchResult.Failed)
+            val failure = result as LaunchResult.Failed
+            assertEquals("SOURCE_UNAVAILABLE", failure.code)
+            assertEquals(guestId, failure.appId)
+            assertTrue(failure.message.isNotBlank())
+            assertTrue(engine.calls.isEmpty())
+        }
+    }
+
+    private data class StatusCall(val appId: AppId)
+    private data class OpenCall(val appId: AppId, val mode: OpenMode)
+
+    private class FakeEngine : LaunchEngineGateway {
+        val calls = mutableListOf<Any>()
+        var currentStatus: EngineStatus = EngineStatus.NotRegistered
+        var installBehavior: (InstallRequest) -> InstallResult = {
+            InstallResult.Installed(installed(it.appId))
+        }
+        var openBehavior: (AppId) -> OpenResult = { OpenResult.Accepted(it, 1L) }
+
+        override fun status(appId: AppId): EngineStatus {
+            calls.add(StatusCall(appId))
+            return currentStatus
+        }
+
+        override fun install(request: InstallRequest): InstallResult {
+            calls.add(request)
+            return installBehavior(request)
+        }
+
+        override fun open(appId: AppId, mode: OpenMode): OpenResult {
+            calls.add(OpenCall(appId, mode))
+            return openBehavior(appId)
+        }
+    }
+
+    private companion object {
+        val guestId = AppId("guest.example")
+        val appIds = listOf(AppId("builtin.dsh"), AppId("browser.chrome"), AppId("market.qqdownloader"), guestId)
+        const val hostPackage = "dev.example.guest"
+        const val basePath = "/apks/base.apk"
+
+        fun hostRecord(appId: AppId = guestId) = CatalogRecord(
+            appId = appId,
+            displayName = "Example",
+            iconSource = IconSource.Placeholder,
+            sortOrder = 0,
+            source = BootstrapSource.HOST_REFERENCE,
+            packageName = hostPackage,
+            ready = true,
+        )
+
+        fun hostLaunchCalls(appId: AppId, mode: OpenMode): List<Any> =
+            listOf(StatusCall(appId), InstallRequest.HostReference(hostPackage, appId), OpenCall(appId, mode))
+
+        fun registered(versionCode: Long) =
+            EngineStatus.Registered(RegistryEntry(installed(guestId, versionCode), RegistryState.AVAILABLE))
+
+        fun installed(appId: AppId, versionCode: Long = 5L) = InstalledPackage(
+            appId = appId,
+            identity = PackageIdentity(hostPackage, versionCode, null, setOf("a".repeat(64))),
+            base = ApkArtifact(ApkRole.BASE, null, basePath, 1L),
+            splits = emptyList(),
+            source = PackageSource.HOST_REFERENCE,
+            generation = 1L,
+            installedAtEpochMs = 0L,
+            dataSpaceId = "test-data",
+        )
     }
 }

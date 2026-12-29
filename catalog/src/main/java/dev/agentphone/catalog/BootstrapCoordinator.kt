@@ -109,6 +109,9 @@ class BootstrapCoordinator(
         val manifest = chrome.chrome()
         if (manifest != null && chrome.assetExists(manifest.assetPath)) {
             set(base.copy(source = BootstrapSource.PREINSTALLED_PACKAGE), BootstrapPhase.VERIFYING, attempt)
+            if (manifest.appId != BuiltInApps.CHROME.appId) {
+                return failed(base, attempt, "MANIFEST_MISMATCH", "Chrome 预装清单 appId 应为 ${BuiltInApps.CHROME.appId.value}，实际为 ${manifest.appId.value}")
+            }
             if (manifest.packageName != "com.android.chrome") { failed(base, attempt, "PACKAGE_MISMATCH", "Chrome 清单包名不是 com.android.chrome"); return }
             if (manifest.abi != "arm64-v8a" || !host.supportsAbi("arm64-v8a")) { failed(base, attempt, "ABI_MISMATCH", "Chrome 预装 ABI 与设备支持不符"); return }
             if (manifest.licenseNote.isBlank()) { failed(base, attempt, "LICENSE_MISSING", "Chrome 预装清单缺少许可风险说明"); return }
@@ -123,6 +126,15 @@ class BootstrapCoordinator(
             }
             if (archive?.packageName != "com.android.chrome") { failed(base, attempt, "PACKAGE_MISMATCH", "预装 APK 无法解析为 com.android.chrome"); return }
             if (archive.signerSha256 != manifest.signingCertificateSha256) { failed(base, attempt, "SIGNATURE_MISMATCH", "Chrome APK 签名与清单不符"); return }
+            if (archive.versionName != manifest.versionName || archive.versionCode != manifest.versionCode) {
+                return failed(base, attempt, "VERSION_MISMATCH",
+                    "Chrome 预装 APK 版本与清单不符（清单 ${manifest.versionName} / ${manifest.versionCode}，APK ${archive.versionName ?: "未知"} / ${archive.versionCode}）")
+            }
+            if ("arm64-v8a" !in archive.abis) {
+                val message = if (archive.abis.isEmpty()) "Chrome 预装 APK 未探到 arm64-v8a 原生库"
+                    else "Chrome 预装 APK 不含 arm64-v8a 原生库（检测到 ${archive.abis.joinToString()}）"
+                return failed(base, attempt, "ABI_MISMATCH", message)
+            }
             ready(base.copy(displayName = archive.label.ifBlank { base.displayName }, source = BootstrapSource.PREINSTALLED_PACKAGE, packageName = archive.packageName, versionName = archive.versionName, versionCode = archive.versionCode, signerSha256 = archive.signerSha256, baseApkPath = "assets://${manifest.assetPath}", licenseNote = manifest.licenseNote, ready = true), attempt); return
         }
         val hostPkg = host.find("com.android.chrome")

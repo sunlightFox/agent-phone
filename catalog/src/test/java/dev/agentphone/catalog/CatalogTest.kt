@@ -89,9 +89,13 @@ private class FakeHost(var chrome: HostPackageInfo? = null, var market: HostPack
     override fun find(packageName: String) = if (packageName == "com.android.chrome") chrome else market
     override fun supportsAbi(abi: String) = abi == "arm64-v8a"
 }
-private class FakeChrome(var manifest: PreinstalledPackageManifest? = null, var bytes: ByteArray = "chrome".toByteArray()) : PreinstalledChromeProbe {
+private class FakeChrome(
+    var manifest: PreinstalledPackageManifest? = null,
+    var bytes: ByteArray = "chrome".toByteArray(),
+    private val hasAsset: Boolean = true,
+) : PreinstalledChromeProbe {
     override fun chrome() = manifest
-    override fun assetExists(path: String) = manifest != null
+    override fun assetExists(path: String) = manifest != null && hasAsset
     override fun copyAssetTo(path: String, file: File) = bytes.inputStream().use { input ->
         file.outputStream().use { output -> Sha256.copyAndHash(input, output) }
     }
@@ -120,6 +124,9 @@ class BootstrapCoordinatorTest {
     private val chromeBytes = "chrome".toByteArray()
     private val manifest = PreinstalledPackageManifest(AppId("browser.chrome"), "com.android.chrome", "stable", 123, "arm64-v8a", "chrome.apk", Sha256.hex(chromeBytes), "a".repeat(64), "https://example.invalid/chrome.apk", "review pending")
     private fun packageInfo(name: String, signer: String = "a".repeat(64), path: String = "/host/$name.apk") = HostPackageInfo(name, name.substringAfterLast('.'), "1", 1, path, emptyList(), signer, setOf("arm64-v8a"))
+    private fun chromeArchive() = packageInfo(manifest.packageName).copy(
+        versionName = manifest.versionName, versionCode = manifest.versionCode,
+    )
     private fun fixture(
         dshReady: Boolean = true,
         chrome: FakeChrome = FakeChrome(manifest, chromeBytes),
@@ -128,7 +135,7 @@ class BootstrapCoordinatorTest {
         downloader: FakeDownloader = FakeDownloader(temp.root),
         persistence: BootstrapPersistence = MemoryPersistence(),
         archive: (File) -> HostPackageInfo? = { f ->
-            packageInfo(if (Sha256.hex(f) == manifest.sha256) manifest.packageName else marketConfig.packageName)
+            if (Sha256.hex(f) == manifest.sha256) chromeArchive() else packageInfo(marketConfig.packageName)
         },
     ): Pair<CatalogStore, BootstrapCoordinator> {
         val store = CatalogStore()
@@ -141,6 +148,7 @@ class BootstrapCoordinatorTest {
         val host = FakeHost(market = packageInfo("com.tencent.android.qqdownloader"))
         val (store, c) = fixture(host = host); c.start()
         assertEquals(3, store.snapshot().entries.size)
+        assertEquals(BootstrapPhase.READY, store.state(BuiltInApps.CHROME.appId)?.phase)
         assertEquals(BootstrapSource.PREINSTALLED_PACKAGE, store.state(BuiltInApps.CHROME.appId)?.source)
         assertEquals(BootstrapSource.HOST_REFERENCE, store.state(BuiltInApps.QQ_DOWNLOADER.appId)?.source)
     }
@@ -151,7 +159,79 @@ class BootstrapCoordinatorTest {
             FakeChrome(manifest.copy(abi = "x86_64"), chromeBytes) to "ABI_MISMATCH",
             FakeChrome(null, chromeBytes) to "MANIFEST_MISSING",
         )
-        cases.forEach { (probe, code) -> val (s, c) = fixture(chrome = probe); c.retry(BuiltInApps.CHROME.appId); assertEquals(BootstrapPhase.FAILED, s.state(BuiltInApps.CHROME.appId)?.phase); assertEquals(code, s.state(BuiltInApps.CHROME.appId)?.error?.code); assertTrue(s.snapshot().entries.none { it.appId == BuiltInApps.CHROME.appId }) }
+        cases.forEach { (probe, code) ->
+            val (store, coordinator) = fixture(chrome = probe)
+            coordinator.retry(BuiltInApps.CHROME.appId)
+            assertChromeFailed(store, code)
+        }
+    }
+    @Test fun chromeRejectsWrongManifestAppId() {
+        val (store, coordinator) = fixture(
+            chrome = FakeChrome(manifest.copy(appId = BuiltInApps.DSH.appId), chromeBytes),
+            host = FakeHost(chrome = packageInfo(manifest.packageName)),
+        )
+        coordinator.start()
+        assertChromeFailed(store, "MANIFEST_MISMATCH")
+    }
+    @Test fun chromeRejectsWrongArchiveVersionName() {
+        val (store, coordinator) = fixture(archive = { chromeArchive().copy(versionName = "different") })
+        coordinator.start()
+        assertChromeFailed(store, "VERSION_MISMATCH")
+    }
+    @Test fun chromeRejectsWrongArchiveVersionCode() {
+        val (store, coordinator) = fixture(archive = { chromeArchive().copy(versionCode = manifest.versionCode + 1) })
+        coordinator.start()
+        assertChromeFailed(store, "VERSION_MISMATCH")
+    }
+    @Test fun chromeRejectsArchiveWithoutArm64Abi() {
+        val (store, coordinator) = fixture(archive = { chromeArchive().copy(abis = setOf("x86_64")) })
+        coordinator.start()
+        assertChromeFailed(store, "ABI_MISMATCH")
+    }
+    @Test fun chromeRejectsArchiveWhenNoNativeLibsAreDetected() {
+        val (store, coordinator) = fixture(archive = { chromeArchive().copy(abis = emptySet()) })
+        coordinator.start()
+        assertTrue(assertChromeFailed(store, "ABI_MISMATCH").message.contains("未探到 arm64-v8a 原生库"))
+    }
+    @Test fun chromeHostFallbackAcceptsNewerVersionAndRechecksSignerAndAbiOnRestart() {
+        val id = BuiltInApps.CHROME.appId
+        val newer = chromeArchive().copy(versionName = "newer", versionCode = manifest.versionCode + 1)
+        val persistence = MemoryPersistence()
+        val host = FakeHost(chrome = newer)
+        fun newSession() = fixture(chrome = FakeChrome(manifest, hasAsset = false), host = host, persistence = persistence)
+
+        repeat(2) {
+            val (store, coordinator) = newSession()
+            coordinator.start()
+            assertEquals(BootstrapPhase.READY, store.state(id)?.phase)
+            assertEquals(BootstrapSource.HOST_REFERENCE, store.state(id)?.source)
+            assertEquals(newer.versionName, store.record(id)?.versionName)
+            assertEquals(newer.versionCode, requireNotNull(store.record(id)?.versionCode))
+        }
+
+        val saved = requireNotNull(persistence.read(id))
+        val invalidHosts = listOf(
+            newer.copy(signerSha256 = "b".repeat(64)) to "SIGNATURE_MISMATCH",
+            newer.copy(abis = setOf("x86_64")) to "ABI_MISMATCH",
+        )
+        invalidHosts.forEach { (pkg, code) ->
+            persistence.write(id, saved)
+            host.chrome = pkg
+            val (store, restart) = newSession()
+            restart.start()
+            assertChromeFailed(store, code)
+        }
+    }
+
+    private fun assertChromeFailed(store: CatalogStore, code: String): BootstrapError {
+        val id = BuiltInApps.CHROME.appId
+        val state = requireNotNull(store.state(id))
+        assertEquals(BootstrapPhase.FAILED, state.phase)
+        val error = requireNotNull(state.error)
+        assertEquals(code, error.code)
+        assertTrue(error.retryable)
+        assertTrue(store.snapshot().entries.none { it.appId == id })
+        return error
     }
     @Test fun missingDshIsFailureAndMarketNeedsUserOrDownloadsOrWaitsNetwork() {
         val (dshStore, dshC) = fixture(dshReady = false); dshC.retry(BuiltInApps.DSH.appId); assertEquals("RUNTIME_MISSING", dshStore.state(BuiltInApps.DSH.appId)?.error?.code)
@@ -169,7 +249,7 @@ class BootstrapCoordinatorTest {
         var probes = 0
         val store = CatalogStore()
         val host = FakeHost()
-        val c = BootstrapCoordinator(store, host, object : DshRuntimeProbe { override fun runtime(): DshRuntimeStatus { probes++; return DshRuntimeStatus(true, "r1") } }, FakeChrome(manifest, chromeBytes), object : DownloadConfigurationProbe { override fun config(appId: AppId) = null }, FakeDownloader(temp.root), persistence, object : ArchiveInspector { override fun inspect(file: File) = packageInfo("com.android.chrome") }, DirectExecutor())
+        val c = BootstrapCoordinator(store, host, object : DshRuntimeProbe { override fun runtime(): DshRuntimeStatus { probes++; return DshRuntimeStatus(true, "r1") } }, FakeChrome(manifest, chromeBytes), object : DownloadConfigurationProbe { override fun config(appId: AppId) = null }, FakeDownloader(temp.root), persistence, object : ArchiveInspector { override fun inspect(file: File) = chromeArchive() }, DirectExecutor())
         c.start()
         assertEquals(1, store.snapshot().entries.count { it.appId == BuiltInApps.DSH.appId })
         assertEquals(1, probes)

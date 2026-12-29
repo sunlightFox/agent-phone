@@ -33,6 +33,7 @@ kotlin {
 dependencies {
     implementation(project(":desktop"))
     implementation(project(":catalog"))
+    implementation(project(":engine"))
     implementation(project(":contracts"))
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)

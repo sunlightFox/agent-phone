@@ -1,0 +1,4 @@
+/app/src/main/assets/preinstalled/chrome/base.apk
+build/
+.gradle/
+local.properties
