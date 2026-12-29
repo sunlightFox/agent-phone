@@ -4,7 +4,8 @@ import android.app.Activity
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.View
+import android.util.Log
+import dev.agentphone.engine.GuestWindowHooks
 import android.widget.TextView
 import dalvik.system.DexClassLoader
 import dev.agentphone.contracts.AppId
@@ -26,7 +27,6 @@ class ProxyGuestActivity : Activity() {
             return
         }
         registeredAppId = appId
-        synchronized(activeActivities) { activeActivities[appId] = WeakReference(this) }
 
         try {
             val dataDir = File(dataPath)
@@ -41,6 +41,7 @@ class ProxyGuestActivity : Activity() {
             val entry = entryClass.getDeclaredConstructor().newInstance() as CooperativeGuestEntry
             val view = entry.createView(this, dataDir)
             setContentView(view)
+            contentLoaded = true
         } catch (failure: Exception) {
             showError("GUEST_LOAD_FAILED", failure.message ?: failure.javaClass.simpleName)
         } catch (failure: LinkageError) {
@@ -48,8 +49,43 @@ class ProxyGuestActivity : Activity() {
         }
     }
 
+    private var contentLoaded = false
+    private var resumed = false
+    private var lastDisplay = -1
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        // On the first resume the decor may still be awaiting attachment.
+        window.decorView.post {
+            val id = registeredAppId ?: return@post
+            if (!resumed || isDestroyed || isFinishing) return@post
+            val actual = window.decorView.display?.displayId
+            val expected = intent.getIntExtra(EXTRA_DISPLAY_ID, -1)
+            val epoch = intent.getLongExtra(EXTRA_LEASE_EPOCH, 0)
+            val offscreen = intent.hasExtra(EXTRA_DISPLAY_ID) || intent.hasExtra(EXTRA_LEASE_EPOCH)
+            if (!contentLoaded || actual == null ||
+                (offscreen && (expected <= 0 || actual != expected || epoch <= 0 ||
+                    intent.getLongExtra(EXTRA_GENERATION, 0) <= 0))
+            ) {
+                Log.e("ProxyGuestActivity", "Guest not ready: $id expected=$expected actual=$actual epoch=$epoch")
+                finish()
+                return@post
+            }
+            lastDisplay = actual
+            synchronized(activeActivities) { activeActivities[id] = WeakReference(this) }
+            GuestWindowHooks.onGuestResumed?.invoke(id, this, actual)
+        }
+    }
+
+    override fun onPause() {
+        resumed = false
+        super.onPause()
+    }
+
     override fun onDestroy() {
         registeredAppId?.let { appId ->
+            GuestWindowHooks.onGuestDestroyed?.invoke(appId, this, lastDisplay)
             synchronized(activeActivities) {
                 if (activeActivities[appId]?.get() === this) activeActivities.remove(appId)
             }
@@ -66,7 +102,9 @@ class ProxyGuestActivity : Activity() {
     }
 
     companion object {
-        internal const val EXTRA_APP_ID = "dev.agentphone.engine.guest.APP_ID"
+        internal const val EXTRA_APP_ID = GuestWindowHooks.EXTRA_APP_ID
+        internal const val EXTRA_DISPLAY_ID = GuestWindowHooks.EXTRA_DISPLAY_ID
+        internal const val EXTRA_LEASE_EPOCH = GuestWindowHooks.EXTRA_LEASE_EPOCH
         internal const val EXTRA_APK_PATH = "dev.agentphone.engine.guest.APK_PATH"
         internal const val EXTRA_ENTRY_CLASS = "dev.agentphone.engine.guest.ENTRY_CLASS"
         internal const val EXTRA_DATA_DIR = "dev.agentphone.engine.guest.DATA_DIR"

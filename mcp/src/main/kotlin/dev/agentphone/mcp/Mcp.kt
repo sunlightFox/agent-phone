@@ -80,7 +80,12 @@ class McpProtocol(private val registry: ToolRegistry, private val dispatcher: To
         val rawArgs=p["arguments"]
         if (rawArgs != null && rawArgs !is Map<*,*>) return rpcError(id,-32602,"arguments must be an object")
         val args=(rawArgs as? Map<*,*>)?.entries?.associate { it.key.toString() to it.value } ?: emptyMap()
-        val operationId=p["operationId"] as? String ?: args["operationId"] as? String
+        val supplied = listOfNotNull(p["operationId"], args["operationId"]).distinct()
+        if (supplied.size > 1 || supplied.any { it !is String || it.isBlank() }) {
+            return rpcError(id, -32602, "Invalid operationId")
+        }
+        // A JSON-RPC id is only a correlation id. Never deduplicate writes by it.
+        val operationId = supplied.firstOrNull() as? String ?: UUID.randomUUID().toString()
         val r = dispatcher.call(ToolCall(name, args, operationId))
         val content = LinkedHashMap(r.content)
         r.code?.let { content["code"] = it.name }

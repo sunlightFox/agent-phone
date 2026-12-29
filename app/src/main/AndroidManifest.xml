@@ -4,15 +4,36 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- Chrome 用于预装包校验及宿主安装对照；应用宝仍由 bootstrap 首次启动自动装入。 -->
     <queries>
+        <!-- 按用户指定包名查询可启动应用的元数据，不枚举或启动宿主应用。 -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.HOME" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
         <package android:name="com.android.chrome" />
         <package android:name="com.tencent.android.qqdownloader" />
+        <package android:name="com.xingin.xhs" />
+        <package android:name="com.tencent.mm" />
+        <package android:name="com.taobao.taobao" />
+        <package android:name="com.jingdong.app.mall" />
+        <package android:name="com.ss.android.ugc.aweme" />
+        <package android:name="com.eg.android.AlipayGphone" />
+        <package android:name="com.sankuai.meituan" />
+        <package android:name="tv.danmaku.bili" />
+        <package android:name="com.sina.weibo" />
+        <package android:name="com.zhihu.android" />
+        <package android:name="com.autonavi.minimap" />
     </queries>
 
     <!-- S1 不注册动态接收器，从合并清单移除 AndroidX Core 附带的权限。 -->
@@ -31,6 +52,16 @@
         android:label="agent-phone"
         android:networkSecurityConfig="@xml/loopback_network_security"
         android:theme="@style/Theme.AgentPhone">
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <!-- 移除 AndroidX 自动合入的启动组件，保持单一入口。 -->
         <provider

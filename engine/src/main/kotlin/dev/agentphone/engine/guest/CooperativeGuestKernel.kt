@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import dev.agentphone.contracts.AppId
 import dev.agentphone.engine.UpstreamKernel
+import dev.agentphone.engine.acceptsLease
+import dev.agentphone.engine.api.DisplayLease
 import dev.agentphone.engine.api.DataSpaceLayout
 import dev.agentphone.engine.api.EngineCapabilities
 import dev.agentphone.engine.api.EngineResult
@@ -18,7 +20,6 @@ import java.io.File
 class CooperativeGuestKernel(
     context: Context,
     private val entryClassNameFor: (AppId) -> String?,
-    private val displayIdProvider: () -> Int? = { null },
 ) : UpstreamKernel {
     private val appContext = context.applicationContext ?: context
     private val registrations = mutableMapOf<AppId, RegisteredGuest>()
@@ -44,13 +45,16 @@ class CooperativeGuestKernel(
     }
 
     @Synchronized
-    override fun open(installed: InstalledPackage, mode: OpenMode): OpenResult {
+    override fun open(installed: InstalledPackage, mode: OpenMode, displayLease: DisplayLease?): OpenResult {
+        if (!acceptsLease(installed.appId, installed.generation, mode, displayLease)) {
+            return OpenResult.Failed(installed.appId, InstallErrorCode.UNSUPPORTED_MODE, "Invalid display lease")
+        }
         val registered = registrations[installed.appId]
             ?: return CooperativeGuestKernelContract.unregisteredOpen(installed.appId)
         if (registered.installed.generation != installed.generation) {
             return OpenResult.Failed(installed.appId, InstallErrorCode.STALE_GENERATION, "Registered guest generation changed")
         }
-        val displayId = if (mode == OpenMode.AGENT_OFFSCREEN) displayIdProvider() else null
+        val displayId = displayLease?.displayId
         val plan = GuestLaunchPlan.create(
             installed = registered.installed,
             entryClassName = registered.entryClassName,
@@ -72,12 +76,15 @@ class CooperativeGuestKernel(
             .putExtra(ProxyGuestActivity.EXTRA_GENERATION, launch.generation)
         return try {
             if (mode == OpenMode.AGENT_OFFSCREEN) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+                    .putExtra(ProxyGuestActivity.EXTRA_DISPLAY_ID, requireNotNull(displayLease).displayId)
+                    .putExtra(ProxyGuestActivity.EXTRA_LEASE_EPOCH, displayLease.leaseEpoch)
                 val options = ActivityOptions.makeBasic().setLaunchDisplayId(requireNotNull(launch.displayId))
                 appContext.startActivity(intent, options.toBundle())
             } else {
                 appContext.startActivity(intent)
             }
-            OpenResult.Accepted(installed.appId, installed.generation)
+            OpenResult.Accepted(installed.appId, installed.generation, displayId)
         } catch (failure: RuntimeException) {
             val message = failure.message ?: "System rejected cooperative guest Activity launch"
             OpenResult.Failed(

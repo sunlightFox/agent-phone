@@ -56,7 +56,7 @@ object GuestLaunchPlan {
         }
 
         when (mode) {
-            OpenMode.AGENT_OFFSCREEN -> if (displayId == null || displayId == 0) {
+            OpenMode.AGENT_OFFSCREEN -> if (displayId == null || displayId <= 0) {
                 return rejected(InstallErrorCode.UNSUPPORTED_MODE, "Offscreen launch requires a non-default display")
             }
             OpenMode.MANUAL_FOREGROUND -> if (displayId != null) {

@@ -20,6 +20,15 @@ import java.util.concurrent.Executors
 class AndroidHostPackageProbe(private val context: Context) : HostPackageProbe, ArchiveInspector {
     private val pm get() = context.packageManager
     override fun find(packageName: String): HostPackageInfo? = try { info(pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES), packageName) } catch (_: PackageManager.NameNotFoundException) { null }
+    override fun unchanged(record: CatalogRecord): Boolean {
+        val name = record.packageName ?: return false
+        return try {
+            val current = pm.getPackageInfo(name, PackageManager.GET_SIGNING_CERTIFICATES)
+            record.matchesHost(info(current, name, metadataOnly = true))
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
+        }
+    }
     override fun supportsAbi(abi: String) = Build.SUPPORTED_ABIS.contains(abi)
     override fun inspect(file: File): HostPackageInfo? = try {
         val p = archivePackageInfo(file.absolutePath)
@@ -32,12 +41,14 @@ class AndroidHostPackageProbe(private val context: Context) : HostPackageProbe, 
         return if (Build.VERSION.SDK_INT >= 33) pm.getPackageArchiveInfo(path, PackageManager.PackageInfoFlags.of(flags.toLong()))
         else pm.getPackageArchiveInfo(path, flags)
     }
-    private fun info(p: PackageInfo, pkg: String): HostPackageInfo {
+    private fun info(p: PackageInfo, pkg: String, metadataOnly: Boolean = false): HostPackageInfo {
         @Suppress("DEPRECATION") val code = if (Build.VERSION.SDK_INT >= 28) p.longVersionCode else p.versionCode.toLong()
         val signatures = if (Build.VERSION.SDK_INT >= 28) p.signingInfo?.apkContentsSigners else @Suppress("DEPRECATION") p.signatures
         val signer = signatures?.firstOrNull()?.toByteArray()?.let(Sha256::hex)
         val app = p.applicationInfo
         val splits = app?.splitSourceDirs?.toList().orEmpty()
+        if (metadataOnly) return HostPackageInfo(pkg, pkg, p.versionName, code,
+            app?.sourceDir.orEmpty(), splits, signer, emptySet())
         val apkPaths = listOfNotNull(app?.sourceDir) + splits
         val splitNames = p.splitNames?.toList().orEmpty() + splits.map { File(it).name }
         val apkAbis = apkPaths.flatMapTo(mutableSetOf()) { apkAbisIn(it) }
@@ -80,6 +91,8 @@ class AndroidDshRuntimeProbe(context: Context) : DshRuntimeProbe {
 
     fun prepare(): PreparationResult = preparer.prepare()
 
+    override fun isCurrent() = preparer.isCurrent()
+
     override fun runtime(): DshRuntimeStatus = when (val result = prepare()) {
         is PreparationResult.Ready -> DshRuntimeStatus(true, result.version)
         is PreparationResult.Failed -> DshRuntimeStatus(false, code = result.code,
@@ -97,7 +110,11 @@ class AndroidPreinstalledChromeProbe(private val context: Context) : Preinstalle
     override fun assetExists(path: String): Boolean = try { context.assets.open(path).use { true } } catch (_: Exception) { false }
     override fun copyAssetTo(path: String, file: File): String =
         context.assets.open(path).use { input ->
-            file.outputStream().use { output -> Sha256.copyAndHash(input, output) }
+            java.io.FileOutputStream(file).use { output ->
+                val digest = Sha256.copyAndHash(input, output)
+                output.fd.sync()
+                digest
+            }
         }
 }
 
@@ -160,11 +177,13 @@ class AndroidPackageDownloader(private val directory: File) : PackageDownloader 
                 }
                 if (c.responseCode !in 200..299) throw IOException("HTTP ${c.responseCode}")
                 val total = c.contentLengthLong.takeIf { it > 0 }
-                val out = File.createTempFile("bootstrap-", ".apk", directory)
+                val out = File(directory, "com.tencent.android.qqdownloader.pending.apk")
                 try {
                     val hash = c.inputStream.use { input ->
-                        out.outputStream().use { output ->
-                            Sha256.copyAndHash(input, output) { done -> onProgress(done, total) }
+                        java.io.FileOutputStream(out).use { output ->
+                            val digest = Sha256.copyAndHash(input, output) { done -> onProgress(done, total) }
+                            output.fd.sync()
+                            digest
                         }
                     }
                     return DownloadedPackage(out, hash)
@@ -180,19 +199,31 @@ class AndroidPackageDownloader(private val directory: File) : PackageDownloader 
 }
 
 class FileBootstrapPersistence(private val directory: File) : BootstrapPersistence {
-    private fun stateFile(appId: AppId) = File(directory, appId.value.replace('.', '_') + ".state")
+    private fun stateFile(appId: AppId): File {
+        // Keep legacy built-in filenames. Dynamic IDs must distinguish '_' from '.'.
+        val key = if (appId.value.startsWith("app.")) appId.value else appId.value.replace('.', '_')
+        return File(directory, "$key.state")
+    }
+
+    override fun list(): List<PersistedItem> = directory.listFiles().orEmpty()
+        .filter { it.isFile && it.extension == "state" }
+        .mapNotNull { file ->
+            try { BootstrapPersistenceCodec.decode(file.readText()) } catch (_: IOException) { null }
+        }.sortedBy { it.sortOrder ?: Int.MAX_VALUE }
 
     override fun read(appId: AppId): PersistedItem? = try {
         BootstrapPersistenceCodec.decode(stateFile(appId).readText())
     } catch (_: IOException) { null }
 
     override fun write(appId: AppId, item: PersistedItem) {
+        val normalized = item.copy(appId = appId)
+        if (read(appId) == normalized) return
         directory.mkdirs()
         val target = stateFile(appId)
         val temp = File.createTempFile(target.name, ".tmp", directory)
         try {
             temp.outputStream().use { stream ->
-                stream.write(BootstrapPersistenceCodec.encode(item).toByteArray())
+                stream.write(BootstrapPersistenceCodec.encode(normalized).toByteArray())
                 stream.fd.sync()
             }
             if (!temp.renameTo(target)) throw IOException("无法替换装入状态文件 ${target.name}")
@@ -206,18 +237,24 @@ data class CatalogBootstrap(
     val store: CatalogStore,
     val coordinator: BootstrapCoordinator,
     val dshRuntime: AndroidDshRuntimeProbe,
+    val host: AndroidHostPackageProbe,
+    val persistence: BootstrapPersistence,
+    val installExecutor: java.util.concurrent.Executor,
 ) {
     companion object {
         fun create(context: Context): CatalogBootstrap {
             val store = CatalogStore()
             val host = AndroidHostPackageProbe(context)
             val dshRuntime = AndroidDshRuntimeProbe(context)
+            val persistence = FileBootstrapPersistence(File(context.filesDir, "catalog"))
+            val installExecutor = Executors.newSingleThreadExecutor()
             val coordinator = BootstrapCoordinator(
                 store, host, dshRuntime, AndroidPreinstalledChromeProbe(context),
                 AndroidDownloadConfigurationProbe(context), AndroidPackageDownloader(File(context.filesDir, "bootstrap")),
-                FileBootstrapPersistence(File(context.filesDir, "catalog")), host, Executors.newSingleThreadExecutor(),
+                persistence, host, installExecutor, context.filesDir,
             )
-            return CatalogBootstrap(store, coordinator, dshRuntime)
+            coordinator.start()
+            return CatalogBootstrap(store, coordinator, dshRuntime, host, persistence, installExecutor)
         }
     }
 }

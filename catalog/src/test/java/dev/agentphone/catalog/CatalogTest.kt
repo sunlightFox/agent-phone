@@ -10,6 +10,20 @@ import java.util.concurrent.Executor
 
 class CatalogTest {
     @get:Rule val temp = TemporaryFolder()
+    private val chromeBytes = "chrome".toByteArray()
+    private val manifest = PreinstalledPackageManifest(
+        AppId("browser.chrome"), "com.android.chrome", "stable", 123, "arm64-v8a", "chrome.apk",
+        Sha256.hex(chromeBytes), "a".repeat(64), "https://example.invalid/chrome.apk", "review pending",
+    )
+    private val marketConfig = DownloadConfiguration(
+        "https://imtt2.dd.qq.com/market.apk", Sha256.hex(fakeMarketApk),
+        "a".repeat(64), "com.tencent.android.qqdownloader",
+    )
+    private fun packageInfo(name: String, signer: String = "a".repeat(64), path: String = "/host/$name.apk") =
+        HostPackageInfo(name, name.substringAfterLast('.'), "1", 1, path, emptyList(), signer, setOf("arm64-v8a"))
+    private fun chromeArchive() = packageInfo(manifest.packageName).copy(
+        versionName = manifest.versionName, versionCode = manifest.versionCode,
+    )
 
     @Test fun snapshotOnlyPublishesReadyAndGenerationIncreases() {
         val s = CatalogStore(); assertTrue(s.snapshot().entries.isEmpty()); assertEquals(3, s.snapshot().bootstrap.states.size)
@@ -26,6 +40,125 @@ class CatalogTest {
         s.markUserRemoved(BuiltInApps.QQ_DOWNLOADER.appId)
         assertTrue(s.snapshot().bootstrap.isComplete)
     }
+
+    @Test fun chromeAssetIsAtomicallyPublishedOnlyAfterBothHashesMatch() {
+        val target = File(temp.newFolder("preinstalled", "chrome"), "base.apk")
+        val expected = Sha256.hex("good chrome".toByteArray())
+        val published = materializeVerifiedAsset(target, expected) { temporary ->
+            val bytes = "good chrome".toByteArray()
+            temporary.writeBytes(bytes)
+            Sha256.hex(bytes)
+        }
+        assertEquals(target.absolutePath, published.absolutePath)
+        assertEquals(expected, Sha256.hex(published))
+        val previous = published.readBytes()
+        assertThrows(java.io.IOException::class.java) {
+            materializeVerifiedAsset(target, expected) { temporary ->
+                temporary.writeText("wrong bytes")
+                Sha256.hex(temporary)
+            }
+        }
+        assertArrayEquals(previous, target.readBytes())
+        assertFalse(target.parentFile.listFiles().orEmpty().any { it.name.startsWith("chrome-asset-") })
+    }
+
+    @Test fun persistedReadyIsSynchronousAndStartupDoesNotPublishBootstrapPhases() {
+        val filesDir = temp.newFolder("persisted-ready")
+        val persistence = FileBootstrapPersistence(temp.newFolder("ready-state"))
+        val chromeFile = materializeVerifiedAsset(File(filesDir, "preinstalled/chrome/base.apk"),
+            manifest.sha256) { temporary ->
+            temporary.writeBytes(chromeBytes)
+            Sha256.hex(chromeBytes)
+        }
+        val marketFile = marketApkPath(filesDir, 19)
+        marketFile.parentFile.mkdirs()
+        marketFile.writeBytes(fakeMarketApk)
+        val records = listOf(
+            BuiltInApps.DSH.copy(ready = true),
+            BuiltInApps.CHROME.copy(source = BootstrapSource.PREINSTALLED_PACKAGE, packageName = manifest.packageName,
+                versionName = manifest.versionName, versionCode = manifest.versionCode,
+                signerSha256 = manifest.signingCertificateSha256, baseApkPath = chromeFile.absolutePath,
+                apkSha256 = manifest.sha256, ready = true),
+            BuiltInApps.QQ_DOWNLOADER.copy(source = BootstrapSource.OFFICIAL_DOWNLOAD,
+                packageName = marketConfig.packageName, versionName = "1", versionCode = 19,
+                signerSha256 = marketConfig.signingCertificateSha256, baseApkPath = marketFile.absolutePath,
+                apkSha256 = Sha256.hex(marketFile), ready = true),
+        )
+        records.forEach { persistence.write(it.appId, PersistedItem.fromReady(it, 3)) }
+        val store = CatalogStore()
+        val coordinator = BootstrapCoordinator(store, FakeHost(), object : DshRuntimeProbe {
+            override fun isCurrent() = true
+            override fun runtime() = error("READY restore must not prepare runtime")
+        }, FakeChrome(manifest, chromeBytes), object : DownloadConfigurationProbe {
+            override fun config(appId: AppId) = null
+        }, FakeDownloader(temp.root), persistence, object : ArchiveInspector {
+            override fun inspect(file: File) = if (file.absolutePath == chromeFile.absolutePath) chromeArchive()
+                else packageInfo(marketConfig.packageName)
+        }, DirectExecutor(), filesDir)
+
+        val initial = store.snapshot()
+        assertTrue(initial.bootstrap.isComplete)
+        assertEquals(3, initial.entries.size)
+        assertEquals(IconSource.PackageIcon("com.android.chrome", chromeFile.absolutePath),
+            initial.entries.single { it.appId == BuiltInApps.CHROME.appId }.iconSource)
+        assertEquals(IconSource.PackageIcon(marketConfig.packageName, marketFile.absolutePath),
+            initial.entries.single { it.appId == BuiltInApps.QQ_DOWNLOADER.appId }.iconSource)
+        val generation = initial.generation
+        val phases = mutableListOf<BootstrapPhase>()
+        store.subscribe { snapshot -> snapshot.bootstrap.states.forEach { phases += it.phase } }
+        coordinator.start()
+        assertEquals(generation, store.snapshot().generation)
+        assertTrue(store.snapshot().bootstrap.isComplete)
+        assertFalse(phases.any { it in setOf(BootstrapPhase.PENDING, BootstrapPhase.PREPARING, BootstrapPhase.VERIFYING) })
+    }
+
+
+    @Test fun missingReadyChromeFileIsSilentlyRecreatedWithoutBootstrapPhaseFlash() {
+        val filesDir = temp.newFolder("repair-chrome")
+        val persistence = FileBootstrapPersistence(temp.newFolder("repair-state"))
+        val path = File(filesDir, "preinstalled/chrome/base.apk")
+        val chromeRecord = BuiltInApps.CHROME.copy(source = BootstrapSource.PREINSTALLED_PACKAGE,
+            packageName = manifest.packageName, versionName = manifest.versionName, versionCode = manifest.versionCode,
+            signerSha256 = manifest.signingCertificateSha256, baseApkPath = path.absolutePath,
+            apkSha256 = manifest.sha256, ready = true)
+        persistence.write(BuiltInApps.DSH.appId,
+            PersistedItem(BootstrapPhase.READY, 1, BootstrapSource.LOCAL_RUNTIME, false, true))
+        persistence.write(BuiltInApps.CHROME.appId, PersistedItem.fromReady(chromeRecord, 1))
+        persistence.write(BuiltInApps.QQ_DOWNLOADER.appId,
+            PersistedItem(BootstrapPhase.USER_REMOVED, 1, BootstrapSource.HOST_REFERENCE, true, false))
+        val store = CatalogStore()
+        val coordinator = BootstrapCoordinator(store, FakeHost(), object : DshRuntimeProbe {
+            override fun isCurrent() = true
+            override fun runtime() = error("READY dsh must not be unpacked")
+        }, FakeChrome(manifest, chromeBytes), object : DownloadConfigurationProbe {
+            override fun config(appId: AppId) = null
+        }, FakeDownloader(temp.root), persistence, object : ArchiveInspector {
+            override fun inspect(file: File) = chromeArchive()
+        }, DirectExecutor(), filesDir)
+        assertTrue(store.snapshot().bootstrap.isComplete)
+        assertEquals(2, store.snapshot().entries.size)
+        val observed = mutableListOf<BootstrapPhase>()
+        store.subscribe { snapshot ->
+            snapshot.bootstrap.stateFor(BuiltInApps.CHROME.appId)?.let { observed += it.phase }
+        }
+        coordinator.start()
+        assertTrue(path.isFile)
+        assertEquals(Sha256.hex("chrome".toByteArray()), Sha256.hex(path))
+        assertEquals(BootstrapPhase.READY, store.state(BuiltInApps.CHROME.appId)?.phase)
+        assertFalse(observed.any { it in setOf(BootstrapPhase.PENDING, BootstrapPhase.PREPARING, BootstrapPhase.VERIFYING) })
+    }
+    @Test fun repeatedReadyUpdateDoesNotPublishOrAdvanceGeneration() {
+        val store = CatalogStore()
+        val record = BuiltInApps.DSH.copy(ready = true)
+        val ready = BootstrapState(record.appId, BootstrapPhase.READY, source = record.source)
+        store.upsert(record, ready)
+        val generation = store.snapshot().generation
+        var notifications = 0
+        store.subscribe { notifications++ }
+        store.upsert(record, ready)
+        assertEquals(generation, store.snapshot().generation)
+        assertEquals(1, notifications)
+    }
     @Test fun codecRoundTripsAndSha256KnownVector() {
         val item = PersistedItem(BootstrapPhase.READY, 9, BootstrapSource.HOST_REFERENCE, false, true)
         assertEquals(item, BootstrapPersistenceCodec.decode("READY\n9\nHOST_REFERENCE\nfalse\ntrue\n"))
@@ -36,6 +169,19 @@ class CatalogTest {
             splitApkPaths = listOf("/one\n.apk", "/two,three|.apk", ""), licenseNote = "许可\r\n说明,\\",
         )
         assertEquals(full, BootstrapPersistenceCodec.decode(BootstrapPersistenceCodec.encode(full)))
+        val merged = full.copy(
+            appId = AppId("app.example.app"), sortOrder = 7, apkSha256 = "b".repeat(64),
+            apkStamp = ApkStamp(100, 200), binding = EngineBinding("space,\n1", 4, "/engine,a.apk", null, 300),
+            baseApkBytes = 100, verifiedSha256 = "c".repeat(64),
+        )
+        val mergedLines = BootstrapPersistenceCodec.encode(merged).lines()
+        assertEquals(16, mergedLines.size)
+        assertEquals(merged, BootstrapPersistenceCodec.decode(mergedLines.joinToString("\n")))
+        val offscreenLines = mergedLines.take(14).joinToString("\n")
+        assertEquals(merged.copy(baseApkBytes = null, verifiedSha256 = null), BootstrapPersistenceCodec.decode(offscreenLines))
+        val receiptOnlyLines = (mergedLines.take(13) + mergedLines.drop(14)).joinToString("\n")
+        assertEquals(full.copy(baseApkBytes = 100, verifiedSha256 = merged.verifiedSha256),
+            BootstrapPersistenceCodec.decode(receiptOnlyLines))
         assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", Sha256.hex("abc".toByteArray()))
     }
     @Test fun streamAndFileHashesMatchAcrossBufferBoundaries() {
@@ -84,6 +230,7 @@ private class DirectExecutor : Executor { override fun execute(command: Runnable
 private class MemoryPersistence : BootstrapPersistence {
     val values = mutableMapOf<AppId, PersistedItem>()
     override fun read(appId: AppId) = values[appId]
+    override fun list() = values.values.toList()
     override fun write(appId: AppId, item: PersistedItem) { values[appId] = item }
 }
 private class FakeHost(var chrome: HostPackageInfo? = null, var market: HostPackageInfo? = null) : HostPackageProbe {
@@ -95,10 +242,14 @@ private class FakeChrome(
     var bytes: ByteArray = "chrome".toByteArray(),
     private val hasAsset: Boolean = true,
 ) : PreinstalledChromeProbe {
+    var copies = 0
     override fun chrome() = manifest
     override fun assetExists(path: String) = manifest != null && hasAsset
-    override fun copyAssetTo(path: String, file: File) = bytes.inputStream().use { input ->
-        file.outputStream().use { output -> Sha256.copyAndHash(input, output) }
+    override fun copyAssetTo(path: String, file: File): String {
+        copies++
+        return bytes.inputStream().use { input ->
+            file.outputStream().use { output -> Sha256.copyAndHash(input, output) }
+        }
     }
 }
 private val fakeMarketApk = byteArrayOf(0x50, 0x4b) + ByteArray(1022) { 0x6d }
@@ -124,6 +275,7 @@ private class FakeDownloader(
 
 class BootstrapCoordinatorTest {
     @get:Rule val temp = TemporaryFolder()
+    private val filesDir get() = File(temp.root, "files")
     private val marketConfig = DownloadConfiguration(
         "https://imtt2.dd.qq.com/market.apk", Sha256.hex(fakeMarketApk),
         "a".repeat(64), "com.tencent.android.qqdownloader",
@@ -141,6 +293,7 @@ class BootstrapCoordinatorTest {
         config: DownloadConfiguration? = null,
         downloader: FakeDownloader = FakeDownloader(temp.root),
         persistence: BootstrapPersistence = MemoryPersistence(),
+        filesDir: File = temp.newFolder(),
         dshStatus: DshRuntimeStatus = DshRuntimeStatus(dshReady, "r1"),
         archive: (File) -> HostPackageInfo? = { f ->
             if (Sha256.hex(f) == manifest.sha256) chromeArchive() else packageInfo(marketConfig.packageName)
@@ -149,9 +302,37 @@ class BootstrapCoordinatorTest {
         val store = CatalogStore()
         val cfg = object : DownloadConfigurationProbe { override fun config(appId: AppId) = config }
         val inspector = object : ArchiveInspector { override fun inspect(file: File) = archive(file) }
-        val c = BootstrapCoordinator(store, host, object : DshRuntimeProbe { override fun runtime() = dshStatus }, chrome, cfg, downloader, persistence, inspector, DirectExecutor())
+        val c = BootstrapCoordinator(store, host, object : DshRuntimeProbe { override fun runtime() = dshStatus }, chrome, cfg, downloader, persistence, inspector, DirectExecutor(), filesDir)
         return store to c
     }
+    @Test fun dynamicRestoreChecksBothSourcesAndReadsLegacyMetadata() {
+        val pkg = "com.xingin.xhs"
+        val id = AppId("app.$pkg")
+        val info = packageInfo(pkg)
+        val record = CatalogRecord(id, "小红书", IconSource.PackageIcon(pkg), 5, BootstrapSource.HOST_REFERENCE,
+            pkg, info.versionName, info.versionCode, info.signerSha256, info.sourceDir, ready = true)
+        val item = PersistedItem.fromReady(record, 3)
+        val lines = BootstrapPersistenceCodec.encode(item).lines()
+        assertEquals(14, lines.size)
+        val old = BootstrapPersistenceCodec.decode(lines.take(13).joinToString("\n"))
+        assertEquals(item.copy(appId = null, sortOrder = null), old)
+        val saved = MemoryPersistence()
+        saved.write(id, item)
+        fun restore(local: HostPackageInfo?): CatalogStore {
+            val (store, c) = fixture(host = FakeHost(market = local), persistence = saved, archive = { info })
+            c.start()
+            return store
+        }
+        assertEquals(5, restore(info).snapshot().entries.single { it.appId == id }.sortOrder)
+        assertEquals("HOST_SOURCE_MISSING", restore(null).state(id)?.error?.code)
+        val file = temp.newFile("dynamic.apk")
+        saved.write(id, item.copy(source = BootstrapSource.OFFICIAL_DOWNLOAD,
+            baseApkPath = file.absolutePath, apkSha256 = Sha256.hex(file)))
+        assertEquals(IconSource.PackageIcon(pkg, file.absolutePath), restore(null).record(id)?.iconSource)
+        file.delete()
+        assertEquals("DOWNLOAD_SOURCE_MISSING", restore(null).state(id)?.error?.code)
+    }
+
     @Test fun successForDshPreinstalledChromeAndHostMarket() {
         val host = FakeHost(market = packageInfo("com.tencent.android.qqdownloader"))
         val (store, c) = fixture(host = host); c.start()
@@ -231,6 +412,117 @@ class BootstrapCoordinatorTest {
         }
     }
 
+    @Test fun synchronousRestorePublishesCompleteSnapshotWithoutRuntimePrepareOrAssetCopy() {
+        val persistence = MemoryPersistence()
+        val files = temp.newFolder("files")
+        val chromeFile = File(files, "preinstalled/chrome/base.apk").apply {
+            parentFile?.mkdirs()
+            writeBytes(chromeBytes)
+        }
+        val chromeRecord = BuiltInApps.CHROME.copy(
+            source = BootstrapSource.PREINSTALLED_PACKAGE, packageName = manifest.packageName,
+            versionName = manifest.versionName, versionCode = manifest.versionCode,
+            signerSha256 = manifest.signingCertificateSha256, baseApkPath = chromeFile.absolutePath,
+            baseApkBytes = chromeFile.length(), verifiedSha256 = manifest.sha256, ready = true,
+        )
+        persistence.write(BuiltInApps.DSH.appId, PersistedItem.fromReady(
+            BuiltInApps.DSH.copy(ready = true, versionName = "r1"), 7))
+        persistence.write(BuiltInApps.CHROME.appId, PersistedItem.fromReady(chromeRecord, 2))
+        val marketFile = File(files, "bootstrap/com.tencent.android.qqdownloader-9.apk").apply {
+            parentFile?.mkdirs()
+            writeBytes(fakeMarketApk)
+        }
+        val marketRecord = BuiltInApps.QQ_DOWNLOADER.copy(
+            source = BootstrapSource.OFFICIAL_DOWNLOAD, packageName = marketConfig.packageName,
+            versionName = "9", versionCode = 9, signerSha256 = marketConfig.signingCertificateSha256,
+            baseApkPath = marketFile.absolutePath, baseApkBytes = marketFile.length(),
+            verifiedSha256 = marketConfig.sha256, ready = true,
+        )
+        persistence.write(BuiltInApps.QQ_DOWNLOADER.appId, PersistedItem.fromReady(marketRecord, 5))
+        var runtimeCalls = 0
+        val store = CatalogStore()
+        val chrome = FakeChrome(manifest, chromeBytes)
+        val executor = DirectExecutor()
+        val coordinator = BootstrapCoordinator(
+            store, FakeHost(market = packageInfo(marketConfig.packageName)), object : DshRuntimeProbe {
+                override fun runtime(): DshRuntimeStatus { runtimeCalls++; return DshRuntimeStatus(true, "r1") }
+            }, chrome, object : DownloadConfigurationProbe { override fun config(appId: AppId) = marketConfig },
+            FakeDownloader(temp.root), persistence, object : ArchiveInspector {
+                override fun inspect(file: File) = if (file.name.contains("pending")) chromeArchive() else packageInfo(marketConfig.packageName)
+            }, executor, files,
+        )
+
+        coordinator.start()
+        val first = store.snapshot()
+        assertTrue(first.bootstrap.isComplete)
+        assertEquals(3, first.entries.size)
+        assertEquals(0, runtimeCalls)
+        assertEquals(0, chrome.copies)
+        assertEquals(chromeFile.absolutePath, store.record(BuiltInApps.CHROME.appId)?.baseApkPath)
+    }
+
+    @Test fun onlyMissingPersistedFileRerunsAndOldChromeAssetsPathMigrates() {
+        val persistence = MemoryPersistence()
+        val chrome = FakeChrome(manifest, chromeBytes)
+        val files = temp.newFolder("files")
+        val chromeLegacy = PersistedItem.fromReady(BuiltInApps.CHROME.copy(
+            source = BootstrapSource.PREINSTALLED_PACKAGE, packageName = manifest.packageName,
+            versionName = manifest.versionName, versionCode = manifest.versionCode,
+            signerSha256 = manifest.signingCertificateSha256,
+            baseApkPath = "assets://preinstalled/chrome/base.apk",
+            verifiedSha256 = manifest.sha256, licenseNote = manifest.licenseNote, ready = true,
+        ), 3)
+        persistence.write(BuiltInApps.CHROME.appId, chromeLegacy)
+        persistence.write(BuiltInApps.DSH.appId, PersistedItem.fromReady(BuiltInApps.DSH.copy(ready = true), 4))
+        val missingMarket = File(files, "bootstrap/missing.apk")
+        persistence.write(BuiltInApps.QQ_DOWNLOADER.appId, PersistedItem.fromReady(
+            BuiltInApps.QQ_DOWNLOADER.copy(
+                source = BootstrapSource.OFFICIAL_DOWNLOAD, packageName = marketConfig.packageName,
+                versionCode = 9, versionName = "9", signerSha256 = marketConfig.signingCertificateSha256,
+                baseApkPath = missingMarket.absolutePath, ready = true,
+            ), 6))
+        val downloader = FakeDownloader(temp.root)
+        var runtimeCalls = 0
+        val store = CatalogStore()
+        val coordinator = BootstrapCoordinator(
+            store, FakeHost(), object : DshRuntimeProbe {
+                override fun runtime(): DshRuntimeStatus { runtimeCalls++; return DshRuntimeStatus(true, "r1") }
+            }, chrome, object : DownloadConfigurationProbe { override fun config(appId: AppId) = marketConfig },
+            downloader, persistence, object : ArchiveInspector { override fun inspect(file: File) =
+                if (file.parentFile?.name == "chrome") chromeArchive() else packageInfo(marketConfig.packageName)
+            }, DirectExecutor(), files,
+        )
+        coordinator.start()
+        assertEquals(0, runtimeCalls)
+        assertEquals(1, chrome.copies)
+        assertEquals(1, downloader.calls)
+        val migrated = requireNotNull(store.record(BuiltInApps.CHROME.appId))
+        assertEquals(File(files, "preinstalled/chrome/base.apk").absolutePath, migrated.baseApkPath)
+        assertFalse(migrated.baseApkPath!!.startsWith("assets://"))
+        assertEquals(migrated.baseApkPath, persistence.read(BuiltInApps.CHROME.appId)?.baseApkPath)
+        assertEquals(BootstrapPhase.READY, store.state(BuiltInApps.QQ_DOWNLOADER.appId)?.phase)
+    }
+
+    @Test fun removedMarkerIsRestoredBeforeWorkIsQueued() {
+        val persistence = MemoryPersistence()
+        persistence.write(BuiltInApps.CHROME.appId, PersistedItem(
+            BootstrapPhase.USER_REMOVED, 8, BootstrapSource.PREINSTALLED_PACKAGE, true, false))
+        var queued = 0
+        val executor = Executor { queued++ }
+        val store = CatalogStore()
+        val coordinator = BootstrapCoordinator(
+            store, FakeHost(), object : DshRuntimeProbe { override fun runtime() = DshRuntimeStatus(true) },
+            FakeChrome(), object : DownloadConfigurationProbe { override fun config(appId: AppId) = null },
+            FakeDownloader(temp.root), persistence, object : ArchiveInspector {
+                override fun inspect(file: File) = null
+            }, executor, filesDir,
+        )
+        coordinator.start()
+        assertEquals(BootstrapPhase.USER_REMOVED, store.state(BuiltInApps.CHROME.appId)?.phase)
+        assertEquals(8, store.state(BuiltInApps.CHROME.appId)?.attempt)
+        assertEquals(2, queued)
+    }
+
     private fun assertChromeFailed(store: CatalogStore, code: String): BootstrapError {
         val id = BuiltInApps.CHROME.appId
         val state = requireNotNull(store.state(id))
@@ -255,7 +547,11 @@ class BootstrapCoordinatorTest {
             val (store, coordinator) = fixture(persistence = persistence,
                 dshStatus = DshRuntimeStatus(false, code = "ABI_MISMATCH", message = "设备不支持 ABI", retryable = false))
             coordinator.start()
-            assertEquals(BootstrapError("ABI_MISMATCH", "设备不支持 ABI", false), store.state(BuiltInAppIds.DSH)?.error)
+            if (restoring) {
+                assertEquals(BootstrapPhase.READY, store.state(BuiltInApps.DSH.appId)?.phase)
+            } else {
+                assertEquals(BootstrapError("ABI_MISMATCH", "设备不支持 ABI", false), store.state(BuiltInApps.DSH.appId)?.error)
+            }
         }
     }
 
@@ -288,18 +584,43 @@ class BootstrapCoordinatorTest {
         var probes = 0
         val store = CatalogStore()
         val host = FakeHost()
-        val c = BootstrapCoordinator(store, host, object : DshRuntimeProbe { override fun runtime(): DshRuntimeStatus { probes++; return DshRuntimeStatus(true, "r1") } }, FakeChrome(manifest, chromeBytes), object : DownloadConfigurationProbe { override fun config(appId: AppId) = null }, FakeDownloader(temp.root), persistence, object : ArchiveInspector { override fun inspect(file: File) = chromeArchive() }, DirectExecutor())
+        val c = BootstrapCoordinator(store, host, object : DshRuntimeProbe { override fun runtime(): DshRuntimeStatus { probes++; return DshRuntimeStatus(true, "r1") } }, FakeChrome(manifest, chromeBytes), object : DownloadConfigurationProbe { override fun config(appId: AppId) = null }, FakeDownloader(temp.root), persistence, object : ArchiveInspector { override fun inspect(file: File) = chromeArchive() }, DirectExecutor(), filesDir)
         c.start()
         assertEquals(1, store.snapshot().entries.count { it.appId == BuiltInApps.DSH.appId })
-        assertEquals(1, probes)
+        assertEquals(0, probes)
         assertEquals(4, store.state(BuiltInApps.DSH.appId)?.attempt)
+        assertTrue(store.snapshot().entries.any { it.appId == BuiltInApps.DSH.appId })
     }
+    @Test fun failedRenameCopiesAndVerifiesBeforeReplacingTheTarget() {
+        val source = object : File(temp.root, "download.apk") {
+            override fun renameTo(dest: File): Boolean = false
+        }
+        source.writeBytes(fakeMarketApk)
+        val directory = temp.newFolder("target")
+        val target = File(directory, "stable.apk").apply { writeBytes(chromeBytes) }
+
+        try {
+            moveFile(source, target, "0".repeat(64))
+            fail("Expected a hash mismatch")
+        } catch (_: java.io.IOException) {
+            assertArrayEquals(chromeBytes, target.readBytes())
+            assertArrayEquals(fakeMarketApk, source.readBytes())
+            assertEquals(listOf(target), directory.listFiles()?.toList())
+        }
+
+        moveFile(source, target, marketConfig.sha256)
+        assertArrayEquals(fakeMarketApk, target.readBytes())
+        assertFalse(source.exists())
+        assertEquals(listOf(target), directory.listFiles()?.toList())
+    }
+
     @Test fun officialDownloadSurvivesRestartAndMissingFileRequiresRetry() {
         val id = BuiltInApps.QQ_DOWNLOADER.appId
         val directory = temp.newFolder("catalog")
         val persistence = FileBootstrapPersistence(directory)
         val downloader = FakeDownloader(temp.root)
-        fun newSession() = fixture(config = marketConfig, downloader = downloader, persistence = persistence)
+        val filesDir = temp.newFolder("market-stable")
+        fun newSession() = fixture(config = marketConfig, downloader = downloader, persistence = persistence, filesDir = filesDir)
 
         val (first, initial) = newSession()
         initial.start()
@@ -326,13 +647,19 @@ class BootstrapCoordinatorTest {
         assertTrue(third.state(id)?.error?.retryable == true)
         assertTrue(third.snapshot().entries.none { it.appId == id })
 
+        val (stillMissing, restartBeforeRetry) = newSession()
+        restartBeforeRetry.start()
+        assertEquals(1, downloader.calls)
+        assertEquals(BootstrapPhase.FAILED, stillMissing.state(id)?.phase)
+
         missing.retry(id)
         assertEquals(2, downloader.calls)
         assertEquals(BootstrapPhase.READY, third.state(id)?.phase)
         assertEquals(1, third.state(id)?.attempt)
+        assertEquals(marketApkPath(filesDir, record.versionCode!!).absolutePath, third.record(id)?.baseApkPath)
     }
 
-    @Test fun legacyDownloadWithoutAPathFailsWithoutStartingANewDownload() {
+    @Test fun legacyDownloadWithoutAPathDownloadsOnceAndIsReusedOnRestart() {
         val id = BuiltInApps.QQ_DOWNLOADER.appId
         val old = requireNotNull(BootstrapPersistenceCodec.decode("READY\n2\nOFFICIAL_DOWNLOAD\nfalse\ntrue"))
         val persistence = MemoryPersistence()
@@ -340,10 +667,15 @@ class BootstrapCoordinatorTest {
         val downloader = FakeDownloader(temp.root)
         val (store, coordinator) = fixture(config = marketConfig, downloader = downloader, persistence = persistence)
         coordinator.start()
-        assertEquals(0, downloader.calls)
-        assertEquals(BootstrapPhase.FAILED, store.state(id)?.phase)
+        assertEquals(1, downloader.calls)
+        assertEquals(BootstrapPhase.READY, store.state(id)?.phase)
         assertEquals(2, store.state(id)?.attempt)
-        assertTrue(store.state(id)?.error?.retryable == true)
+
+        val (restored, restart) = fixture(config = marketConfig, downloader = downloader, persistence = persistence)
+        restart.start()
+        assertEquals(1, downloader.calls)
+        assertEquals(BootstrapPhase.READY, restored.state(id)?.phase)
+        assertEquals(store.record(id), restored.record(id))
     }
 
     @Test fun rejectedDownloadIsDeleted() {

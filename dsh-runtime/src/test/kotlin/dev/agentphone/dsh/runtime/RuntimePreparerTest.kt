@@ -105,6 +105,12 @@ class RuntimePreparerTest {
         assertEquals(readsAfterFirst, reads)
         assertEquals("edited", seed.readText())
         assertEquals("seed", File(ready.generationDir, "seed/profile").readText())
+        assertTrue(preparer.isCurrent())
+        val restarted = this.preparer(archive = null)
+        assertTrue(restarted.isCurrent())
+        ready.entryFile.delete()
+        assertFalse(preparer.isCurrent())
+        assertFalse(restarted.isCurrent())
     }
 
     @Test fun assetAbiHashAndCaFailuresAreDistinct() {

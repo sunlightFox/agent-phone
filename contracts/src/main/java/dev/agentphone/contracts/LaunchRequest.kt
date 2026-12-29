@@ -13,11 +13,16 @@ enum class LaunchOrigin {
 data class LaunchRequest(val appId: AppId, val origin: LaunchOrigin)
 
 /** app 按原始 AppId 返回给调用方的路由结果。后端缺失必须返回 [Unsupported]。 */
+enum class LaunchPath { ENGINE_GUEST, LOCAL_RUNTIME, HOST_APP, SYSTEM_INSTALLER }
+
 sealed interface LaunchResult {
     val appId: AppId
 
-    /** app 后端已实际接收请求，窗口可交互性仍需另行确认。 */
-    data class Accepted(override val appId: AppId) : LaunchResult
+    /** 按 path 标记已开始的路径。ENGINE_GUEST 的窗口可交互性仍需另行确认。 */
+    data class Accepted(
+        override val appId: AppId,
+        val path: LaunchPath = LaunchPath.ENGINE_GUEST,
+    ) : LaunchResult
 
     /** app 报告目标尚未就绪，desktop 可据此区分装入中的应用。 */
     data class NotReady(override val appId: AppId, val reason: String) : LaunchResult

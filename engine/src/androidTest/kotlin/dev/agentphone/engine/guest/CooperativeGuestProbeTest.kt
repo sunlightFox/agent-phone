@@ -14,6 +14,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import dev.agentphone.contracts.AppId
 import dev.agentphone.engine.api.ApkArtifact
+import dev.agentphone.engine.api.DisplayLease
 import dev.agentphone.engine.api.ApkRole
 import dev.agentphone.engine.api.InstallErrorCode
 import dev.agentphone.engine.api.InstalledPackage
@@ -64,7 +65,7 @@ class CooperativeGuestProbeTest {
         val reader = ImageReader.newInstance(640, 960, PixelFormat.RGBA_8888, 2)
         val firstFrame = CountDownLatch(1)
         var display: android.hardware.display.VirtualDisplay? = null
-        val kernel = CooperativeGuestKernel(context, { ENTRY_CLASS }) { display?.display?.displayId }
+        val kernel = CooperativeGuestKernel(context, { ENTRY_CLASS })
         try {
             reader.setOnImageAvailableListener({ source -> source.acquireLatestImage()?.use { firstFrame.countDown() } }, Handler(consumerThread.looper))
             display = context.getSystemService(DisplayManager::class.java).createVirtualDisplay(
@@ -75,7 +76,7 @@ class CooperativeGuestProbeTest {
             val displayId = requireNotNull(display).display.displayId
             assertNotEquals(Display.DEFAULT_DISPLAY, displayId)
             assertTrue(kernel.register(installed) is dev.agentphone.engine.api.EngineResult.Completed)
-            assertTrue(kernel.open(installed, OpenMode.AGENT_OFFSCREEN) is OpenResult.Accepted)
+            assertTrue(kernel.open(installed, OpenMode.AGENT_OFFSCREEN, DisplayLease(appId, installed.generation, displayId, 1)) is OpenResult.Accepted)
             assertTrue("display produced no consumed frame", firstFrame.await(10, TimeUnit.SECONDS))
             val activity = awaitActivity(appId)
             instrumentation.runOnMainSync {

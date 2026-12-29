@@ -10,12 +10,12 @@ const val CONTRACT_VERSION = 1
 @JvmInline
 value class AppId(val value: String) {
     init {
-        require(ID_PATTERN.matches(value)) { "AppId must match [a-z0-9._-]+" }
+        require(ID_PATTERN.matches(value)) { "Invalid AppId" }
     }
 
     override fun toString(): String = value
 
     private companion object {
-        val ID_PATTERN = Regex("[a-z0-9._-]+")
+        val ID_PATTERN = Regex("""[a-z0-9._-]+|app\.[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+""")
     }
 }

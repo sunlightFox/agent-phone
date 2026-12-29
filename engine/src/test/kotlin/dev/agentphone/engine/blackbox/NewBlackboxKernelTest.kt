@@ -2,6 +2,7 @@ package dev.agentphone.engine.blackbox
 
 import dev.agentphone.contracts.AppId
 import dev.agentphone.engine.api.ApkArtifact
+import dev.agentphone.engine.api.DisplayLease
 import dev.agentphone.engine.api.ApkRole
 import dev.agentphone.engine.api.EngineCapabilities
 import dev.agentphone.engine.api.EngineResult
@@ -63,17 +64,17 @@ class NewBlackboxKernelTest {
     fun offscreenRequiresLeaseAndManualNeverGetsDisplay() {
         val bridge = FakeBridge(available = true)
         val packageInfo = installed()
-        val kernel = NewBlackboxKernel(bridge, displayIdProvider = { _, _ -> null })
+        val kernel = NewBlackboxKernel(bridge)
         assertEquals(EngineResult.Completed, kernel.register(packageInfo))
         val missing = kernel.open(packageInfo, OpenMode.AGENT_OFFSCREEN) as OpenResult.Failed
         assertEquals(InstallErrorCode.UNSUPPORTED_MODE, missing.code)
         assertTrue(bridge.launched.isEmpty())
 
-        val withLease = NewBlackboxKernel(bridge, displayIdProvider = { _, _ -> 9 })
+        val withLease = NewBlackboxKernel(bridge)
         assertEquals(EngineResult.Completed, withLease.register(packageInfo))
         assertTrue(withLease.open(packageInfo, OpenMode.MANUAL_FOREGROUND) is OpenResult.Accepted)
         assertEquals(null, bridge.launched.last().displayId)
-        assertTrue(withLease.open(packageInfo, OpenMode.AGENT_OFFSCREEN) is OpenResult.Accepted)
+        assertTrue(withLease.open(packageInfo, OpenMode.AGENT_OFFSCREEN, DisplayLease(packageInfo.appId, 1, 9, 3)) is OpenResult.Accepted)
         assertEquals(9, bridge.launched.last().displayId)
     }
 

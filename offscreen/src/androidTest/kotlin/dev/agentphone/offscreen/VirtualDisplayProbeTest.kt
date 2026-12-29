@@ -1,6 +1,6 @@
 package dev.agentphone.offscreen
 
-import android.app.ActivityOptions
+import dev.agentphone.contracts.AppId
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.PixelFormat
@@ -57,11 +57,9 @@ class VirtualDisplayProbeTest {
             assertNotNull("private VirtualDisplay was not created", display)
             val displayId = requireNotNull(display).display.displayId
             assertNotEquals(Display.DEFAULT_DISPLAY, displayId)
-            val intent = Intent(context, ProbeActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(
-                intent,
-                ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle(),
-            )
+            val lease = SessionLease(SessionId("instrumentation-probe"), 1)
+            val launcher = IntentGuestLauncher(context) { Intent(context, ProbeActivity::class.java) }
+            assertTrue(launcher.launch(AppId("instrumentation-probe"), lease, displayId).isSuccess)
             assertTrue("display output did not produce a frame", frame.await(10, TimeUnit.SECONDS))
             repeat(100) {
                 if (ProbeActivity.instance == null) Thread.sleep(50)
@@ -69,7 +67,6 @@ class VirtualDisplayProbeTest {
             activity = requireNotNull(ProbeActivity.instance) { "probe Activity did not launch" }
             assertEquals(displayId, activity.window.decorView.display?.displayId)
 
-            val lease = SessionLease(SessionId("instrumentation-probe"), 1)
             val bridge = GuestViewBridge(activity, { lease }, { it == lease }, "probe-window")
             val before = requireNotNull(bridge.inspect(InspectRequest(lease), 3_000).value)
             assertTrue("view tree was empty or incomplete", before.nodes.size >= 4)

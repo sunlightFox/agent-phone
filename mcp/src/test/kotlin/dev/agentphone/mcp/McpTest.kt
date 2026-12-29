@@ -57,8 +57,10 @@ class McpTest {
    val body = """{"jsonrpc":"2.0","id":4,"method":"tools/call","params":$params}"""
    return JsonCodec.parse(p.handle(HttpRequest("POST", "/mcp", headers, body)).body) as Map<*, *>
   }
-  val error = call("""{"name":"write"}""")["error"] as Map<*, *>
+  val error = call("""{"name":"write","operationId":42}""")["error"] as Map<*, *>
   assertEquals(-32602L, error["code"])
+  val generated = call("""{"name":"write"}""")["result"] as Map<*, *>
+  assertEquals("TIMEOUT", (generated["structuredContent"] as Map<*, *>)["code"])
   val result = call("""{"name":"write","operationId":"op1"}""")["result"] as Map<*, *>
   assertEquals(true, result["isError"])
   assertEquals("TIMEOUT", (result["structuredContent"] as Map<*, *>)["code"])

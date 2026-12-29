@@ -1,6 +1,7 @@
 package dev.agentphone.engine
 
 import dev.agentphone.contracts.AppId
+import dev.agentphone.engine.api.DisplayLease
 import dev.agentphone.engine.api.EngineCapabilities
 import dev.agentphone.engine.api.EngineResult
 import dev.agentphone.engine.api.InstallErrorCode
@@ -28,7 +29,7 @@ interface UpstreamKernel {
      */
     fun register(installed: InstalledPackage): EngineResult
 
-    fun open(installed: InstalledPackage, mode: OpenMode): OpenResult
+    fun open(installed: InstalledPackage, mode: OpenMode, displayLease: DisplayLease? = null): OpenResult
     fun close(appId: AppId): EngineResult
 
     /** Stop all processes for the instance before allowing its files and data to be removed. */
@@ -45,7 +46,7 @@ object UnavailableKernel : UpstreamKernel {
     )
 
     override fun register(installed: InstalledPackage): EngineResult = unavailable()
-    override fun open(installed: InstalledPackage, mode: OpenMode): OpenResult = openFailure(installed.appId)
+    override fun open(installed: InstalledPackage, mode: OpenMode, displayLease: DisplayLease?): OpenResult = openFailure(installed.appId)
     override fun close(appId: AppId): EngineResult = unavailable()
     override fun revoke(appId: AppId): EngineResult = unavailable()
 

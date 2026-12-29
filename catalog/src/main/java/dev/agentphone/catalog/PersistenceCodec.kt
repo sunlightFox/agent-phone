@@ -7,6 +7,12 @@ import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.Base64
 
+data class ApkStamp(val size: Long, val modified: Long) {
+    companion object {
+        fun read(file: File) = ApkStamp(file.length(), file.lastModified())
+    }
+}
+
 data class PersistedItem(
     val phase: BootstrapPhase,
     val attempt: Int,
@@ -21,18 +27,31 @@ data class PersistedItem(
     val baseApkPath: String? = null,
     val splitApkPaths: List<String> = emptyList(),
     val licenseNote: String? = null,
+    val baseApkBytes: Long? = null,
+    val verifiedSha256: String? = null,
+    val appId: AppId? = null,
+    val sortOrder: Int? = null,
+    val apkSha256: String? = null,
+    val apkStamp: ApkStamp? = null,
+    val binding: EngineBinding? = null,
 ) {
     fun restore(base: CatalogRecord) = base.copy(
         source = source,
         displayName = displayName ?: base.displayName,
+        sortOrder = sortOrder ?: base.sortOrder,
         packageName = packageName ?: base.packageName,
         versionName = versionName,
         versionCode = versionCode,
         signerSha256 = signerSha256,
-        baseApkPath = baseApkPath,
+        baseApkPath = baseApkPath?.takeIf { it.startsWith("/") },
         splitApkPaths = splitApkPaths,
         licenseNote = licenseNote,
         ready = ready,
+        baseApkBytes = baseApkBytes,
+        verifiedSha256 = verifiedSha256,
+        apkSha256 = apkSha256,
+        apkStamp = apkStamp,
+        binding = binding,
     )
 
     companion object {
@@ -46,11 +65,21 @@ data class PersistedItem(
             baseApkPath = record.baseApkPath,
             splitApkPaths = record.splitApkPaths,
             licenseNote = record.licenseNote,
+            baseApkBytes = record.baseApkBytes,
+            verifiedSha256 = record.verifiedSha256,
+            appId = record.appId,
+            sortOrder = record.sortOrder,
+            apkSha256 = record.apkSha256,
+            apkStamp = record.apkStamp,
+            binding = record.binding,
         )
     }
 }
 
-/** Keep the five original lines. Base64 protects line and list separators, including in paths. */
+/** The first 13 lines retain the legacy layout. Line 14 holds identity and engine metadata.
+ * Optional lines 15 and 16 hold the byte count and verification receipt from bootstrap.
+ * Base64 protects line and list separators, including in paths.
+ */
 object BootstrapPersistenceCodec {
     private fun field(value: String?): String =
         if (value == null) "-" else "+" + Base64.getEncoder().encodeToString(value.toByteArray())
@@ -62,25 +91,44 @@ object BootstrapPersistenceCodec {
     }
 
     fun encode(item: PersistedItem): String = with(item) {
-        listOf(
-            phase.name, attempt.toString(), source.name, userRemoved.toString(), ready.toString(),
-            field(displayName), field(packageName), field(versionName), versionCode?.toString() ?: "-",
-            field(signerSha256), field(baseApkPath), splitApkPaths.joinToString(",") { field(it) },
-            field(licenseNote),
-        ).joinToString("\n")
+        buildList {
+            addAll(listOf(
+                phase.name, attempt.toString(), source.name, userRemoved.toString(), ready.toString(),
+                field(displayName), field(packageName), field(versionName), versionCode?.toString() ?: "-",
+                field(signerSha256), field(baseApkPath), splitApkPaths.joinToString(",") { field(it) },
+                field(licenseNote),
+            ))
+            val extra = mutableListOf(field(appId?.value), sortOrder?.toString() ?: "-", field(apkSha256))
+            apkStamp?.let { extra += listOf(it.size.toString(), it.modified.toString()) }
+            binding?.let {
+                extra += listOf(field(it.dataSpaceId), it.generation.toString(), field(it.basePath),
+                    field(it.abi), it.installedAtEpochMs.toString())
+            }
+            add(extra.joinToString(","))
+            if (baseApkBytes != null || verifiedSha256 != null) {
+                add(baseApkBytes?.toString() ?: "-")
+                add(field(verifiedSha256))
+            }
+        }.joinToString("\n")
     }
 
     fun decode(text: String): PersistedItem? {
         return try {
             val p = text.trim().lines()
-            if (p.size != 5 && p.size != 13) return null
+            if (p.size !in setOf(5, 13, 14, 15, 16)) return null
             val header = PersistedItem(
                 BootstrapPhase.valueOf(p[0]), p[1].toInt(), BootstrapSource.valueOf(p[2]),
                 p[3].toBooleanStrict(), p[4].toBooleanStrict(),
             )
             if (header.attempt < 0) return null
             if (p.size == 5) return header
-            header.copy(
+            val hasExtra = p.size == 14 || p.size == 16
+            val receipt = when (p.size) {
+                15 -> 13
+                16 -> 14
+                else -> p.size
+            }
+            val item = header.copy(
                 displayName = parseField(p[5]),
                 packageName = parseField(p[6]),
                 versionName = parseField(p[7]),
@@ -90,8 +138,31 @@ object BootstrapPersistenceCodec {
                 splitApkPaths = if (p[11].isEmpty()) emptyList() else
                     p[11].split(',').map { requireNotNull(parseField(it)) },
                 licenseNote = parseField(p[12]),
+                baseApkBytes = p.getOrNull(receipt)?.takeUnless { it == "-" }?.toLong(),
+                verifiedSha256 = p.getOrNull(receipt + 1)?.let(::parseField),
             )
+            if (hasExtra) decodeExtra(item, p[13]) else item
         } catch (_: IllegalArgumentException) { null }
+    }
+
+    private fun decodeExtra(item: PersistedItem, line: String): PersistedItem? {
+        val extra = line.split(',')
+        if (extra.size !in setOf(1, 3, 5, 8, 10)) return null
+        val hasStamp = extra.size == 5 || extra.size == 10
+        val stamp = if (hasStamp) ApkStamp(extra[3].toLong(), extra[4].toLong()) else null
+        val binding = if (extra.size >= 8) {
+            val start = if (hasStamp) 5 else 3
+            EngineBinding(requireNotNull(parseField(extra[start])), extra[start + 1].toLong(),
+                requireNotNull(parseField(extra[start + 2])), parseField(extra[start + 3]),
+                extra[start + 4].toLong())
+        } else null
+        return item.copy(
+            appId = parseField(extra[0])?.let(::AppId),
+            sortOrder = extra.getOrNull(1)?.takeUnless { it == "-" }?.toInt(),
+            apkSha256 = extra.getOrNull(2)?.let(::parseField),
+            apkStamp = stamp,
+            binding = binding,
+        )
     }
 }
 

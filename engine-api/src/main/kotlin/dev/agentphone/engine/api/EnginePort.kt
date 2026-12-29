@@ -14,9 +14,16 @@ data class EngineCapabilities(
 
 enum class OpenMode { MANUAL_FOREGROUND, AGENT_OFFSCREEN }
 
+data class DisplayLease(val appId: AppId, val generation: Long, val displayId: Int, val leaseEpoch: Long) {
+    init {
+        require(displayId > 0) { "A private display is required" }
+        require(generation > 0 && leaseEpoch > 0) { "Invalid display lease generation or epoch" }
+    }
+}
+
 sealed interface OpenResult {
     /** The kernel accepted a guest launch. Window readiness is confirmed separately. */
-    data class Accepted(val appId: AppId, val generation: Long) : OpenResult
+    data class Accepted(val appId: AppId, val generation: Long, val displayId: Int? = null) : OpenResult
 
     /** Terminal for this request. Callers must never launch the matching host package as a fallback. */
     data class Failed(val appId: AppId, val code: InstallErrorCode, val message: String) : OpenResult
@@ -38,7 +45,7 @@ interface EnginePort {
     fun register(installed: InstalledPackage): InstallResult
 
     /** Opens only the registered guest instance in [mode]. Never fall back to the host app or another mode. */
-    fun open(appId: AppId, mode: OpenMode = OpenMode.MANUAL_FOREGROUND): OpenResult
+    fun open(appId: AppId, mode: OpenMode = OpenMode.MANUAL_FOREGROUND, displayLease: DisplayLease? = null): OpenResult
     fun close(appId: AppId): EngineResult
     fun revoke(appId: AppId): EngineResult
     fun status(appId: AppId): EngineStatus

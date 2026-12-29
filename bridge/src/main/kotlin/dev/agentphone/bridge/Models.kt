@@ -1,7 +1,6 @@
 package dev.agentphone.bridge
 
 import dev.agentphone.contracts.AppId
-import java.util.Collections
 import java.util.UUID
 
 data class SessionId(val value: String) {
@@ -96,7 +95,11 @@ data class UiActionRequest(
     init { require(operationId.isNotBlank() && timeoutMillis > 0 && treeRevision >= 0) }
 }
 
-enum class ErrorCode { USER_ACTIVE, STALE_TREE, AMBIGUOUS_NODE, UNSUPPORTED_SEMANTICS, NEEDS_USER, DISPLAY_REJECTED, SESSION_EXPIRED, UNKNOWN_OUTCOME, TIMEOUT, NOT_READY }
+enum class ErrorCode {
+    USER_ACTIVE, STALE_TREE, AMBIGUOUS_NODE, UNSUPPORTED_SEMANTICS, NEEDS_USER,
+    DISPLAY_REJECTED, SESSION_EXPIRED, UNKNOWN_OUTCOME, TIMEOUT, NOT_READY,
+    ENGINE_UNAVAILABLE, NOT_INSTALLED,
+}
 sealed interface ActionResult {
     data class Verified(val evidence: String, val revision: Long) : ActionResult
     data class DispatchedUnverified(val detail: String) : ActionResult
@@ -104,8 +107,14 @@ sealed interface ActionResult {
     data class UnknownOutcome(val detail: String) : ActionResult
 }
 
-data class PortResult<out T>(val value: T? = null, val code: ErrorCode? = null, val message: String? = null) {
-    val isSuccess get() = code == null && value != null
+data class PortResult<out T>(
+    val value: T? = null,
+    val code: ErrorCode? = null,
+    val message: String? = null,
+    // Preserve engine-specific errors without coupling this JVM module to engine-api.
+    val sourceCode: String? = null,
+) {
+    val isSuccess get() = code == null && sourceCode == null && value != null
 }
 data class OpenSessionRequest(val appId: AppId, val timeoutMillis: Long) { init { require(timeoutMillis > 0) } }
 data class SessionInfo(val lease: SessionLease, val appId: AppId, val state: SessionState, val windowId: String?, val displayId: Int?)
@@ -131,7 +140,58 @@ interface GuestBridge {
 interface AppCatalogPort {
     fun listApps(timeoutMillis: Long): PortResult<List<AppId>>
 }
+
+data class ContainerApp(
+    val appId: AppId,
+    val displayName: String,
+    val packageName: String?,
+    val ready: Boolean,
+    val source: String,
+    val versionName: String?,
+    val versionCode: Long?,
+    val state: String?,
+    val isSelf: Boolean = false,
+    val errorCode: String? = null,
+    val errorMessage: String? = null,
+)
+
+enum class InstallSource { AUTO, HOST_REFERENCE, YINGYONGBAO, CHROME, APK_PATH }
+enum class InstallStatus { INSTALLED, IN_PROGRESS, NEEDS_UI_ACTION, FAILED }
+data class AppInstallRequest(
+    val packageName: String?,
+    val appName: String?,
+    val source: InstallSource,
+    val apkPaths: List<String>,
+    val timeoutMillis: Long,
+)
+data class InstallOutcome(
+    val installId: String,
+    val status: InstallStatus,
+    val appId: AppId? = null,
+    val code: String? = null,
+    val message: String,
+    val nextSteps: List<String> = emptyList(),
+    val session: SessionInfo? = null,
+    val targetAppId: AppId? = null,
+)
+data class AppMutationResult(val appId: AppId, val status: String, val message: String)
+
+/** App management remains available when the guest kernel is unavailable so errors stay visible. */
+interface AppManagerPort : AppCatalogPort {
+    override fun listApps(timeoutMillis: Long): PortResult<List<AppId>> {
+        val result = list(timeoutMillis)
+        return PortResult(result.value?.filter { it.ready && !it.isSelf }?.map { it.appId },
+            result.code, result.message, result.sourceCode)
+    }
+    fun list(timeoutMillis: Long): PortResult<List<ContainerApp>>
+    fun open(appId: AppId?, packageName: String?, timeoutMillis: Long): PortResult<SessionInfo>
+    fun install(request: AppInstallRequest): InstallOutcome
+    fun installStatus(installId: String, timeoutMillis: Long): PortResult<InstallOutcome>
+    fun uninstall(appId: AppId, timeoutMillis: Long): PortResult<AppMutationResult>
+    fun stop(appId: AppId, timeoutMillis: Long): PortResult<AppMutationResult>
+}
+
 interface BrowserPort {
-    fun open(lease: SessionLease, timeoutMillis: Long): PortResult<SessionInfo>
+    fun open(timeoutMillis: Long): PortResult<SessionInfo>
     fun navigate(lease: SessionLease, url: String, timeoutMillis: Long): PortResult<String>
 }

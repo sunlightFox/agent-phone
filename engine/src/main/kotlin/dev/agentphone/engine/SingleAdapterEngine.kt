@@ -6,6 +6,7 @@ import android.os.Process
 import android.util.Log
 import dev.agentphone.contracts.AppId
 import dev.agentphone.engine.api.ApkMetadata
+import dev.agentphone.engine.api.DisplayLease
 import dev.agentphone.engine.api.EnginePort
 import dev.agentphone.engine.api.EngineResult
 import dev.agentphone.engine.api.EngineStatus
@@ -40,15 +41,22 @@ class SingleAdapterEngine(
 
     override fun capabilities() = kernel.capabilities()
 
-    fun install(request: InstallRequest, requiredSplitNames: Set<String> = emptySet()): InstallResult =
+    fun install(
+        request: InstallRequest, requiredSplitNames: Set<String> = emptySet(),
+        restoredDataSpaceId: String? = null, minimumGeneration: Long = 1,
+        verifyCandidate: (InstalledPackage) -> InstallResult.Rejected? = { null },
+    ): InstallResult =
         withApp(request.appId) {
             val entry = registry.lookup(request.appId)
             if (entry?.state == RegistryState.REVOKING) {
                 return@withApp InstallResult.Rejected(InstallErrorCode.REVOKE_IN_PROGRESS, "Finish revoking this instance first")
             }
             val previous = entry?.installed
-            val dataSpaceId = previous?.dataSpaceId ?: UUID.randomUUID().toString()
-            val generation = registry.nextGeneration(request.appId)
+            val dataSpaceId = previous?.dataSpaceId ?: restoredDataSpaceId ?: UUID.randomUUID().toString()
+            // InstalledRegistry is intentionally in-memory. After a process restart, continue
+            // above any published imported generation instead of colliding with packages/<app>/1.
+            val diskGeneration = if (request is InstallRequest.ImportedFiles) highestPublishedGeneration(request.appId) else 0L
+            val generation = registry.nextGeneration(request.appId, maxOf(diskGeneration, minimumGeneration - 1))
             val input = when (request) {
                 is InstallRequest.HostReference -> host.read(request, generation, dataSpaceId, requiredSplitNames)
                 is InstallRequest.ImportedFiles -> importer.importFiles(
@@ -58,7 +66,7 @@ class SingleAdapterEngine(
             if (input !is InstallResult.Installed) return@withApp input
 
             val candidate = input.installedPackage
-            val result = registerCandidate(candidate, verifyHostSource = false)
+            val result = verifyCandidate(candidate) ?: registerCandidate(candidate, verifyHostSource = false)
             if (result is InstallResult.Rejected && candidate.source == PackageSource.IMPORTED_FILES) {
                 val cleanup = filesOperation { importer.discard(candidate) }
                 if (cleanup != null) {
@@ -115,29 +123,8 @@ class SingleAdapterEngine(
         return result
     }
 
-    override fun open(appId: AppId, mode: OpenMode): OpenResult = withApp(appId) {
-        if (kernel === UnavailableKernel) return@withApp UnavailableKernel.openFailure(appId)
-
-        val entry = registry.lookup(appId)
-            ?: return@withApp OpenResult.Failed(appId, InstallErrorCode.NOT_REGISTERED, "App instance is not registered")
-        when (entry.state) {
-            RegistryState.REVOKING ->
-                return@withApp OpenResult.Failed(appId, InstallErrorCode.REVOKE_IN_PROGRESS, "App instance is being revoked")
-            RegistryState.UNAVAILABLE ->
-                return@withApp OpenResult.Failed(appId, InstallErrorCode.SOURCE_UNAVAILABLE, "Register a revalidated host package")
-            RegistryState.AVAILABLE -> Unit
-        }
-        if (mode == OpenMode.AGENT_OFFSCREEN && !capabilities().supportsOffscreen) {
-            return@withApp OpenResult.Failed(appId, InstallErrorCode.UNSUPPORTED_MODE, "Offscreen open is unsupported")
-        }
-        val installed = entry.installed
-        if (installed.source == PackageSource.HOST_REFERENCE) {
-            host.checkCurrent(installed)?.let {
-                registry.markHostUnavailable(appId, installed.generation)
-                return@withApp OpenResult.Failed(appId, it.code, it.message)
-            }
-        }
-        kernel.open(installed, mode)
+    override fun open(appId: AppId, mode: OpenMode, displayLease: DisplayLease?): OpenResult = withApp(appId) {
+        openRegistered(appId, mode, displayLease, registry, kernel, host::checkCurrent)
     }
 
     override fun close(appId: AppId): EngineResult = withApp(appId) {
@@ -171,6 +158,13 @@ class SingleAdapterEngine(
     override fun status(appId: AppId): EngineStatus =
         registry.lookup(appId)?.let { EngineStatus.Registered(it) } ?: EngineStatus.NotRegistered
 
+    private fun highestPublishedGeneration(appId: AppId): Long {
+        val directory = File(appContext.filesDir, "packages/" + appId.value)
+        return directory.listFiles().orEmpty().mapNotNull { child ->
+            child.name.toLongOrNull()?.takeIf { child.isDirectory }
+        }.maxOrNull() ?: 0L
+    }
+
     private fun <T> withApp(appId: AppId, operation: () -> T): T =
         synchronized(appLocks.computeIfAbsent(appId) { Any() }, operation)
 
@@ -198,4 +192,46 @@ class SingleAdapterEngine(
             return Build.SUPPORTED_64_BIT_ABIS.filter { it == abi }
         }
     }
+}
+
+internal fun acceptsLease(appId: AppId, generation: Long?, mode: OpenMode, lease: DisplayLease?) =
+    when (mode) {
+        OpenMode.AGENT_OFFSCREEN -> lease != null && lease.appId == appId &&
+            lease.generation == generation && lease.displayId > 0 && lease.leaseEpoch > 0
+        OpenMode.MANUAL_FOREGROUND -> lease == null
+    }
+
+// Invoked under the engine's per-app lock. No kernel call, including capabilities, precedes the lease check.
+internal fun openRegistered(
+    appId: AppId, mode: OpenMode, displayLease: DisplayLease?, registry: InstalledRegistry,
+    kernel: UpstreamKernel, checkHost: (InstalledPackage) -> InstallResult.Rejected?,
+): OpenResult {
+    val entry = registry.lookup(appId)
+    fun fail(code: InstallErrorCode, message: String) = OpenResult.Failed(appId, code, message)
+    if (!acceptsLease(appId, entry?.installed?.generation, mode, displayLease)) {
+        return fail(InstallErrorCode.UNSUPPORTED_MODE, "Missing, stale or unexpected display lease")
+    }
+    if (kernel === UnavailableKernel) return UnavailableKernel.openFailure(appId)
+    if (entry == null) return fail(InstallErrorCode.NOT_REGISTERED, "App instance is not registered")
+    when (entry.state) {
+        RegistryState.REVOKING -> return fail(InstallErrorCode.REVOKE_IN_PROGRESS, "App instance is being revoked")
+        RegistryState.UNAVAILABLE -> return fail(InstallErrorCode.SOURCE_UNAVAILABLE, "Register a revalidated host package")
+        RegistryState.AVAILABLE -> Unit
+    }
+    if (mode == OpenMode.AGENT_OFFSCREEN && !kernel.capabilities().supportsOffscreen) {
+        return fail(InstallErrorCode.UNSUPPORTED_MODE, "Offscreen open is unsupported")
+    }
+    val installed = entry.installed
+    if (installed.source == PackageSource.HOST_REFERENCE) {
+        checkHost(installed)?.let {
+            registry.markHostUnavailable(appId, installed.generation)
+            return fail(it.code, it.message)
+        }
+    }
+    val result = kernel.open(installed, mode, displayLease)
+    if (result !is OpenResult.Accepted) return result
+    if (result.appId != appId || result.generation != installed.generation ||
+        (result.displayId != null && result.displayId != displayLease?.displayId)
+    ) return fail(InstallErrorCode.UNSUPPORTED_MODE, "Unexpected guest launch identity or display")
+    return result.copy(displayId = displayLease?.displayId)
 }

@@ -42,6 +42,7 @@ data class BootstrapState(
     val error: BootstrapError? = null,
     val attempt: Int = 0,
     val source: BootstrapSource = BootstrapSource.HOST_REFERENCE,
+    val displayName: String? = null,
 ) {
     init {
         require(totalBytes == null || totalBytes > 0) { "totalBytes must be positive" }

@@ -18,7 +18,8 @@ class InstalledRegistry {
     fun snapshot(): Map<AppId, RegistryEntry> = Collections.unmodifiableMap(entries.toMap())
 
     @Synchronized
-    fun nextGeneration(appId: AppId): Long = Math.addExact(lastGeneration[appId] ?: 0, 1)
+    fun nextGeneration(appId: AppId, minimumGeneration: Long = 0): Long =
+        Math.addExact(maxOf(lastGeneration[appId] ?: 0, minimumGeneration), 1)
 
     @Synchronized
     fun checkRegistration(candidate: InstalledPackage): InstallResult.Rejected? {

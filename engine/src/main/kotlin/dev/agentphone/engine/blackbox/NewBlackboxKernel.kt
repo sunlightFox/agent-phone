@@ -3,6 +3,8 @@ package dev.agentphone.engine.blackbox
 import dev.agentphone.contracts.AppId
 import dev.agentphone.engine.UnavailableKernel
 import dev.agentphone.engine.UpstreamKernel
+import dev.agentphone.engine.acceptsLease
+import dev.agentphone.engine.api.DisplayLease
 import dev.agentphone.engine.api.EngineCapabilities
 import dev.agentphone.engine.api.EngineResult
 import dev.agentphone.engine.api.InstallErrorCode
@@ -16,8 +18,6 @@ import dev.agentphone.engine.api.PackageSource
 class NewBlackboxKernel(
     private val bridge: BlackBoxBridge,
     private val slots: ProxySlotPlan = ProxySlotPlan(),
-    // S3 must return only a live lease for this instance and generation.
-    private val displayIdProvider: (AppId, Long) -> Int? = { _, _ -> null },
 ) : UpstreamKernel {
     private val registry = InstalledRegistry()
 
@@ -49,7 +49,10 @@ class NewBlackboxKernel(
         return result
     }
 
-    override fun open(installed: InstalledPackage, mode: OpenMode): OpenResult {
+    override fun open(installed: InstalledPackage, mode: OpenMode, displayLease: DisplayLease?): OpenResult {
+        if (!acceptsLease(installed.appId, installed.generation, mode, displayLease)) {
+            return OpenResult.Failed(installed.appId, InstallErrorCode.UNSUPPORTED_MODE, "Invalid display lease")
+        }
         val appId = installed.appId
         if (!bridgeAvailable()) return UnavailableKernel.openFailure(appId)
         val current = registry.lookup(appId)?.installed
@@ -60,17 +63,10 @@ class NewBlackboxKernel(
             return OpenResult.Failed(appId, InstallErrorCode.STALE_GENERATION, "Guest registration changed")
         }
 
-        val displayId = when (mode) {
-            OpenMode.MANUAL_FOREGROUND -> null
-            OpenMode.AGENT_OFFSCREEN -> {
-                if (!capabilities().supportsOffscreen) {
-                    return OpenResult.Failed(appId, InstallErrorCode.UNSUPPORTED_MODE, "Offscreen launch is unsupported")
-                }
-                runCatching { displayIdProvider(appId, current.generation) }.getOrNull()?.takeIf { it > 0 }
-                    ?: return OpenResult.Failed(appId, InstallErrorCode.UNSUPPORTED_MODE, "Missing private display lease")
-            }
+        if (mode == OpenMode.AGENT_OFFSCREEN && !capabilities().supportsOffscreen) {
+            return OpenResult.Failed(appId, InstallErrorCode.UNSUPPORTED_MODE, "Offscreen launch is unsupported")
         }
-
+        val displayId = displayLease?.displayId
         val previous = slots.find(appId)
         val slot = slots.allocate(appId, current.generation)
             ?: return OpenResult.Failed(appId, InstallErrorCode.ENGINE_UNAVAILABLE, "No available guest process slot")
@@ -80,11 +76,12 @@ class NewBlackboxKernel(
                 return OpenResult.Failed(appId, InstallErrorCode.ENGINE_UNAVAILABLE, "Bridge launch failed")
             }
         if (result !is OpenResult.Accepted && previous == null) slots.release(slot)
-        if (result is OpenResult.Accepted && (result.appId != appId || result.generation != current.generation)) {
+        if (result is OpenResult.Accepted && (result.appId != appId || result.generation != current.generation ||
+                (result.displayId != null && result.displayId != displayId))) {
             if (previous == null) slots.release(slot)
             return OpenResult.Failed(appId, InstallErrorCode.STALE_GENERATION, "Unexpected launch identity")
         }
-        return result
+        return if (result is OpenResult.Accepted) result.copy(displayId = displayId) else result
     }
 
     override fun close(appId: AppId): EngineResult = stop(appId, revoke = false)

@@ -47,4 +47,13 @@ class DesktopAppearanceTest {
             assertThrows(IllegalArgumentException::class.java) { DesktopAppearance(fontScale = scale) }
         }
     }
+
+    @Test
+    fun iconSourcePreservesPackageAndArchivePath() {
+        val archive = IconSource.forRecord(BootstrapSource.PREINSTALLED_PACKAGE, "com.android.chrome", "/files/chrome.apk", IconSource.Placeholder)
+        assertEquals(IconSource.PackageIcon("com.android.chrome", "/files/chrome.apk"), archive)
+        assertEquals(IconSource.PackageIcon("com.android.chrome", "/host/base.apk"), IconSource.forRecord(BootstrapSource.HOST_REFERENCE, "com.android.chrome", "/host/base.apk", IconSource.Placeholder))
+        assertEquals(IconSource.PackageIcon("com.android.chrome"), IconSource.forRecord(BootstrapSource.PREINSTALLED_PACKAGE, "com.android.chrome", "assets://chrome.apk", IconSource.Placeholder))
+        assertEquals(IconSource.BuiltIn("dsh"), IconSource.forRecord(BootstrapSource.LOCAL_RUNTIME, null, null, IconSource.BuiltIn("dsh")))
+    }
 }

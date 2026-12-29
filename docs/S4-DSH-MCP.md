@@ -66,3 +66,65 @@ Muse 构建 APK 后覆盖安装到小米 14，检查原有配置与 workspace �
 HTTP 按 `Content-Length` 读满字节后解码 UTF-8，状态行使用对应原因短语，拒绝含 CR 或
 LF 的请求头值和响应头值。JSON 限制深度与字节数，拒绝尾随垃圾和重复键（含首值为
 null）。MCP token 无公开读取接口，不写日志或错误消息。
+
+## 容器 MCP 工具
+
+生产 `AndroidDshSessions` 给 `ToolRegistry.builtIns` 传齐目录、应用管理、会话、控件桥和浏览器端口，并注册 `probe_collect`。自检仍走 `VerifiedLoopbackMcp.verifyTools()` 的真实回环握手，预期返回 **18**。工具列表说明可请求的操作。能否执行由调用时的目录、引擎和真实窗口决定。自检结束会释放握手会话，dsh 客户端另行初始化。
+
+`tools/call` 的 `result.structuredContent` 和 `result.content[0].text` 中的 JSON 内容相同。执行错误带 `isError=true` 和 `code`，包括带阻碍码的 `needs_ui_action`。拿到安装结果即保存 `installId`。参数无效仍返回 JSON-RPC `-32602`。写请求可在 params 或 arguments 传非空 `operationId`，两处同时提供时必须一致。缺省时服务端按请求生成 UUID。相同工具和显式 ID 在本轮分发器最近 512 条写结果内复用第一次结果，包括未知结果。新动作须换 ID，RPC id 不能代替操作 ID。自动生成的 ID 不提供跨请求去重。已返回的 `in_progress` 要用状态工具续查。
+
+下表中“租约”指 `sessionId, epoch`，“动作引用”指租约加 `windowId, treeRevision, handle`。除 `apps_list` 外均接受可选 `timeoutMillis`，默认 10000 毫秒，限制在 100–60000 毫秒。表中列常见错误，实际引擎错误码原样保留。等待写结果超时且无法断定是否已执行时返回 `UNKNOWN_OUTCOME`，不要重放。
+
+| 工具 | 输入 | 主要输出 | 常见错误码 | 副作用 |
+| --- | --- | --- | --- | --- |
+| `apps_list` | 无 | `apps[]` 含未就绪项和标记自身的 dsh | 目录读取异常时 `UNKNOWN_OUTCOME` | 只读 |
+| `app_install` | `packageName?`、`appName?`、`source?`、`apkPaths?` | 安装结果和 `installId` | `HOST_PACKAGE_NOT_FOUND`、`INVALID_PACKAGE`、`SOURCE_UNAVAILABLE`、`SIGNING_MISMATCH`、`ENGINE_UNAVAILABLE` | 引用或导入并发布目录，下载分支尝试离屏打开来源 |
+| `app_install_status` | `installId` | 同一请求的最新安装结果 | 未知 ID 为 `NOT_READY`，保留原装入错误 | 只读 |
+| `app_uninstall` | `appId` | `uninstalled`，回读目录已移除 | `NEEDS_USER`、`NOT_INSTALLED`、`IO_FAILURE` | 关闭会话，撤销容器实例及数据，内置项记录用户删除 |
+| `app_stop` | `appId` | `stopped` 或 `already_stopped` 及说明 | `NOT_INSTALLED`、`ENGINE_UNAVAILABLE`、`UNKNOWN_OUTCOME` | 关闭离屏会话和引擎实例，保留登记 |
+| `app_open` | `appId` 或 `packageName` 二选一 | READY 的 `session` | `NOT_INSTALLED`、`NOT_READY`、`USER_ACTIVE`、`ENGINE_UNAVAILABLE`、`DISPLAY_REJECTED`、`TIMEOUT` | 按需登记，只离屏启动 |
+| `session_status` | 租约 | `session` | `SESSION_EXPIRED` | 只读 |
+| `session_close` | 租约 | `closed=true`、CLOSED 的 `session` | `SESSION_EXPIRED`、`UNKNOWN_OUTCOME` | 撤销租约、关闭目标窗口、释放显示，回读状态 |
+| `ui_snapshot` | 租约、`windowId?`、`cursor?`、`maxNodes?` | `snapshot` | `ENGINE_UNAVAILABLE`、`SESSION_EXPIRED`、`STALE_TREE` | 只读语义树 |
+| `ui_inspect` | 同 `ui_snapshot` | 同 `ui_snapshot`，兼容旧名 | 同 `ui_snapshot` | 只读 |
+| `ui_wait` | 租约，`text`、`resourceId`、`role` 至少一项 | `matched=true` 和命中页 `snapshot` | `TIMEOUT`、`AMBIGUOUS_NODE`、`ENGINE_UNAVAILABLE` | 只读，条件同时精确匹配 |
+| `ui_click` | 动作引用 | 动作结果 | `STALE_TREE`、`UNSUPPORTED_SEMANTICS` | 点击目标控件 |
+| `ui_scroll` | 动作引用、`direction?` 为 forward 或 backward，兼容旧 `forward` 布尔量 | 动作结果 | `STALE_TREE`、`UNSUPPORTED_SEMANTICS` | 语义滚动，默认向前 |
+| `ui_input` | 动作引用、`text` | 动作结果，密码不回显 | `STALE_TREE`、`UNSUPPORTED_SEMANTICS` | 设置目标文本 |
+| `ui_back` | 动作引用，handle 可省 | 动作结果 | `STALE_TREE`、`SESSION_EXPIRED` | 仅在目标窗口派发返回 |
+| `browser_open` | 无必填参数 | Chrome 离屏 `session` | `NOT_READY`、`SOURCE_UNAVAILABLE`、`ENGINE_UNAVAILABLE` | 与 `app_open` 同一路径 |
+| `browser_navigate` | Chrome 租约和 HTTP(S) `url` | 需核验最终地址才可返回 verified 和 url | 当前为 `NOT_READY` | 导航语义尚未接入，当前不派发 |
+| `probe_collect` | `host?` | 网络、DNS、代理和最近离屏统计，`claim=NOT_CLAIMED` | 字段不可用时带 reason | 只读真数据采集 |
+
+### 返回字段与续点
+
+- `apps[]` 含 appId、displayName、packageName、ready、source、versionName、versionCode、state、errorCode、errorMessage、isSelf。未获得的字段为 null。state 是目录装入阶段，ready 要求记录可用且阶段为 READY。桌面仍只发布就绪项。已删除项不出现在列表，`builtin.dsh` 标记 `isSelf=true`，禁止 Agent 打开、停止或撤销自身。
+- `session` 含 sessionId、epoch、appId、state、windowId、displayId。`snapshot` 含 sessionId、epoch、windowId、treeRevision、nodes、truncated、continuationCursor。默认每页 256 个节点，上限 512。truncated 时把 continuationCursor 原样传给下一次 cursor。节点含 handle、parentHandle、role、className、text、contentDescription、resourceId、bounds（left/top/right/bottom）、visible、enabled、editable、checked、selected、focused、availableActions、password。密码节点 text 恒为 null。
+- 动作结果给出 status、evidence 或 detail、code、treeRevision、nextStep。时间允许时追加 readback（窗口、回读页节点数、截断标记），没有新版本证据时 treeRevision 为 null。`verified` 只证明 evidence 描述的回读变化，仍要用 `ui_snapshot` 核对业务目标。`dispatched_unverified` 不能判成功。`rejected` 看 code，`STALE_TREE` 重读再选句柄。`unknown_outcome` 查会话和页面，禁止自动重放。所有 ui 工具都可能因无 guest Activity 返回 `ENGINE_UNAVAILABLE`，失效租约返回 `SESSION_EXPIRED`。
+- 安装结果给出 installId、status、appId、code、message、nextSteps。目录及登记回读成功才有 `installed`。等待超过请求上限或 1500 毫秒中较短者时返回 `in_progress`，工作队列继续执行。同步和异步结果都可查。`failed` 看错误码。`needs_ui_action` 另有来源 `targetAppId`，离屏打开成功才附 session。下载和后续装入由 dsh 分步发起，旧 ID 不会自动跟踪新请求。
+
+### 装入小红书示例
+
+1. `apps_list` 查目录。缺少时请求 `app_install {"packageName":"com.xingin.xhs","source":"auto"}`。auto 优先通过 PackageManager 按包名查可见宿主包，host_reference 只查宿主。未安装与 Android 包可见性限制可能无法区分。宿主引用交给引擎 HostReference，保留宿主原包。
+2. auto 未找到宿主包时尝试离屏打开应用宝。只有名称时可传 `{"appName":"小红书","source":"yingyongbao"}`。工具不维护名称到包名的映射。也可显式选 chrome。先看 needs_ui_action 的 code。市场或 Chrome 尚未装好时先处理 NOT_READY，内核不可用时报告 ENGINE_UNAVAILABLE 并停止。不得声称已下载。
+3. 内核和窗口接通后，复用返回的 session，或先 `app_open` 打开 market.qqdownloader 或 browser.chrome。用 `ui_snapshot` 找搜索框，按句柄输入包名或「小红书」，点击、回读并确认官方来源和下载结果。系统安装、授权、选择器需要用户处理时停止，不代为确认。
+4. 实际取得可读 APK 后用 `app_install` 传 `source=apk_path` 和 `apkPaths`，数组首项为 base，后续为 split。检查绝对路径、普通文件、可读性和 .apk 后缀，复用 AndroidHostPackageProbe.inspect 解析 base，交给 ImportedFiles 校验和导入。若用户已在宿主安装，也可改用 host_reference 复查。查询新 installId 并回读 `apps_list`。结束或换目标前 `session_close`。
+
+### 当前生产边界
+
+桌面和 MCP 共用同一惰性 SingleAdapterEngine、启动路由和串行工作队列。普通包以 `guest.` 加区分大小写的包名稳定派生 appId（大写字母转为短横线加小写），Chrome 与应用宝保留原 ID。装入核对引擎 AVAILABLE 登记的包身份、来源和代次，并核对目录可见性。契约尚无文件导入专用 BootstrapSource，落盘文件沿用 PREINSTALLED_PACKAGE 的文件路由，MCP 标明 apk_path。目录与引擎未实现跨模块事务。撤销失败或回读仍登记时保留目录。撤销成功才删除目录或写内置删除标记，后续回读不符时报 UNKNOWN_OUTCOME。app_stop 核实 close 返回和会话关闭，未登记且无会话时直接报告未运行。EngineStatus 只能查登记，无法独立证明进程退出。
+
+默认 UnavailableKernel 下，SingleAdapterEngine 允许通过校验的包完成 registry 登记和撤销。内核尚未接入，`open(AGENT_OFFSCREEN)` 返回 ENGINE_UNAVAILABLE。来源缺失、校验失败、未就绪等更早的失败优先原样报告。引擎即使 Accepted 也要等待私有 VirtualDisplay 上真实目标窗口通过核验。当前 GuestLaunchIntentProvider 返回 null，尚无真内核 guest Activity 注册入口。没有可验证窗口就没有 READY 会话或可用控件树。Chrome 还缺可核实提交与重定向最终 URL 的导航语义。整个路径禁止宿主启动、默认屏回退、截图识别和伪造结果。
+
+installId 记录、引擎 registry 和非内置目录是进程内状态。Android 进程重启后非内置应用需重新登记，文件留存不能证明登记仍有效。BootstrapPersistence 只管理内置项，内置宿主引用可恢复，MCP 显式导入的 APK 目录变更也只在进程内。升级保留已有 workspace 和 seed 文件，真机要分别核对实际加载的指引与实时 tools/list。
+
+
+## final3 来源、图标与重启边界
+
+Chrome 预装 APK 首次校验时流式复制到 `filesDir/preinstalled/chrome/base.apk`，同时核对清单 SHA-256、包名、签名、版本和 ABI，并把真实路径、长度和校验收据持久化。以后只做文件存在、长度和清单收据的廉价校验。旧 `assets://` 记录会在下一次启动时迁移，路由仍保留 `assets://` 拒绝作为防御分支。应用宝下载文件使用 `filesDir/bootstrap/com.tencent.android.qqdownloader-<versionCode>.apk`，已有文件和记录有效时直接恢复 READY。
+
+CatalogBootstrap 在创建时同步读取三款记录。有效 READY 和 USER_REMOVED 会先种入 CatalogStore，再为缺失或廉价校验失败的单项提交异步工作。因此首帧快照可以完整，dsh READY 不执行 runtime prepare，Chrome 不重复复制/哈希，应用宝不重复下载。缺失一款不会把其他 READY 项打回 PENDING。
+
+桌面图标由记录来源选择。已落盘 APK 使用 `ApkIcon`，desktop 在线程池中通过归档 `ApplicationInfo` 读取图标并按路径、修改时间缓存。宿主引用使用 `PackageIcon`。dsh 使用深色品牌块。Chrome 和应用宝点击会登记 `ImportedFiles` 并调用 `MANUAL_FOREGROUND`，引擎不可用时完整报告 `ENGINE_UNAVAILABLE`，不回退宿主应用。真 guest 内核接入后可沿同一路由打开真实界面。
+
+为覆盖进程重启后首次手动点击，engine 的导入代次会读取 `filesDir/packages/<appId>` 中已发布的最高代次再递增，避免内存 registry 清空后撞上旧目录。这只解决登记目录冲突，不代表内核已经可用。

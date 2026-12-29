@@ -8,9 +8,31 @@ import android.content.Intent
 import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
+import dev.agentphone.contracts.AppId
+import dev.agentphone.engine.GuestWindowHooks
 
 /** Static slot declarations remain inert until an audited backend is connected. */
 open class GuestSlotActivity : Activity() {
+    // Static hooks do not cross :guest0/:guest1. An audited kernel must provide IPC registration.
+    private val appId by lazy {
+        intent.getStringExtra(GuestWindowHooks.EXTRA_APP_ID)?.let { runCatching { AppId(it) }.getOrNull() }
+    }
+    private var lastDisplay = -1
+    override fun onResume() {
+        super.onResume()
+        window.decorView.post {
+            val id = appId ?: return@post
+            if (isFinishing || isDestroyed) return@post
+            lastDisplay = window.decorView.display?.displayId ?: return@post
+            GuestWindowHooks.onGuestResumed?.invoke(id, this, lastDisplay)
+        }
+    }
+
+    override fun onDestroy() {
+        appId?.let { GuestWindowHooks.onGuestDestroyed?.invoke(it, this, lastDisplay) }
+        super.onDestroy()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         finish()

@@ -7,11 +7,22 @@ sealed interface IconSource {
     /** desktop 按 catalog 提供的资源名查找内置图标。 */
     data class BuiltIn(val name: String) : IconSource
 
-    /** desktop 按 catalog 提供的包名读取图标，点击仍按 AppId 路由。 */
-    data class PackageIcon(val packageName: String) : IconSource
+    /** desktop 优先读取宿主包图标，找不到时可读取同包名的 APK 图标。 */
+    data class PackageIcon(val packageName: String, val apkPath: String? = null) : IconSource
+
+    /** 已装入的 base APK 不依赖宿主安装同名包。 */
+    data class ApkIcon(val apkPath: String, val packageName: String) : IconSource
 
     /** desktop 为已就绪但图标不可用的条目显示通用图标。 */
     data object Placeholder : IconSource
+
+    companion object {
+        fun forRecord(source: BootstrapSource, packageName: String?, apkPath: String?, fallback: IconSource): IconSource {
+            if (source == BootstrapSource.LOCAL_RUNTIME) return fallback
+            if (packageName.isNullOrBlank()) return Placeholder
+            return PackageIcon(packageName, apkPath?.takeIf { it.startsWith("/") })
+        }
+    }
 }
 
 /** catalog 仅在应用已就绪且可点击时发布此条目。desktop 对所有应用使用同一格子和回调。 */

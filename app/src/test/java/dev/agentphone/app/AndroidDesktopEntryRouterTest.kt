@@ -7,12 +7,14 @@ import dev.agentphone.contracts.BootstrapPhase
 import dev.agentphone.contracts.BootstrapSource
 import dev.agentphone.contracts.BootstrapState
 import dev.agentphone.contracts.IconSource
+import dev.agentphone.contracts.LaunchPath
 import dev.agentphone.contracts.LaunchOrigin
 import dev.agentphone.contracts.LaunchRequest
 import dev.agentphone.contracts.LaunchResult
 import dev.agentphone.engine.api.ApkArtifact
 import dev.agentphone.engine.api.ApkRole
 import dev.agentphone.engine.api.EngineStatus
+import dev.agentphone.engine.api.DisplayLease
 import dev.agentphone.engine.api.InstallErrorCode
 import dev.agentphone.engine.api.InstallRequest
 import dev.agentphone.engine.api.InstallResult
@@ -42,6 +44,15 @@ class AndroidDesktopEntryRouterTest {
 
         assertEquals(LaunchResult.Accepted(guestId), fixture.route(origin = LaunchOrigin.AGENT_OFFSCREEN))
         assertEquals(hostLaunchCalls(guestId, OpenMode.AGENT_OFFSCREEN), fixture.engine.calls)
+    }
+
+    @Test
+    fun agentWithoutLeaseDoesNotOpen() {
+        val engine = FakeEngine()
+        val router = AndroidDesktopEntryRouter({ hostRecord() }, { null }, engine, { true })
+        val result = router.route(LaunchRequest(guestId, LaunchOrigin.AGENT_OFFSCREEN))
+        assertEquals("UNSUPPORTED_MODE", (result as LaunchResult.Failed).code)
+        assertTrue(engine.calls.isEmpty())
     }
 
     @Test
@@ -195,7 +206,21 @@ class AndroidDesktopEntryRouterTest {
             val fixture = Fixture()
             fixture.engine.installBehavior = { engineResult }
 
-            assertEquals(expectedResult, fixture.route())
+            val result = fixture.route()
+            if (expectedResult.code == "SOURCE_UNAVAILABLE") {
+                assertTrue(result is LaunchResult.Failed)
+                val failure = result as LaunchResult.Failed
+                assertEquals(guestId, failure.appId)
+                assertEquals(expectedResult.code, failure.code)
+                for (field in listOf(
+                    "Example", "来源 HOST_REFERENCE", "包名=$hostPackage", "APK 路径=", "期望",
+                    "实际引擎错误：${expectedResult.message}", "请恢复该来源文件或点重试重新下载",
+                )) {
+                    assertTrue("缺少诊断字段 $field", failure.message.contains(field))
+                }
+            } else {
+                assertEquals(expectedResult, result)
+            }
             assertEquals(
                 listOf(StatusCall(guestId), InstallRequest.HostReference(hostPackage, guestId)),
                 fixture.engine.calls,
@@ -213,6 +238,27 @@ class AndroidDesktopEntryRouterTest {
             fixture.route(origin = LaunchOrigin.AGENT_OFFSCREEN),
         )
         assertEquals(hostLaunchCalls(guestId, OpenMode.AGENT_OFFSCREEN), fixture.engine.calls)
+    }
+
+    @Test
+    fun manualEngineUnavailableCanUseHostOrInstallerFallbackButAgentNeverDoes() {
+        val hostResult = LaunchResult.Accepted(guestId, LaunchPath.HOST_APP)
+        val hostFixture = Fixture(manualFallback = ManualOpenFallback { hostResult })
+        hostFixture.engine.openBehavior = { OpenResult.Failed(it, InstallErrorCode.ENGINE_UNAVAILABLE, "No guest kernel is configured") }
+        assertEquals(hostResult, hostFixture.route())
+
+        val installerResult = LaunchResult.Accepted(guestId, LaunchPath.SYSTEM_INSTALLER)
+        val installerFixture = Fixture(manualFallback = ManualOpenFallback { installerResult })
+        installerFixture.engine.openBehavior = { OpenResult.Failed(it, InstallErrorCode.UNSUPPORTED_MODE, "manual unsupported") }
+        assertEquals(installerResult, installerFixture.route())
+
+        var agentFallbackCalls = 0
+        val agentFixture = Fixture(manualFallback = ManualOpenFallback { agentFallbackCalls++; hostResult })
+        agentFixture.engine.openBehavior = { OpenResult.Failed(it, InstallErrorCode.ENGINE_UNAVAILABLE, "No guest kernel is configured") }
+        assertEquals(LaunchResult.Failed(guestId, "ENGINE_UNAVAILABLE",
+            "容器 guest 内核尚未接通，当前无法在容器内打开应用。原始错误码 ENGINE_UNAVAILABLE，原始消息：No guest kernel is configured"),
+            agentFixture.route(origin = LaunchOrigin.AGENT_OFFSCREEN))
+        assertEquals(0, agentFallbackCalls)
     }
 
     @Test
@@ -258,6 +304,7 @@ class AndroidDesktopEntryRouterTest {
         state: BootstrapState? = null,
         files: Set<String> = emptySet(),
         localRuntime: LocalRuntimeGateway = LocalRuntimeGateway { error("意外打开本地窗口") },
+        manualFallback: ManualOpenFallback = ManualOpenFallback { null },
     ) {
         val engine = FakeEngine()
         private val router = AndroidDesktopEntryRouter(
@@ -266,10 +313,12 @@ class AndroidDesktopEntryRouterTest {
             engine = engine,
             isFile = files::contains,
             localRuntime = localRuntime,
+            manualFallback = manualFallback,
         )
 
         fun route(appId: AppId = guestId, origin: LaunchOrigin = LaunchOrigin.MANUAL_DESKTOP) =
-            router.route(LaunchRequest(appId, origin))
+            if (origin == LaunchOrigin.AGENT_OFFSCREEN) router.openAgent(appId, 42, 3)
+            else router.route(LaunchRequest(appId, origin))
 
         fun assertNotReady(expectedPhase: String, expectedError: String? = null) {
             val result = route()
@@ -313,7 +362,8 @@ class AndroidDesktopEntryRouterTest {
             return installBehavior(request)
         }
 
-        override fun open(appId: AppId, mode: OpenMode): OpenResult {
+        override fun open(appId: AppId, mode: OpenMode, displayLease: DisplayLease?): OpenResult {
+            assertEquals(if (mode == OpenMode.AGENT_OFFSCREEN) DisplayLease(appId, 1, 42, 3) else null, displayLease)
             calls.add(OpenCall(appId, mode))
             return openBehavior(appId)
         }

@@ -41,6 +41,31 @@ class RuntimePreparer(
     private val home = File(root, "home")
     private val nativeLinks = File(root, "native-links")
 
+    /** Desktop restore checks the published generation and installed native files without unpacking. */
+    @Synchronized
+    fun isCurrent(): Boolean = runCatching {
+        val current = publish.currentGeneration() ?: return false
+        val marker = File(current, ".asset-manifest")
+        if (!marker.isFile || Files.isSymbolicLink(marker.toPath()) || marker.length() != 64L) return false
+        val bytes = java.io.ByteArrayOutputStream()
+        asset("dsh/manifest.json")?.use { transfer(it, limits.manifestBytes, bytes::write) } ?: return false
+        val manifestBytes = bytes.toByteArray()
+        val digest = MessageDigest.getInstance("SHA-256").digest(manifestBytes)
+            .joinToString("") { "%02x".format(it) }
+        if (marker.readText() != digest) return false
+        val manifest = RuntimeManifestParser.parse(manifestBytes.toString(Charsets.UTF_8))
+        if (manifest.abi != supportedAbis.firstOrNull() || manifest.nodePath != NODE_NAME) return false
+        val native = nativeLibraryDir?.takeIf { it.isAbsolute } ?: return false
+        checkNativeFiles(native)
+        val required = (listOf(manifest.entryPath) + manifest.executables).distinct()
+        required.all { relative ->
+            val file = File(current, relative)
+            !Files.isSymbolicLink(file.toPath()) && file.isFile &&
+                file.canonicalFile.toPath().startsWith(current.canonicalFile.toPath()) &&
+                (relative !in manifest.executables || file.canExecute())
+        }
+    }.getOrDefault(false)
+
     @Synchronized
     fun prepare(): PreparationResult {
         var stage = "asset"

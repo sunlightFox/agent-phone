@@ -1,0 +1,32 @@
+package dev.agentphone.bridge
+
+internal fun sessionMap(info: SessionInfo) = mapOf(
+    "sessionId" to info.lease.sessionId.value, "epoch" to info.lease.epoch, "appId" to info.appId.value,
+    "state" to info.state.name, "windowId" to info.windowId, "displayId" to info.displayId,
+)
+internal fun nodeMap(node: UiNode) = mapOf(
+    "handle" to node.handle, "parentHandle" to node.parentHandle, "role" to node.role.name,
+    "className" to node.className, "text" to if (node.password) null else node.text,
+    "contentDescription" to node.contentDescription, "resourceId" to node.resourceId,
+    "bounds" to mapOf("left" to node.bounds.left, "top" to node.bounds.top, "right" to node.bounds.right, "bottom" to node.bounds.bottom),
+    "visible" to node.visible, "enabled" to node.enabled, "editable" to node.editable,
+    "checked" to node.checked, "selected" to node.selected, "focused" to node.focused,
+    "availableActions" to node.availableActions.map { it.name }.sorted(), "password" to node.password,
+)
+internal fun snapshotMap(tree: TreeSnapshot) = mapOf(
+    "sessionId" to tree.sessionId.value, "epoch" to tree.epoch, "windowId" to tree.windowId,
+    "treeRevision" to tree.treeRevision, "nodes" to tree.nodes.map(::nodeMap),
+    "truncated" to tree.truncated, "continuationCursor" to tree.continuationCursor,
+)
+internal fun appMap(app: ContainerApp) = mapOf(
+    "appId" to app.appId.value, "displayName" to app.displayName, "packageName" to app.packageName,
+    "ready" to app.ready, "source" to app.source, "versionName" to app.versionName,
+    "versionCode" to app.versionCode, "state" to app.state, "isSelf" to app.isSelf,
+    "errorCode" to app.errorCode, "errorMessage" to app.errorMessage,
+)
+internal fun installMap(outcome: InstallOutcome) = buildMap<String, Any?> {
+    put("installId", outcome.installId); put("status", outcome.status.name.lowercase()); put("appId", outcome.appId?.value)
+    put("code", outcome.code); put("message", outcome.message); put("nextSteps", outcome.nextSteps)
+    outcome.targetAppId?.let { put("targetAppId", it.value) }
+    outcome.session?.let { put("session", sessionMap(it)) }
+}
