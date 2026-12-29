@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Chrome 用于预装包校验及宿主安装对照；应用宝仍由 bootstrap 首次启动自动装入。 -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
+        <package android:name="com.android.chrome" />
+        <package android:name="com.tencent.android.qqdownloader" />
+    </queries>
+
+    <!-- S1 不注册动态接收器，从合并清单移除 AndroidX Core 附带的权限。 -->
+    <permission
+        android:name="${applicationId}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+        tools:node="remove" />
+    <uses-permission
+        android:name="${applicationId}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+        tools:node="remove" />
+
+    <!-- TODO: 正式应用图标就绪后替换系统默认占位图标。 -->
+    <application
+        android:name=".AgentPhoneApplication"
+        android:icon="@android:drawable/sym_def_app_icon"
+        android:label="agent-phone"
+        android:theme="@style/Theme.AgentPhone">
+
+        <!-- 移除 AndroidX 自动合入的启动组件，保持单一入口。 -->
+        <provider
+            android:name="androidx.startup.InitializationProvider"
+            android:authorities="${applicationId}.androidx-startup"
+            tools:node="remove" />
+        <receiver
+            android:name="androidx.profileinstaller.ProfileInstallReceiver"
+            tools:node="remove" />
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

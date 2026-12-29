@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Compare paired native/container network observations from JSONL.
+
+This tool records and compares supplied observations.  It never supplies a
+missing value, changes resolver or transport settings, or rewrites an
+observation to make a pair pass.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+
+SIDES = {"native", "container"}
+LIST_FIELDS = {"dns_answers", "dns_servers", "transports"}
+COMPARE_FIELDS = [
+    "endpoint_id",
+    "dns_query_name",
+    "dns_answers",
+    "dns_servers",
+    "private_dns_mode",
+    "private_dns_hostname",
+    "network_id",
+    "transports",
+    "validated",
+    "metered",
+    "roaming",
+    "proxy",
+    "vpn_active",
+    "tls_version",
+    "tls_cipher",
+    "cert_sha256",
+    "sni",
+    "server_observed_ip",
+]
+OBS_REQUIRED = {"probe_id", "pair_id", "side", "app_id", "timestamp_iso"}
+SERVER_FIELDS = {"server_observed_ip", "server_time_iso", "tls_version", "cert_sha256"}
+
+
+def parse_timestamp(value: Any) -> Optional[datetime]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _is_missing(value: Any) -> bool:
+    return value is None
+
+
+def _set_value(value: Any) -> set[str]:
+    if not isinstance(value, list):
+        return {json.dumps(value, sort_keys=True, separators=(",", ":"))}
+    return {json.dumps(item, sort_keys=True, separators=(",", ":")) for item in value}
+
+
+def read_jsonl(path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    observations: List[Dict[str, Any]] = []
+    server_records: List[Dict[str, Any]] = []
+    invalid: List[Dict[str, Any]] = []
+    try:
+        handle = path.open("r", encoding="utf-8")
+    except OSError as exc:
+        return [], [], [{"line": 1, "reasons": [f"cannot read input: {exc}"]}]
+    with handle:
+        for line_number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError as exc:
+                invalid.append({"line": line_number, "reasons": [f"invalid JSON: {exc.msg}"]})
+                continue
+            if not isinstance(value, dict):
+                invalid.append({"line": line_number, "reasons": ["JSON line must be an object"]})
+                continue
+            if value.get("record_type") == "server":
+                reasons: List[str] = []
+                if not isinstance(value.get("probe_id"), str) or not value.get("probe_id"):
+                    reasons.append("server record requires probe_id")
+                if "server_time_iso" in value and value.get("server_time_iso") is not None and parse_timestamp(value.get("server_time_iso")) is None:
+                    reasons.append("server_time_iso is not a valid ISO timestamp")
+                if reasons:
+                    invalid.append({"line": line_number, "reasons": reasons, "record": value})
+                else:
+                    record = dict(value)
+                    record["_line"] = line_number
+                    server_records.append(record)
+                continue
+            reasons = []
+            for field in OBS_REQUIRED:
+                if field not in value or value[field] is None or (isinstance(value[field], str) and not value[field].strip()):
+                    reasons.append(f"missing required field {field}")
+            if value.get("side") not in SIDES:
+                reasons.append(f"unknown side {value.get('side')!r}")
+            if "timestamp_iso" in value and parse_timestamp(value.get("timestamp_iso")) is None:
+                reasons.append("timestamp_iso is not a valid ISO timestamp")
+            if "api_unavailable" in value and value["api_unavailable"] is not None and not isinstance(value["api_unavailable"], list):
+                reasons.append("api_unavailable must be a list")
+            for field in LIST_FIELDS:
+                if field in value and value[field] is not None and not isinstance(value[field], list):
+                    reasons.append(f"{field} must be a list or null")
+            if "nat_change_explained" in value and value["nat_change_explained"] is not None and not isinstance(value["nat_change_explained"], bool):
+                reasons.append("nat_change_explained must be boolean")
+            if "http_status" in value and value["http_status"] is not None and not isinstance(value["http_status"], int):
+                reasons.append("http_status must be an integer or null")
+            if reasons:
+                invalid.append({"line": line_number, "reasons": reasons, "record": value})
+                continue
+            observation = dict(value)
+            observation["_line"] = line_number
+            observations.append(observation)
+    return observations, server_records, invalid
+
+
+def merge_server_records(observations: List[Dict[str, Any]], server_records: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    by_probe: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for record in server_records:
+        by_probe[record["probe_id"]].append(record)
+    conflicts: List[Dict[str, Any]] = []
+    merged: List[Dict[str, Any]] = []
+    known_probe_ids = {o["probe_id"] for o in observations}
+    for observation in observations:
+        item = dict(observation)
+        records = by_probe.get(observation["probe_id"], [])
+        for record in records:
+            for field in SERVER_FIELDS:
+                if field not in record or record[field] is None:
+                    continue
+                old = item.get(field)
+                if old is not None and old != record[field]:
+                    conflicts.append({"probe_id": observation["probe_id"], "field": field, "observation_value": old, "server_value": record[field], "server_line": record.get("_line")})
+                # A server value is authoritative for server-observed data and
+                # the server TLS/certificate fields when supplied.
+                item[field] = record[field]
+        merged.append(item)
+    for probe_id, records in by_probe.items():
+        if probe_id not in known_probe_ids:
+            conflicts.append({"probe_id": probe_id, "reason": "server record has no matching observation"})
+    return merged, conflicts
+
+
+def compare_field(native: Dict[str, Any], container: Dict[str, Any], field: str) -> Dict[str, Any]:
+    unavailable = set(native.get("api_unavailable") or []) | set(container.get("api_unavailable") or [])
+    left = native.get(field)
+    right = container.get(field)
+    if field in unavailable or _is_missing(left) or _is_missing(right):
+        return {"category": "UNAVAILABLE", "native": left, "container": right}
+    if field in LIST_FIELDS:
+        category = "MATCH" if _set_value(left) == _set_value(right) else "MISMATCH"
+    else:
+        category = "MATCH" if left == right else "MISMATCH"
+    return {"category": category, "native": left, "container": right}
+
+
+def http_issue(observation: Dict[str, Any]) -> Optional[str]:
+    error = observation.get("error")
+    if isinstance(error, str) and error.strip():
+        return "error is non-empty"
+    status = observation.get("http_status")
+    if not isinstance(status, int) or not 200 <= status <= 399:
+        return "http_status is missing or outside 2xx-3xx"
+    return None
+
+
+def compare_pair(pair_id: str, observations: Sequence[Dict[str, Any]], max_interval_seconds: float, conflicts: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    by_side: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for observation in observations:
+        by_side[observation["side"]].append(observation)
+    if len(by_side.get("native", [])) != 1 or len(by_side.get("container", [])) != 1:
+        reason = "unpaired pair" if not by_side.get("native") or not by_side.get("container") else "duplicate side in pair"
+        return {"pair_id": pair_id, "verdict": "INSUFFICIENT", "reason": reason, "observations_per_side": {k: len(v) for k, v in by_side.items()}}
+    native = by_side["native"][0]
+    container = by_side["container"][0]
+    reasons: List[str] = []
+    if native.get("app_id") != container.get("app_id"):
+        reasons.append("app_id differs")
+    probe_ids = {native.get("probe_id"), container.get("probe_id")}
+    pair_conflicts = [c for c in conflicts if c.get("probe_id") in probe_ids and c.get("field")]
+    if pair_conflicts:
+        reasons.append("server record conflict")
+    for observation in (native, container):
+        issue = http_issue(observation)
+        if issue:
+            reasons.append(f"{observation['side']}: {issue}")
+    native_time = parse_timestamp(native.get("timestamp_iso"))
+    container_time = parse_timestamp(container.get("timestamp_iso"))
+    interval = abs((container_time - native_time).total_seconds()) if native_time and container_time else None
+    if interval is None:
+        reasons.append("timestamp unavailable")
+    elif interval > max_interval_seconds:
+        reasons.append(f"stale_pair interval {interval:g}s exceeds {max_interval_seconds:g}s")
+    comparisons = {field: compare_field(native, container, field) for field in COMPARE_FIELDS}
+    if (
+        comparisons["server_observed_ip"]["category"] == "MISMATCH"
+        and any(o.get("nat_change_explained") is True and isinstance(o.get("explanation_note"), str) and o["explanation_note"].strip() for o in (native, container))
+    ):
+        comparisons["server_observed_ip"]["category"] = "EXPLAINED"
+        comparisons["server_observed_ip"]["explanation_note"] = next(o["explanation_note"] for o in (native, container) if o.get("nat_change_explained") is True and isinstance(o.get("explanation_note"), str) and o["explanation_note"].strip())
+
+    categories = {item["category"] for item in comparisons.values()}
+    if any(reason.startswith("server record conflict") or reason.endswith("error is non-empty") or "http_status" in reason or reason == "app_id differs" for reason in reasons):
+        verdict = "FAIL"
+    elif "MISMATCH" in categories:
+        verdict = "FAIL"
+        reasons.append("one or more compared fields mismatch")
+    elif any(reason.startswith("stale_pair") for reason in reasons) or "UNAVAILABLE" in categories or "timestamp unavailable" in reasons:
+        verdict = "INSUFFICIENT"
+    elif "EXPLAINED" in categories:
+        verdict = "PASS_WITH_EXPLAINED_EGRESS"
+    else:
+        verdict = "PASS"
+    return {
+        "pair_id": pair_id,
+        "app_id": native.get("app_id"),
+        "native_probe_id": native.get("probe_id"),
+        "container_probe_id": container.get("probe_id"),
+        "interval_seconds": interval,
+        "max_interval_seconds": max_interval_seconds,
+        "reasons": reasons,
+        "comparisons": comparisons,
+        "verdict": verdict,
+    }
+
+
+def build_report(observations: List[Dict[str, Any]], server_records: List[Dict[str, Any]], invalid: List[Dict[str, Any]], max_interval_seconds: float, input_name: str) -> Dict[str, Any]:
+    merged, conflicts = merge_server_records(observations, server_records)
+    by_pair: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    duplicate_probe_ids: Dict[str, List[int]] = defaultdict(list)
+    for observation in merged:
+        by_pair[observation["pair_id"]].append(observation)
+        duplicate_probe_ids[observation["probe_id"]].append(observation.get("_line", 0))
+    for probe_id, lines in duplicate_probe_ids.items():
+        if len(lines) > 1:
+            invalid.append({"line": min(lines), "reasons": [f"duplicate probe_id {probe_id!r} on lines {lines}" ]})
+    pairs = [compare_pair(pair_id, pair_observations, max_interval_seconds, conflicts) for pair_id, pair_observations in sorted(by_pair.items())]
+    verdicts = [p["verdict"] for p in pairs]
+    if not pairs or invalid:
+        overall = "INSUFFICIENT"
+        exit_code = 2
+    elif any(v == "FAIL" for v in verdicts):
+        overall = "FAIL"
+        exit_code = 1
+    elif any(v == "INSUFFICIENT" for v in verdicts):
+        overall = "INSUFFICIENT"
+        exit_code = 2
+    elif any(v == "PASS_WITH_EXPLAINED_EGRESS" for v in verdicts):
+        overall = "PASS_WITH_EXPLAINED_EGRESS"
+        exit_code = 0
+    else:
+        overall = "PASS"
+        exit_code = 0
+    return {
+        "input": input_name,
+        "max_interval_seconds": max_interval_seconds,
+        "comparison_fields": COMPARE_FIELDS,
+        "observations": merged,
+        "server_records": server_records,
+        "server_conflicts": conflicts,
+        "invalid_lines": invalid,
+        "pairs": pairs,
+        "overall_verdict": overall,
+        "exit_code": exit_code,
+    }
+
+
+def text_report(report: Dict[str, Any]) -> str:
+    lines = [f"Overall: {report['overall_verdict']} (exit {report['exit_code']})"]
+    if report.get("invalid_lines"):
+        for item in report["invalid_lines"]:
+            lines.append(f"line {item['line']}: {'; '.join(item['reasons'])}")
+    for pair in report.get("pairs", []):
+        lines.append(f"{pair['pair_id']}: {pair['verdict']}" + (f" ({'; '.join(pair.get('reasons', []))})" if pair.get("reasons") else ""))
+    return "\n".join(lines)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input_jsonl", type=Path)
+    parser.add_argument("--json", dest="json_path", type=Path)
+    parser.add_argument("--max-interval-seconds", type=float, default=60.0)
+    args = parser.parse_args(argv)
+    if args.max_interval_seconds < 0:
+        parser.error("--max-interval-seconds must be non-negative")
+    observations, server_records, invalid = read_jsonl(args.input_jsonl)
+    report = build_report(observations, server_records, invalid, args.max_interval_seconds, str(args.input_jsonl))
+    if args.json_path:
+        args.json_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    else:
+        print(text_report(report))
+    return int(report["exit_code"])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
