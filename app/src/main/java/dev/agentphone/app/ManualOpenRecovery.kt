@@ -2,7 +2,7 @@ package dev.agentphone.app
 
 /** Pure bounded watcher policy for a manual launch accepted by the engine. */
 object ManualOpenRecovery {
-    const val DEFAULT_TIMEOUT_MS = 6_000L
+    const val DEFAULT_TIMEOUT_MS = 20_000L
     const val INITIAL_POLL_MS = 100L
     const val MAX_POLL_MS = 500L
 

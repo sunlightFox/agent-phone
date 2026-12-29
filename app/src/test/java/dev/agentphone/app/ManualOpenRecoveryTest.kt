@@ -10,7 +10,7 @@ class ManualOpenRecoveryTest {
         assertEquals(ManualOpenRecovery.Outcome.GUEST_CRASHED,
             ManualOpenRecovery.evaluate(alive.copy(processAlive = false, mainProcessCrash = true), 100))
         assertEquals(ManualOpenRecovery.Outcome.WINDOW_TIMEOUT,
-            ManualOpenRecovery.evaluate(alive.copy(processAlive = true, windowVisible = false), 6_000))
+            ManualOpenRecovery.evaluate(alive.copy(processAlive = true, windowVisible = false), ManualOpenRecovery.DEFAULT_TIMEOUT_MS))
         assertEquals(ManualOpenRecovery.Outcome.READY, ManualOpenRecovery.evaluate(alive, 100))
         assertEquals(ManualOpenRecovery.Outcome.USER_LEFT,
             ManualOpenRecovery.evaluate(alive.copy(userLeft = true), 6_000))

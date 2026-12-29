@@ -139,7 +139,12 @@ class MainActivity : ComponentActivity() {
         if (isFinishing || isDestroyed) return
         launchDialogRetry = null
         launchDialogResult = result
-        if (result is LaunchResult.Accepted && request.origin == dev.agentphone.contracts.LaunchOrigin.MANUAL_DESKTOP) {
+        // Only engine guests get the guest window watcher. Local runtime
+        // (dsh host page) and host-app paths have no guest process/window;
+        // applying guest criteria to them always times out.
+        if (result is LaunchResult.Accepted &&
+            result.path == dev.agentphone.contracts.LaunchPath.ENGINE_GUEST &&
+            request.origin == dev.agentphone.contracts.LaunchOrigin.MANUAL_DESKTOP) {
             watchManualOpen(services, request)
         }
     }
@@ -198,16 +203,14 @@ class MainActivity : ComponentActivity() {
         val fuseOpen = pkg != null && log.lineSequence().any {
             it.contains("stage=crash_fuse_open") && it.contains("pkg=$pkg")
         }
-        val snapshot = runCatching {
-            val method = bcoreBridgeFor(this).javaClass.getDeclaredMethod(
-                "guestActivity", AppId::class.java)
-            method.isAccessible = true
-            method.invoke(bcoreBridgeFor(this), appId) as? Bundle
-        }.getOrNull()
-        val processAlive = snapshot != null
-        val windowVisible = snapshot?.let {
-            it.getInt("displayId", -1) == 0
-        } == true
+        // Real evidence: guest Activity resumed in manual window registry,
+        // or bridge reports guest on default display. (Previous reflective
+        // guestActivity lookup targeted a nonexistent method and always
+        // reported no process, timing out every manual open.)
+        val manualAlive = services.manualWindowAlive(appId)
+        val onDefault = runCatching { bcoreBridgeFor(this).guestOnDefaultDisplay(appId) }.getOrNull() == true
+        val processAlive = manualAlive || onDefault
+        val windowVisible = manualAlive || onDefault
         return ManualOpenRecovery.Evidence(
             processAlive = processAlive,
             windowVisible = windowVisible,

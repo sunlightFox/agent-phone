@@ -127,6 +127,12 @@ internal class AppServices private constructor(private val context: Context) {
         }
     }
 
+    /** Real manual-window evidence: guest Activity resumed on host screen. */
+    fun manualWindowAlive(appId: AppId): Boolean {
+        val a = manualWindows[appId]?.get() ?: return false
+        return !a.isFinishing && !a.isDestroyed
+    }
+
     fun manualLaunch(request: LaunchRequest): LaunchResult {
         val timing = ManualLaunchTiming(SystemClock.elapsedRealtimeNanos())
         manualLaunchTimings[request.appId] = timing
