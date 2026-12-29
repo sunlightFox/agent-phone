@@ -1,0 +1,137 @@
+package dev.agentphone.bridge
+
+import dev.agentphone.contracts.AppId
+import java.util.Collections
+import java.util.UUID
+
+data class SessionId(val value: String) {
+    init { require(value.isNotBlank()) }
+    companion object { fun create() = SessionId(UUID.randomUUID().toString()) }
+}
+
+enum class SessionState { STARTING, READY, USER_TAKEOVER, CLOSED, FAILED }
+
+/** A lease is valid only while its session id and epoch still match the active writer. */
+data class SessionLease(val sessionId: SessionId, val epoch: Long) {
+    init { require(epoch > 0) }
+}
+
+object SessionTransitions {
+    private val allowed = mapOf(
+        SessionState.STARTING to setOf(SessionState.READY, SessionState.FAILED, SessionState.USER_TAKEOVER, SessionState.CLOSED),
+        SessionState.READY to setOf(SessionState.USER_TAKEOVER, SessionState.CLOSED, SessionState.FAILED),
+        SessionState.USER_TAKEOVER to setOf(SessionState.CLOSED),
+        SessionState.FAILED to setOf(SessionState.CLOSED),
+        SessionState.CLOSED to emptySet(),
+    )
+    fun requireAllowed(from: SessionState, to: SessionState) {
+        require(to in allowed.getValue(from)) { "Illegal session transition $from -> $to" }
+    }
+}
+
+enum class UiRole { UNKNOWN, BUTTON, TEXT, TEXT_FIELD, CHECKBOX, RADIO_BUTTON, IMAGE, LIST, LIST_ITEM, SCROLL_CONTAINER, WEB, OTHER }
+enum class UiActionKind { CLICK, SCROLL_FORWARD, SCROLL_BACKWARD, SET_TEXT, BACK }
+
+data class UiBounds(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+    init { require(right >= left && bottom >= top) }
+}
+
+/** Password nodes may be described, but text must be null. Constructor rejects password values. */
+data class UiNode(
+    val handle: String,
+    val parentHandle: String?,
+    val role: UiRole,
+    val className: String?,
+    val text: String?,
+    val contentDescription: String?,
+    val resourceId: String?,
+    val bounds: UiBounds,
+    val visible: Boolean,
+    val enabled: Boolean,
+    val editable: Boolean,
+    val checked: Boolean?,
+    val selected: Boolean,
+    val focused: Boolean,
+    val availableActions: Set<UiActionKind>,
+    val password: Boolean = false,
+) {
+    init {
+        require(handle.isNotBlank())
+        require(!password || text == null) { "Password field values must never be returned" }
+    }
+}
+
+data class TreeSnapshot(
+    val sessionId: SessionId,
+    val epoch: Long,
+    val windowId: String,
+    val treeRevision: Long,
+    val nodes: List<UiNode>,
+    val truncated: Boolean,
+    val continuationCursor: String?,
+) {
+    init {
+        require(epoch > 0 && treeRevision >= 0 && windowId.isNotBlank())
+        require(truncated == (continuationCursor != null))
+        require(nodes.map { it.handle }.toSet().size == nodes.size)
+    }
+}
+
+sealed interface UiAction {
+    data object Click : UiAction
+    data class Scroll(val forward: Boolean) : UiAction
+    data class SetText(val value: String) : UiAction
+    data object Back : UiAction
+}
+
+data class UiActionRequest(
+    val lease: SessionLease,
+    val windowId: String,
+    val treeRevision: Long,
+    val handle: String?,
+    val operationId: String,
+    val action: UiAction,
+    val timeoutMillis: Long,
+) {
+    init { require(operationId.isNotBlank() && timeoutMillis > 0 && treeRevision >= 0) }
+}
+
+enum class ErrorCode { USER_ACTIVE, STALE_TREE, AMBIGUOUS_NODE, UNSUPPORTED_SEMANTICS, NEEDS_USER, DISPLAY_REJECTED, SESSION_EXPIRED, UNKNOWN_OUTCOME, TIMEOUT, NOT_READY }
+sealed interface ActionResult {
+    data class Verified(val evidence: String, val revision: Long) : ActionResult
+    data class DispatchedUnverified(val detail: String) : ActionResult
+    data class Rejected(val code: ErrorCode, val detail: String) : ActionResult
+    data class UnknownOutcome(val detail: String) : ActionResult
+}
+
+data class PortResult<out T>(val value: T? = null, val code: ErrorCode? = null, val message: String? = null) {
+    val isSuccess get() = code == null && value != null
+}
+data class OpenSessionRequest(val appId: AppId, val timeoutMillis: Long) { init { require(timeoutMillis > 0) } }
+data class SessionInfo(val lease: SessionLease, val appId: AppId, val state: SessionState, val windowId: String?, val displayId: Int?)
+
+data class InspectRequest(val lease: SessionLease, val windowId: String? = null, val cursor: String? = null, val maxNodes: Int = 256) { init { require(maxNodes > 0) } }
+data class WaitRequest(val lease: SessionLease, val predicate: NodePredicate, val timeoutMillis: Long) { init { require(timeoutMillis > 0) } }
+data class NodePredicate(val text: String? = null, val resourceId: String? = null, val role: UiRole? = null) {
+    init { require(text != null || resourceId != null || role != null) }
+}
+
+/** Port calls must be bounded. Android implementations marshal short View work to the main thread and never wait there for IPC. */
+interface OffscreenSessionManager {
+    fun open(request: OpenSessionRequest): PortResult<SessionInfo>
+    fun status(lease: SessionLease, timeoutMillis: Long): PortResult<SessionInfo>
+    fun close(lease: SessionLease, timeoutMillis: Long): PortResult<Unit>
+}
+/** Port calls must honor timeoutMillis and must revalidate lease and tree revision at dispatch time. */
+interface GuestBridge {
+    fun inspect(request: InspectRequest, timeoutMillis: Long): PortResult<TreeSnapshot>
+    fun waitFor(request: WaitRequest): PortResult<TreeSnapshot>
+    fun perform(request: UiActionRequest): ActionResult
+}
+interface AppCatalogPort {
+    fun listApps(timeoutMillis: Long): PortResult<List<AppId>>
+}
+interface BrowserPort {
+    fun open(lease: SessionLease, timeoutMillis: Long): PortResult<SessionInfo>
+    fun navigate(lease: SessionLease, url: String, timeoutMillis: Long): PortResult<String>
+}

@@ -14,4 +14,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "agent-phone"
-include(":app", ":desktop", ":contracts", ":catalog")
+include(":app", ":desktop", ":contracts", ":catalog", ":bridge", ":offscreen")
