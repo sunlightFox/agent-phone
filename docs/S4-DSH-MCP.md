@@ -69,7 +69,7 @@ null）。MCP token 无公开读取接口，不写日志或错误消息。
 
 ## 容器 MCP 工具
 
-生产 `AndroidDshSessions` 给 `ToolRegistry.builtIns` 传齐目录、应用管理、会话、控件桥和浏览器端口，并注册 `probe_collect`。自检仍走 `VerifiedLoopbackMcp.verifyTools()` 的真实回环握手，预期返回 **18**。工具列表说明可请求的操作。能否执行由调用时的目录、引擎和真实窗口决定。自检结束会释放握手会话，dsh 客户端另行初始化。
+生产 `AndroidDshSessions` 给 `ToolRegistry.builtIns` 传齐目录、应用管理、会话、控件桥和浏览器端口，并注册 `probe_collect`、`fs_list` 和 `fs_read`。文件工具根目录是应用 `filesDir`，路径均相对该目录。自检仍走 `VerifiedLoopbackMcp.verifyTools()` 的真实回环握手，预期返回 **20**。工具列表说明可请求的操作。能否执行由调用时的目录、引擎和真实窗口决定。自检结束会释放握手会话，dsh 客户端另行初始化。
 
 `tools/call` 的 `result.structuredContent` 和 `result.content[0].text` 中的 JSON 内容相同。执行错误带 `isError=true` 和 `code`，包括带阻碍码的 `needs_ui_action`。拿到安装结果即保存 `installId`。参数无效仍返回 JSON-RPC `-32602`。写请求可在 params 或 arguments 传非空 `operationId`，两处同时提供时必须一致。缺省时服务端按请求生成 UUID。相同工具和显式 ID 在本轮分发器最近 512 条写结果内复用第一次结果，包括未知结果。新动作须换 ID，RPC id 不能代替操作 ID。自动生成的 ID 不提供跨请求去重。已返回的 `in_progress` 要用状态工具续查。
 
@@ -95,6 +95,8 @@ null）。MCP token 无公开读取接口，不写日志或错误消息。
 | `browser_open` | 无必填参数 | Chrome 离屏 `session` | `NOT_READY`、`SOURCE_UNAVAILABLE`、`ENGINE_UNAVAILABLE` | 与 `app_open` 同一路径 |
 | `browser_navigate` | Chrome 租约和 HTTP(S) `url` | 需核验最终地址才可返回 verified 和 url | 当前为 `NOT_READY` | 导航语义尚未接入，当前不派发 |
 | `probe_collect` | `host?` | 网络、DNS、代理和最近离屏统计，`claim=NOT_CLAIMED` | 字段不可用时带 reason | 只读真数据采集 |
+| `fs_list` | `path?`、`recursive?`、`maxDepth?`、`offset?` | `entries[]`、总数、截断标志和续页 offset | `PATH_DENIED`、`NOT_FOUND`、`NOT_DIRECTORY`、`IO_ERROR` | 只读容器 files 目录 |
+| `fs_read` | `path`、`offset?`、`limit?` | UTF-8 文本页、文件大小、截断标志和续读 offset | `PATH_DENIED`、`NOT_FOUND`、`NOT_FILE`、`BINARY_FILE`、`INVALID_RANGE`、`IO_ERROR` | 只读容器 files 目录 |
 
 ### 返回字段与续点
 
@@ -114,17 +116,17 @@ null）。MCP token 无公开读取接口，不写日志或错误消息。
 
 桌面和 MCP 共用同一惰性 SingleAdapterEngine、启动路由和串行工作队列。普通包以 `guest.` 加区分大小写的包名稳定派生 appId（大写字母转为短横线加小写），Chrome 与应用宝保留原 ID。装入核对引擎 AVAILABLE 登记的包身份、来源和代次，并核对目录可见性。契约尚无文件导入专用 BootstrapSource，落盘文件沿用 PREINSTALLED_PACKAGE 的文件路由，MCP 标明 apk_path。目录与引擎未实现跨模块事务。撤销失败或回读仍登记时保留目录。撤销成功才删除目录或写内置删除标记，后续回读不符时报 UNKNOWN_OUTCOME。app_stop 核实 close 返回和会话关闭，未登记且无会话时直接报告未运行。EngineStatus 只能查登记，无法独立证明进程退出。
 
-默认 UnavailableKernel 下，SingleAdapterEngine 允许通过校验的包完成 registry 登记和撤销。内核尚未接入，`open(AGENT_OFFSCREEN)` 返回 ENGINE_UNAVAILABLE。来源缺失、校验失败、未就绪等更早的失败优先原样报告。引擎即使 Accepted 也要等待私有 VirtualDisplay 上真实目标窗口通过核验。当前 GuestLaunchIntentProvider 返回 null，尚无真内核 guest Activity 注册入口。没有可验证窗口就没有 READY 会话或可用控件树。Chrome 还缺可核实提交与重定向最终 URL 的导航语义。整个路径禁止宿主启动、默认屏回退、截图识别和伪造结果。
+应用通过 `NewBlackboxKernel(BcoreBridge)` 注入 Bcore 引擎桥，不再使用 SingleAdapterEngine 的默认 `UnavailableKernel`。来源缺失、校验失败、未就绪等更早的失败优先原样报告。引擎即使 Accepted 也要等待私有 VirtualDisplay 上真实目标窗口通过核验。当前 app 有同进程 `GuestViewBridge` 和窗口注册路径，但没有真实 Binder 或等价跨进程 `GuestUiChannel`，也没有完成 `attachGuestUiChannel` 的生产接线；`:guestN` 真实 guest 启动和语义操作尚未闭环。Chrome 还缺可核实提交与重定向最终 URL 的导航语义。全路径禁止宿主启动、默认屏回退、截图识别和伪造结果。
 
 installId 记录、引擎 registry 和非内置目录是进程内状态。Android 进程重启后非内置应用需重新登记，文件留存不能证明登记仍有效。BootstrapPersistence 只管理内置项，内置宿主引用可恢复，MCP 显式导入的 APK 目录变更也只在进程内。升级保留已有 workspace 和 seed 文件，真机要分别核对实际加载的指引与实时 tools/list。
 
 
-## final3 来源、图标与重启边界
+## final4 来源、图标与重启边界
 
 Chrome 预装 APK 首次校验时流式复制到 `filesDir/preinstalled/chrome/base.apk`，同时核对清单 SHA-256、包名、签名、版本和 ABI，并把真实路径、长度和校验收据持久化。以后只做文件存在、长度和清单收据的廉价校验。旧 `assets://` 记录会在下一次启动时迁移，路由仍保留 `assets://` 拒绝作为防御分支。应用宝下载文件使用 `filesDir/bootstrap/com.tencent.android.qqdownloader-<versionCode>.apk`，已有文件和记录有效时直接恢复 READY。
 
 CatalogBootstrap 在创建时同步读取三款记录。有效 READY 和 USER_REMOVED 会先种入 CatalogStore，再为缺失或廉价校验失败的单项提交异步工作。因此首帧快照可以完整，dsh READY 不执行 runtime prepare，Chrome 不重复复制/哈希，应用宝不重复下载。缺失一款不会把其他 READY 项打回 PENDING。
 
-桌面图标由记录来源选择。已落盘 APK 使用 `ApkIcon`，desktop 在线程池中通过归档 `ApplicationInfo` 读取图标并按路径、修改时间缓存。宿主引用使用 `PackageIcon`。dsh 使用深色品牌块。Chrome 和应用宝点击会登记 `ImportedFiles` 并调用 `MANUAL_FOREGROUND`，引擎不可用时完整报告 `ENGINE_UNAVAILABLE`，不回退宿主应用。真 guest 内核接入后可沿同一路由打开真实界面。
+桌面图标由记录来源选择。已落盘 APK 使用 `ApkIcon`，desktop 在线程池中通过归档 `ApplicationInfo` 读取图标并按路径、修改时间缓存。宿主引用使用 `PackageIcon`。dsh 使用深色品牌块。Chrome 和应用宝点击会登记 `ImportedFiles` 并调用 `MANUAL_FOREGROUND`，guest 启动失败时完整报告失败，不回退宿主应用或系统安装器。guest 真启动未经真机验证。Bcore `libblackbox.so` 当前是从旧 v0.4.81 包提取的预编译文件，尚未证明与 vendored 源码同源，待 NDK 正式重编，许可核查未闭环。
 
 为覆盖进程重启后首次手动点击，engine 的导入代次会读取 `filesDir/packages/<appId>` 中已发布的最高代次再递增，避免内存 registry 清空后撞上旧目录。这只解决登记目录冲突，不代表内核已经可用。

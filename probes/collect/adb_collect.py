@@ -17,7 +17,7 @@ from typing import Callable, Optional, Sequence
 from urllib.parse import urlparse
 
 
-PERF_FIELDS = ["pair_id", "app_id", "side", "launch_type", "status", "measurement_complete", "duration_ms", "first_frame_ms", "frames_total", "frames_late", "scroll_seconds", "run_minutes", "crash_count", "anr_count", "order_index", "temp_c", "refresh_hz", "timestamp_iso", "failure_reason"]
+PERF_FIELDS = ["pair_id", "app_id", "side", "launch_type", "actor", "status", "measurement_complete", "duration_ms", "first_frame_ms", "frames_total", "frames_late", "scroll_seconds", "run_minutes", "crash_count", "anr_count", "order_index", "temp_c", "refresh_hz", "timestamp_iso", "failure_reason"]
 
 
 def parse_launch_output(output: str) -> dict:
@@ -195,14 +195,16 @@ class AdbCollector:
     def call(self, *args: str) -> str:
         return self.runner(["adb", "shell", *args])
 
-    def collect(self, kind: str, package: str, app_id: str, side: str, pair_id: str, endpoint_url: Optional[str] = None, order_index: Optional[int] = None, scroll_seconds: Optional[float] = None, run_minutes: Optional[float] = None) -> tuple[Optional[dict], Optional[dict]]:
+    def collect(self, kind: str, package: str, app_id: str, side: str, pair_id: str, endpoint_url: Optional[str] = None, order_index: Optional[int] = None, scroll_seconds: Optional[float] = None, run_minutes: Optional[float] = None, actor: Optional[str] = None) -> tuple[Optional[dict], Optional[dict]]:
+        if actor not in {"manual", "agent"}:
+            raise ValueError("--actor {manual,agent} is required for collection")
         if scroll_seconds is not None and scroll_seconds <= 0:
             raise ValueError("scroll_seconds must be positive")
         if run_minutes is not None and (not math.isfinite(run_minutes) or run_minutes <= 0):
             raise ValueError("run_minutes must be positive")
         host_time = datetime.now(timezone.utc)
         now = host_time.isoformat().replace("+00:00", "Z")
-        common = {"pair_id": pair_id, "app_id": app_id, "side": side, "timestamp_iso": now, "evidence_level": "L0_HOST", "guest_ownership": "unverified_by_adb" if side == "container" else "host_package"}
+        common = {"pair_id": pair_id, "app_id": app_id, "side": side, "actor": actor, "timestamp_iso": now, "evidence_level": "L0_HOST", "guest_ownership": "unverified_by_adb" if side == "container" else "host_package"}
         if kind == "cold_launch":
             self.call("am", "force-stop", package)
             parsed = parse_launch_output(self.call("am", "start", "-W", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", package))
@@ -256,6 +258,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--package", required=True)
     parser.add_argument("--app-id", required=True)
     parser.add_argument("--side", choices=("native", "container"), required=True)
+    parser.add_argument("--actor", choices=("manual", "agent"), required=True, help="measurement actor; required for real collection")
     parser.add_argument("--pair-id", required=True)
     parser.add_argument("--endpoint-url")
     parser.add_argument("--order-index", type=int)
@@ -265,9 +268,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--net-jsonl", type=Path)
     args = parser.parse_args(argv)
     try:
-        perf, net = AdbCollector(subprocess_runner).collect(args.kind, args.package, args.app_id, args.side, args.pair_id, args.endpoint_url, args.order_index, args.scroll_seconds, args.run_minutes)
+        perf, net = AdbCollector(subprocess_runner).collect(args.kind, args.package, args.app_id, args.side, args.pair_id, args.endpoint_url, args.order_index, args.scroll_seconds, args.run_minutes, args.actor)
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
-        print(f"adb collection failed: {type(exc).__name__}", file=sys.stderr)
+        print(f"adb collection failed: {exc}", file=sys.stderr)
         return 2
     if perf is not None:
         path = args.perf_csv or Path("-")

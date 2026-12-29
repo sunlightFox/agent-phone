@@ -1,6 +1,6 @@
 # 离屏会话与「安装小红书」
 
-本文记录代码路径和待验收项。没有构建、真机或性能对照结论。当前生产装配提供 18 个 MCP 工具，包含 `probe_collect`，并沿用 `SingleAdapterEngine` 的默认 `UnavailableKernel`。它可以在容器内实际校验、登记包并创建数据空间。guest 内核未接通，第三方应用不能在容器 guest 内打开。MANUAL_DESKTOP 遇到 `ENGINE_UNAVAILABLE` 或 `UNSUPPORTED_MODE` 时可核对签名后启动宿主应用，宿主没有目标包时可拉起系统安装器。这个路径是设备宿主界面，不等于容器内打开。Agent 路径保持离屏 fail-closed。
+本文记录代码路径和待验收项。当前生产装配注册 20 个 MCP 工具，包含 `probe_collect`、`fs_list` 和 `fs_read`。app 将 `NewBlackboxKernel(BcoreBridge)` 注入 `SingleAdapterEngine`。手动桌面请求使用 guest `MANUAL_FOREGROUND`，失败时完整报告，不回退到宿主应用或系统安装器。Muse 已安装 NDK r29 正式版 `29.0.14206865`，并通过 Gradle `externalNativeBuild` 将 vendored Bcore 源码编译为 arm64 `libblackbox.so`（304,168 B，SHA-256 `2b8a491a4fd04f0450a882b7024778c3dc400fbd6f724127769fb27b0bca90fa`），已进入 final4 APK。上游钉定的 `29.0.13846066` 是较早修订。旧 v0.4.81 预编译库（343,320 B，SHA-256 `1087b168…`）已从 `engine/bcore/src/main/jniLibs` 移除，仅留作探针回退文件，不在 APK 内。真实 guest 启动、targetSdk 35 下隐藏 API 和跨进程 UI 通道尚未在设备验证，Bcore 许可核查未闭环。
 
 ## dsh 调用时序
 
@@ -35,7 +35,7 @@ dsh 是唯一 Agent。桌面与本机 MCP 共享进程内的 `AppServices`，包
 - 一次一个会话，STARTING 和 READY 时第二次打开返回 USER_ACTIVE。虚拟显示按宿主当次 displayMetrics 创建，限制为 OWN_CONTENT_ONLY，ImageReader 只消费并关闭缓冲。
 - 管理器在启动前登记期望 appId 和 SessionLease。路由确认装入代次后构造 `DisplayLease(appId, generation, displayId, leaseEpoch)`。后三者必须为正，0 是禁止的默认屏。引擎在调用 kernel 前核对实例和已登记代次。手动请求带租约或离屏请求缺少正确租约都返回 UNSUPPORTED_MODE。
 - Accepted 只说明引擎受理。合作式代理加载真实内容后检查 intent、epoch 和 decor 所在屏。注册表绑定当前应用、代次和窗口，等待附着、有效布局及正确 displayId。桥每次按租约重新解析活动窗口，在 UI 线程再次核对窗口、屏幕、树版本和句柄。旧固定窗口构造只为已有 instrumentation 探针保留。
-- Agent 用户接管、超时、启动拒绝、错屏或显示撤销后先阻断输入，再卸监听、关目标窗口、释放显示。Agent 请求绝不改用宿主前台重试。手动桌面在 guest 引擎打开失败时走独立宿主签名核对和宿主/安装器流程，不复用 Agent 租约路径。控件语义不可用时如实失败，无图像或坐标兜底。
+- Agent 用户接管、超时、启动拒绝、错屏或显示撤销后先阻断输入，再卸监听、关目标窗口、释放显示。Agent 请求绝不改用宿主前台重试。手动桌面也通过 guest `MANUAL_FOREGROUND` 请求打开，失败时保留完整错误。控件语义不可用时如实失败，无图像或坐标兜底。
 
 ## probe_collect 证据口径
 
@@ -59,11 +59,11 @@ dsh 是唯一 Agent。桌面与本机 MCP 共享进程内的 `AppServices`，包
 4. 两条路径分别在用户切往宿主草稿页持续输入后才发起离屏冷开，留存外部录像、输入计数、焦点和 IME 记录、目标显示编号以及 ui_inspect 原始回包。错屏、抢焦点、丢字或无法确认都停止。验证第二会话受阻、手动接管及 close 后旧句柄失效。
 5. 在 Wi-Fi、蜂窝和用户已有 VPN 或私人 DNS 设置下分别执行 probe_collect。由测试人员留存返回真值的截图及原始 JSON，核对设备实际状态和缺失原因。正式轮次与原生配对另按验收文档执行。
 
-## final3 真机反馈复测清单
+## final4 真机反馈复测清单
 
 1. 三个桌面图标都要留屏幕截图。dsh 应显示蓝底白色鲸形绘制图标，Chrome 和应用宝应来自宿主包或已校验 APK 归档图标，不应是灰色占位。若资产缺失或归档读取失败，记录目录路径和弹窗全文。
-2. 手动点击 Chrome 与应用宝，分别记录结果路径。宿主已装且包签名与目录记录相符时应打开宿主真界面。宿主未装但私有目录中有已校验 APK 时应显示系统安装器并明确提示「安装器已打开」，安装完成后再点图标。两者都是宿主设备界面，不冒充容器 guest 内打开。
-3. guest 内核接通并完成窗口归属验证后，手动打开应切回容器 guest 前台路径。Agent 请求始终只走离屏引擎路径，禁止宿主和安装器回退。
+2. 手动点击 Chrome 与应用宝，分别记录 guest `MANUAL_FOREGROUND` 的实际结果。失败时核对完整错误和无宿主/安装器回退。真实 guest 启动未经真机验证。
+3. Agent 请求走离屏引擎路径，手动请求走 guest 前台路径，两者都禁止宿主和安装器回退。
 4. 杀进程再启动，录屏桌面首帧，确认持久化 READY 时不闪装入区。清数据后首次启动应显示正常装入过程。
 5. 分别断网和移除一个已记录 APK 文件，再点击重试或启动应用。确认错误弹窗包含应用名、错误码、完整多行 message、appId、source、baseApkPath 与包名，长文案可选中，并通过「复制错误」粘贴核对。NotReady 与 Unsupported 同样检查完整显示。
 
@@ -71,7 +71,7 @@ dsh 是唯一 Agent。桌面与本机 MCP 共享进程内的 `AppServices`，包
 
 ## 未闭环与风险
 
-- 默认内核没有第三方 guest 执行能力。当前手动 Chrome/应用宝会按签名规则打开宿主应用或调系统安装器，尚不代表容器 guest 打开。同进程 cooperative 可接生命周期回调，真实 `:guest0` 和 `:guest1` 的静态钩子无法跨进程，需要 IPC 登记、窗口归属校验和语义桥。系统后台启动策略、后继窗口及焦点仍需实机验证。
+- `BcoreBridge` 已注入真实 Bcore 内核桥，但真实 `:guest0` 和 `:guest1` 的启动、跨进程 IPC 登记、窗口归属校验和语义桥未闭环。现有 app 使用同进程 `GuestViewBridge`，尚未接入真实 `GuestUiChannel`，没有以 `InProcessGuestUiChannel` 冒充跨进程实现。系统后台启动策略、后继窗口及焦点仍需实机验证。
 - 当前仓库工作树没有 `app/src/main/assets/preinstalled/chrome/base.apk`，也没有 dsh runtime manifest/zip。Chrome 预装落盘与 dsh 首次装入需要 Muse 打包时带入受信任资产。应用宝真实文案、搜索触发方式和下载开始信号未真机核验。关闭窗口后下载能否继续、scoped storage 可读范围与实际落点均待确认。下载接管只处理单 APK，缺必需 split 会拒绝。应用宝 CDN 的 Android UA 与官方详情页 Referer 已恢复，仍待真机复测。
 - 小红书没有钉死官方签名，只检查签名存在和历史连续性。首次信任和外部可读目录中文件的来源归属仍有风险。需要账号、许可或系统交互时不绕过。
 - 引擎登记与目录文件各自发布，进程在两次写入间被杀可能留下未关联文件。未完成任务没有跨进程自动续跑保证。性能、稳定性和网络对等均未测。

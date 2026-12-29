@@ -206,12 +206,28 @@ class ProbeCoreTest {
         assertEquals("\"comma, quote \"\" slash \\ line\nnext\"", ProbeSerialization.csvCell("comma, quote \" slash \\ line\nnext"))
     }
 
+    @Test fun actorSerializationAndUnavailableGuestPortStayExplicit() {
+        val row = mapOf("actor" to "manual")
+        val csv = ProbeSerialization.perfCsvHeader().split(',').zip(ProbeSerialization.perfCsvRow(row).split(',')).toMap()
+        assertEquals("manual", csv["actor"])
+        assertEquals("{\"actor\":\"manual\"}", ProbeSerialization.json(row))
+        assertEquals(null, UnavailableGuestProbePort.processIdentity()["pid"])
+        assertEquals(null, UnavailableGuestProbePort.launchCallbacks()["first_frame_ms"])
+        assertEquals(null, UnavailableGuestProbePort.frameSnapshot()["frames_total"])
+        assertEquals(listOf("guest_kernel_not_wired"), UnavailableGuestProbePort.networkSnapshot()["api_unavailable"])
+        assertEquals(null, UnavailableGuestProbePort.exitReason()["exit_reason"])
+        val container = guestOwnershipFields("container", false)
+        assertEquals("unverified", container["guest_ownership"])
+        assertEquals(listOf("guest_kernel_not_wired"), container["api_unavailable"])
+    }
+
     @Test fun toolRequestDefaultsEvidenceAndRejectsInvalidArguments() {
         var captured: ProbeRequest? = null
         val collector = ProbeCollector { request -> captured = request; mapOf("sample" to "ok") }
         val result = ProbeTools.collect(collector, mapOf("kind" to "cold_launch", "appId" to "reader", "pairId" to "p1", "side" to "native"))
         assertEquals("ok", result["sample"])
         assertEquals(EvidenceLevel.UNKNOWN, captured?.evidenceLevel)
+        assertEquals("unknown", captured?.actor)
         try {
             ProbeTools.collect(collector, mapOf("kind" to "invented", "appId" to "reader", "pairId" to "p1", "side" to "native"))
             fail("invalid kind must be rejected")

@@ -9,28 +9,12 @@ import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
 import android.view.KeyEvent
-import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import dev.agentphone.bridge.*
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
-
-fun interface InputInjector {
-    /** Dispatches only to this decor root. Caller retains ownership and must recycle every MotionEvent. */
-    fun dispatchToWindowRoot(root: View, events: List<android.view.MotionEvent>): Boolean
-}
-
-/** Touches are routed only through the supplied decor root. MotionEvents remain caller-owned. */
-class WindowLocalInputInjector : InputInjector {
-    override fun dispatchToWindowRoot(root: View, events: List<MotionEvent>): Boolean {
-        if (events.isEmpty()) return false
-        val width = root.width.toFloat(); val height = root.height.toFloat()
-        if (width <= 0 || height <= 0 || events.any { it.x < 0 || it.y < 0 || it.x >= width || it.y >= height }) return false
-        return events.all { root.dispatchTouchEvent(it) }
-    }
-}
 
 private sealed interface GuestTarget {
     data class ViewTarget(val view: View) : GuestTarget
@@ -103,8 +87,9 @@ class GuestViewBridge(
         val root = activity?.window?.decorView
         if (activity == null || root == null || id == null || activity.isFinishing || activity.isDestroyed ||
             !root.isAttachedToWindow) return PortResult(code = ErrorCode.NOT_READY, message = "Guest window unavailable")
-        if (!valid(lease) || requested != null && requested != id) {
-            return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "Window changed")
+        if (!valid(lease)) return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "Lease expired")
+        if (requested != null && requested != id) {
+            return PortResult(code = ErrorCode.STALE_TREE, message = "Window changed; read the new window tree")
         }
         expectedDisplay()?.let {
             if (DisplayLaunchPolicy.verify(it, root.display?.displayId) != null) {
@@ -258,7 +243,12 @@ class GuestViewBridge(
                         is GuestTarget.VirtualTarget -> virtualInfo?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) == true
                     }
                 }
-                UiAction.Back -> { val now = android.os.SystemClock.uptimeMillis(); root.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0)); root.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0)) }
+                UiAction.Back -> {
+                    val now = android.os.SystemClock.uptimeMillis()
+                    val down = root.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0))
+                    val up = root.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0))
+                    down || up
+                }
             }
             virtualInfo?.recycle()
             if (!dispatched) ActionResult.Rejected(ErrorCode.UNSUPPORTED_SEMANTICS, if (actualTarget is GuestTarget.VirtualTarget) "Virtual-node action was rejected. Public in-process APIs cannot obtain virtualViewId, so virtual-node actions may be unavailable" else "Target does not expose requested semantic action")
@@ -270,7 +260,8 @@ class GuestViewBridge(
                 try {
                     if (read == null || read.isPassword || view.isPasswordInput()) {
                         ActionResult.DispatchedUnverified("Text dispatched; field cannot be read back")
-                    } else if (read.text?.toString() == (request.action as UiAction.SetText).value) {
+                    } else if ((read.text?.toString() ?: (view as? android.widget.TextView)?.text?.toString()) ==
+                        (request.action as UiAction.SetText).value) {
                         ActionResult.Verified("Target text matched requested value", revision.get())
                     } else ActionResult.DispatchedUnverified("Text dispatched; read-back did not match")
                 } finally {
@@ -280,11 +271,21 @@ class GuestViewBridge(
         } } catch (_: TimeoutException) { ActionResult.UnknownOutcome("UI dispatch timed out; do not replay operation") }
         catch (_: RuntimeException) { ActionResult.UnknownOutcome("UI dispatch interrupted; read back before retrying") }
         if (result !is ActionResult.DispatchedUnverified || calledOnMain || request.action is UiAction.SetText) return result
-        while (System.nanoTime() < deadline && revision.get() == initialRevision) {
+        while (System.nanoTime() < deadline && revision.get() == initialRevision && windowIdProvider() == request.windowId) {
             try { Thread.sleep(20) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); break }
         }
-        if (!valid(request.lease) || windowIdProvider() != request.windowId) {
+        if (!valid(request.lease)) {
             return ActionResult.UnknownOutcome("Guest window changed during read-back")
+        }
+        if (windowIdProvider() != request.windowId) {
+            val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+            if (remaining > 0) {
+                val successor = inspect(InspectRequest(request.lease), remaining).value
+                if (successor != null && successor.windowId == windowIdProvider()) {
+                    return ActionResult.Verified("Guest window changed after semantic action", successor.treeRevision)
+                }
+            }
+            return ActionResult.UnknownOutcome("Guest window changed but successor tree could not be read")
         }
         val current = revision.get()
         return if (current != initialRevision) ActionResult.Verified("Tree revision changed after semantic action", current)

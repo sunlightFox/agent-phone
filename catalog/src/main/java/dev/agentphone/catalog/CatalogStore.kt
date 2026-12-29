@@ -26,9 +26,16 @@ data class CatalogRecord(
     val binding: EngineBinding? = null,
 )
 
+/** Derive the icon from the published source, including after a move or a host update. */
+internal fun CatalogRecord.withReadyIcon(): CatalogRecord {
+    if (!ready) return this
+    val icon = IconSource.forRecord(source, packageName, baseApkPath?.takeIf { it.startsWith("/") }, iconSource)
+    return if (icon == iconSource) this else copy(iconSource = icon)
+}
+
 /** Synchronized, main-process single-writer catalog. */
 class CatalogStore(initial: List<CatalogRecord> = BuiltInApps.all) {
-    private val records = initial.associateBy { it.appId }.toMutableMap()
+    private val records = initial.associate { it.appId to it.withReadyIcon() }.toMutableMap()
     private val states = initial.associate { it.appId to BootstrapState(it.appId, BootstrapPhase.PENDING, source = it.source) }.toMutableMap()
     private val removed = mutableSetOf<AppId>()
     private val listeners = mutableSetOf<(DesktopCatalogSnapshot) -> Unit>()
@@ -48,8 +55,9 @@ class CatalogStore(initial: List<CatalogRecord> = BuiltInApps.all) {
     }
     @Synchronized fun upsert(record: CatalogRecord, state: BootstrapState) {
         require(record.appId == state.appId)
-        if (records[record.appId] == record && states[record.appId] == state) return
-        records[record.appId] = record
+        val published = record.withReadyIcon()
+        if (records[record.appId] == published && states[record.appId] == state) return
+        records[record.appId] = published
         states[record.appId] = state
         if (state.phase == BootstrapPhase.USER_REMOVED) removed += record.appId
         else if (state.phase == BootstrapPhase.READY) removed -= record.appId
@@ -73,10 +81,7 @@ class CatalogStore(initial: List<CatalogRecord> = BuiltInApps.all) {
     private fun publish() { generation++; val s = makeSnapshot(); listeners.toList().forEach { it(s) } }
     private fun makeSnapshot(): DesktopCatalogSnapshot {
         val entries = records.values.filter { it.ready && it.appId !in removed && states[it.appId]?.phase == BootstrapPhase.READY }
-            .map {
-                val icon = IconSource.forRecord(it.source, it.packageName, it.baseApkPath, it.iconSource)
-                DesktopEntry(it.appId, it.displayName, icon, it.sortOrder)
-            }
+            .map { DesktopEntry(it.appId, it.displayName, it.iconSource, it.sortOrder) }
         val builtInStates = BuiltInApps.all.map { base ->
             states[base.appId] ?: BootstrapState(base.appId, BootstrapPhase.PENDING, source = base.source)
         }

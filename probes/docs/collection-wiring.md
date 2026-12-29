@@ -25,10 +25,12 @@ ProbeTools.register(toolRegistry, collector)
 ```
 
 The `probe_collect` schema accepts `kind`, `appId`, `packageName`, `pairId`,
-`side`, `endpointUrl`, `evidenceLevel`, `launchType`, `timeoutMs`,
+`side`, `actor`, `endpointUrl`, `evidenceLevel`, `launchType`, `timeoutMs`,
 `durationSeconds`, `scrollSeconds`, `frameSource`, `windowMinutes`,
 `runMinutes`, and `orderIndex`. Required fields are `kind`, `appId`, `pairId`,
-and `side`.
+and `side`. Actor is optional in the tool and defaults to `unknown`, which is
+marked unavailable for redline evaluation. New captures should provide
+`manual` or `agent`.
 Kinds are `network`, `cold_launch`, `frames`, and `crash_count`. The caller
 supplies the evidence level. Device fingerprint, API, ABI, and refresh rate
 are metadata only and never select or upgrade that level.
@@ -145,19 +147,19 @@ one round and keep original failures. Run from the repository root:
 ```sh
 python3 probes/collect/adb_collect.py --kind cold_launch \
   --package com.example.reader --app-id reader --side native \
-  --pair-id reader-cold-001 --order-index 1 --perf-csv /tmp/perf.csv
+  --actor agent --pair-id reader-cold-001 --order-index 1 --perf-csv /tmp/perf.csv
 python3 probes/collect/adb_collect.py --kind cold_launch \
   --package com.example.reader.guest --app-id reader --side container \
-  --pair-id reader-cold-001 --order-index 2 --perf-csv /tmp/perf.csv
+  --actor agent --pair-id reader-cold-001 --order-index 2 --perf-csv /tmp/perf.csv
 python3 probes/collect/adb_collect.py --kind frames \
   --package com.example.reader --app-id reader --side native \
-  --pair-id reader-frame-001 --scroll-seconds 60 --perf-csv /tmp/perf.csv
+  --actor manual --pair-id reader-frame-001 --scroll-seconds 60 --perf-csv /tmp/perf.csv
 python3 probes/collect/adb_collect.py --kind crash_count \
   --package com.example.reader --app-id reader --side native \
-  --pair-id reader-stability-001 --run-minutes 30 --perf-csv /tmp/perf.csv
+  --actor manual --pair-id reader-stability-001 --run-minutes 30 --perf-csv /tmp/perf.csv
 python3 probes/collect/adb_collect.py --kind network \
   --package com.example.reader --app-id reader --side native \
-  --pair-id reader-net-001 --endpoint-url https://probe.example/echo \
+  --actor agent --pair-id reader-net-001 --endpoint-url https://probe.example/echo \
   --net-jsonl /tmp/net.jsonl
 ```
 
@@ -195,6 +197,25 @@ or a continuous 30-minute run. Omitting either duration leaves that sample
 incomplete in the existing validator.
 
 ## Real Device Procedure
+
+The paired runner constructs ABBA order as native/container/container/native
+across each two pair IDs, with monotonically increasing order indices. Actors
+are separated by run and by report grouping. Example dry-run invocation:
+
+```sh
+python3 probes/collect/paired_run.py --app-id reader \
+  --native-package com.example.reader --container-package com.example.reader.guest \
+  --actor agent --rounds 20 --serial DEVICE_SERIAL --dry-run \
+  --evidence-level L0_HOST --perf-csv /tmp/perf.csv --meta /tmp/meta.json
+```
+
+Real collection preflights adb authorization and both package installations.
+The `manual` actor receives a per-round confirmation prompt. `agent` uses the
+adb launch path. Neither route proves that a package runs inside a guest.
+Frame/stability prompts require an external harness or operator to provide the
+actual activity window. The script records supplied intervals and does not
+fake scrolling or continuous app uptime. Metadata leaves unavailable battery,
+temperature, refresh, and version values null and lists unavailable APIs.
 
 1. Freeze device, app versions, signatures, cache, account, permissions, ABI,
    network policy, display refresh, and the read-only app page. Record
@@ -235,6 +256,24 @@ Do not use this example value until it describes the actual acquisition. A
 metadata string does not authenticate the device or promote a sample.
 
 ## Evidence and Open Work
+
+### Guest engine lane collection points
+
+`GuestProbePort` is the pure Kotlin boundary added to `probe-collector`.
+`UnavailableGuestProbePort` returns nulls and `guest_kernel_not_wired` until
+the engine supplies real observations. For container samples without an
+injected port, `guest_ownership=unverified` is emitted. Engine wiring checklist:
+
+| Signal | Provider | Required representation |
+|---|---|---|
+| Guest process identity | Engine process supervisor | Real guest pid and process name |
+| Launch dispatch, first frame, interactive | Engine launch adapter and actual callbacks | Feed `LaunchTimer`; timestamps use `SystemClock.elapsedRealtime()` milliseconds |
+| Guest frame counts | Guest window/surface instrumentation | FrameMetrics or equivalent counters, with guest surface scope explicitly labeled |
+| Guest network | Guest network stack observer | Existing network field structure, with unavailable fields left null |
+| Guest exit reason | Engine process supervisor | Actual exit reason and timestamp, no inferred zero |
+
+Frame source scope must distinguish guest window/surface from collector process.
+No engine/offscreen implementation is included in this module.
 
 The evidence levels are `L0_SYNTHETIC`, `L0_HOST`, `L1_EMULATOR`,
 `L2_PHYSICAL`, `L3_XIAOMI14`, and `UNKNOWN`. The collector defaults to

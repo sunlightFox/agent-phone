@@ -19,6 +19,8 @@ import dev.agentphone.contracts.LaunchResult
 import dev.agentphone.desktop.DesktopScreen
 import dev.agentphone.desktop.rememberHostAppearance
 import dev.agentphone.engine.SingleAdapterEngine
+import dev.agentphone.engine.blackbox.BcoreBridge
+import dev.agentphone.engine.blackbox.NewBlackboxKernel
 import dev.agentphone.engine.api.DisplayLease
 import dev.agentphone.engine.api.InstallRequest
 import dev.agentphone.engine.api.OpenMode
@@ -38,7 +40,10 @@ class MainActivity : ComponentActivity() {
 
         @Synchronized
         internal fun engineAdapterFor(context: Context): SingleAdapterEngine =
-            engineAdapter ?: SingleAdapterEngine(context.applicationContext).also { engineAdapter = it }
+            engineAdapter ?: SingleAdapterEngine(
+                context.applicationContext,
+                NewBlackboxKernel(BcoreBridge(context.applicationContext)),
+            ).also { engineAdapter = it }
 
         @Synchronized
         internal fun engineFor(context: Context): ManagedEngine = engineInstance ?: object : ManagedEngine {

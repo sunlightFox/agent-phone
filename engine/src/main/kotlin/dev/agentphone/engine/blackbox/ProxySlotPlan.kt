@@ -2,13 +2,14 @@ package dev.agentphone.engine.blackbox
 
 import dev.agentphone.contracts.AppId
 
-/** One private process and one component of each kind per slot. */
-class ProxySlotPlan {
-    class Slot internal constructor(val index: Int, val appId: AppId, val generation: Long) {
-        val processName: String = ":guest$index"
-    }
+/** Generation reservations. Bcore assigns actual process IDs independently. */
+class ProxySlotPlan(
+    count: Int = PROCESS_COUNT,
+    private val prefix: String = ":guest",
+) {
+    class Slot internal constructor(val index: Int, val appId: AppId, val generation: Long, val processName: String)
 
-    private val slots = arrayOfNulls<Slot>(PROCESS_COUNT)
+    private val slots = arrayOfNulls<Slot>(count)
 
     @Synchronized
     fun find(appId: AppId): Slot? = slots.firstOrNull { it?.appId == appId }
@@ -20,7 +21,7 @@ class ProxySlotPlan {
         find(appId)?.let { return it.takeIf { slot -> slot.generation == generation } }
         val index = slots.indexOfFirst { it == null }
         if (index < 0) return null
-        return Slot(index, appId, generation).also { slots[index] = it }
+        return Slot(index, appId, generation, "$prefix$index").also { slots[index] = it }
     }
 
     @Synchronized

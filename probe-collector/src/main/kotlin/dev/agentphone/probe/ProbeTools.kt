@@ -16,7 +16,7 @@ object ProbeTools {
     private val number = JsonSchema(JsonType.NUMBER)
 
     fun collect(collector: ProbeCollector, arguments: Map<String, Any?>): Map<String, Any?> {
-        val allowed = setOf("kind", "appId", "packageName", "pairId", "side", "endpointUrl", "evidenceLevel", "launchType", "timeoutMs", "durationSeconds", "orderIndex", "scrollSeconds", "frameSource", "windowMinutes", "runMinutes")
+        val allowed = setOf("kind", "appId", "packageName", "pairId", "side", "actor", "endpointUrl", "evidenceLevel", "launchType", "timeoutMs", "durationSeconds", "orderIndex", "scrollSeconds", "frameSource", "windowMinutes", "runMinutes")
         require(arguments.keys.all { it in allowed }) { "unknown probe parameter" }
         val kind = arguments.requiredString("kind")
         require(kind in setOf("network", "cold_launch", "frames", "crash_count")) { "unsupported kind" }
@@ -28,6 +28,7 @@ object ProbeTools {
             packageName = arguments.optionalString("packageName"),
             pairId = arguments.requiredString("pairId"),
             side = arguments.requiredString("side"),
+            actor = arguments.optionalString("actor") ?: "unknown",
             endpointUrl = arguments.optionalString("endpointUrl"),
             evidenceLevel = level,
             launchType = arguments.optionalString("launchType") ?: "cold_all",
@@ -40,6 +41,7 @@ object ProbeTools {
             runMinutes = arguments.optionalNumber("runMinutes"),
         )
         require(request.side == "native" || request.side == "container") { "side must be native or container" }
+        require(request.actor in setOf("manual", "agent", "unknown")) { "actor must be manual, agent, or unknown" }
         require(request.timeoutMs > 0) { "timeoutMs must be positive" }
         require(request.durationSeconds > 0) { "durationSeconds must be positive" }
         require(request.windowMinutes > 0) { "windowMinutes must be positive" }
@@ -59,7 +61,7 @@ object ProbeTools {
     fun register(registry: ToolRegistry, collector: ProbeCollector) {
         val properties = linkedMapOf(
             "kind" to string, "appId" to string, "packageName" to string, "pairId" to string,
-            "side" to string, "endpointUrl" to string, "evidenceLevel" to string,
+            "side" to string, "actor" to JsonSchema(JsonType.STRING, enumValues = listOf("manual", "agent")), "endpointUrl" to string, "evidenceLevel" to string,
             "launchType" to string, "timeoutMs" to number, "durationSeconds" to number,
             "orderIndex" to number, "scrollSeconds" to number, "frameSource" to string, "windowMinutes" to number,
             "runMinutes" to number,

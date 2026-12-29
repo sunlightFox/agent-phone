@@ -218,7 +218,7 @@ private fun perform(guest: GuestBridge, request: UiActionRequest): ToolResult {
             content["status"] = "unknown_outcome"
             content["detail"] = outcome.detail
             content["nextStep"] = "不要重放动作，先调用 session_status 和 ui_snapshot"
-            ErrorCode.UNKNOWN_OUTCOME
+            outcome.code
         }
     }
     content["code"] = code?.name

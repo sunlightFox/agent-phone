@@ -86,12 +86,18 @@ class CatalogTest {
         )
         records.forEach { persistence.write(it.appId, PersistedItem.fromReady(it, 3)) }
         val store = CatalogStore()
+        val chrome = FakeChrome(manifest, chromeBytes)
+        val downloader = FakeDownloader(temp.root)
+        var prepares = 0
         val coordinator = BootstrapCoordinator(store, FakeHost(), object : DshRuntimeProbe {
             override fun isCurrent() = true
-            override fun runtime() = error("READY restore must not prepare runtime")
-        }, FakeChrome(manifest, chromeBytes), object : DownloadConfigurationProbe {
+            override fun runtime(): DshRuntimeStatus {
+                prepares++
+                error("READY restore must not prepare runtime")
+            }
+        }, chrome, object : DownloadConfigurationProbe {
             override fun config(appId: AppId) = null
-        }, FakeDownloader(temp.root), persistence, object : ArchiveInspector {
+        }, downloader, persistence, object : ArchiveInspector {
             override fun inspect(file: File) = if (file.absolutePath == chromeFile.absolutePath) chromeArchive()
                 else packageInfo(marketConfig.packageName)
         }, DirectExecutor(), filesDir)
@@ -99,6 +105,9 @@ class CatalogTest {
         val initial = store.snapshot()
         assertTrue(initial.bootstrap.isComplete)
         assertEquals(3, initial.entries.size)
+        assertEquals(records.map { it.appId }, initial.entries.map { it.appId })
+        assertEquals(IconSource.BuiltIn("dsh"), initial.entries.first().iconSource)
+        initial.entries.forEach { assertEquals(it.iconSource, store.record(it.appId)?.iconSource) }
         assertEquals(IconSource.PackageIcon("com.android.chrome", chromeFile.absolutePath),
             initial.entries.single { it.appId == BuiltInApps.CHROME.appId }.iconSource)
         assertEquals(IconSource.PackageIcon(marketConfig.packageName, marketFile.absolutePath),
@@ -107,6 +116,9 @@ class CatalogTest {
         val phases = mutableListOf<BootstrapPhase>()
         store.subscribe { snapshot -> snapshot.bootstrap.states.forEach { phases += it.phase } }
         coordinator.start()
+        assertEquals(0, prepares)
+        assertEquals(0, chrome.copies)
+        assertEquals(0, downloader.calls)
         assertEquals(generation, store.snapshot().generation)
         assertTrue(store.snapshot().bootstrap.isComplete)
         assertFalse(phases.any { it in setOf(BootstrapPhase.PENDING, BootstrapPhase.PREPARING, BootstrapPhase.VERIFYING) })
@@ -295,6 +307,7 @@ class BootstrapCoordinatorTest {
         persistence: BootstrapPersistence = MemoryPersistence(),
         filesDir: File = temp.newFolder(),
         dshStatus: DshRuntimeStatus = DshRuntimeStatus(dshReady, "r1"),
+        executor: Executor = DirectExecutor(),
         archive: (File) -> HostPackageInfo? = { f ->
             if (Sha256.hex(f) == manifest.sha256) chromeArchive() else packageInfo(marketConfig.packageName)
         },
@@ -302,7 +315,7 @@ class BootstrapCoordinatorTest {
         val store = CatalogStore()
         val cfg = object : DownloadConfigurationProbe { override fun config(appId: AppId) = config }
         val inspector = object : ArchiveInspector { override fun inspect(file: File) = archive(file) }
-        val c = BootstrapCoordinator(store, host, object : DshRuntimeProbe { override fun runtime() = dshStatus }, chrome, cfg, downloader, persistence, inspector, DirectExecutor(), filesDir)
+        val c = BootstrapCoordinator(store, host, object : DshRuntimeProbe { override fun runtime() = dshStatus }, chrome, cfg, downloader, persistence, inspector, executor, filesDir)
         return store to c
     }
     @Test fun dynamicRestoreChecksBothSourcesAndReadsLegacyMetadata() {
@@ -323,7 +336,10 @@ class BootstrapCoordinatorTest {
             c.start()
             return store
         }
-        assertEquals(5, restore(info).snapshot().entries.single { it.appId == id }.sortOrder)
+        val movedHost = info.copy(sourceDir = "/host/updated/base.apk")
+        val restored = restore(movedHost)
+        assertEquals(5, restored.snapshot().entries.single { it.appId == id }.sortOrder)
+        assertEquals(IconSource.PackageIcon(pkg, movedHost.sourceDir), restored.record(id)?.iconSource)
         assertEquals("HOST_SOURCE_MISSING", restore(null).state(id)?.error?.code)
         val file = temp.newFile("dynamic.apk")
         saved.write(id, item.copy(source = BootstrapSource.OFFICIAL_DOWNLOAD,
@@ -340,6 +356,11 @@ class BootstrapCoordinatorTest {
         assertEquals(BootstrapPhase.READY, store.state(BuiltInApps.CHROME.appId)?.phase)
         assertEquals(BootstrapSource.PREINSTALLED_PACKAGE, store.state(BuiltInApps.CHROME.appId)?.source)
         assertEquals(BootstrapSource.HOST_REFERENCE, store.state(BuiltInApps.QQ_DOWNLOADER.appId)?.source)
+        val chrome = requireNotNull(store.record(BuiltInApps.CHROME.appId))
+        assertTrue(File(requireNotNull(chrome.baseApkPath)).isAbsolute)
+        assertEquals(IconSource.PackageIcon(manifest.packageName, chrome.baseApkPath), chrome.iconSource)
+        assertEquals(IconSource.PackageIcon(marketConfig.packageName, host.market!!.sourceDir),
+            store.record(BuiltInApps.QQ_DOWNLOADER.appId)?.iconSource)
     }
     @Test fun chromeRejectsHashSignerAbiAndMissingManifest() {
         val cases = listOf(
@@ -394,6 +415,7 @@ class BootstrapCoordinatorTest {
             coordinator.start()
             assertEquals(BootstrapPhase.READY, store.state(id)?.phase)
             assertEquals(BootstrapSource.HOST_REFERENCE, store.state(id)?.source)
+            assertEquals(IconSource.PackageIcon(manifest.packageName, newer.sourceDir), store.record(id)?.iconSource)
             assertEquals(newer.versionName, store.record(id)?.versionName)
             assertEquals(newer.versionCode, requireNotNull(store.record(id)?.versionCode))
         }
@@ -501,6 +523,16 @@ class BootstrapCoordinatorTest {
         assertFalse(migrated.baseApkPath!!.startsWith("assets://"))
         assertEquals(migrated.baseApkPath, persistence.read(BuiltInApps.CHROME.appId)?.baseApkPath)
         assertEquals(BootstrapPhase.READY, store.state(BuiltInApps.QQ_DOWNLOADER.appId)?.phase)
+
+        val (restored, restart) = fixture(persistence = persistence, filesDir = files, config = marketConfig,
+            executor = Executor { throw AssertionError("Migration must not schedule any bootstrap work twice") })
+        val first = restored.snapshot()
+        assertEquals(store.snapshot().entries, first.entries)
+        assertTrue(first.bootstrap.isComplete)
+        assertEquals(IconSource.PackageIcon(manifest.packageName, migrated.baseApkPath),
+            restored.record(BuiltInApps.CHROME.appId)?.iconSource)
+        restart.start()
+        assertEquals(first.generation, restored.snapshot().generation)
     }
 
     @Test fun removedMarkerIsRestoredBeforeWorkIsQueued() {
@@ -620,7 +652,9 @@ class BootstrapCoordinatorTest {
         val persistence = FileBootstrapPersistence(directory)
         val downloader = FakeDownloader(temp.root)
         val filesDir = temp.newFolder("market-stable")
-        fun newSession() = fixture(config = marketConfig, downloader = downloader, persistence = persistence, filesDir = filesDir)
+        val chrome = FakeChrome(manifest, chromeBytes)
+        fun newSession(executor: Executor = DirectExecutor()) = fixture(chrome = chrome, config = marketConfig,
+            downloader = downloader, persistence = persistence, filesDir = filesDir, executor = executor)
 
         val (first, initial) = newSession()
         initial.start()
@@ -628,26 +662,38 @@ class BootstrapCoordinatorTest {
         assertTrue(record.ready)
         assertEquals(BootstrapSource.OFFICIAL_DOWNLOAD, record.source)
         assertEquals(1, downloader.calls)
+        assertEquals(IconSource.PackageIcon(marketConfig.packageName, record.baseApkPath), record.iconSource)
         assertEquals(record, persistence.read(id)?.restore(BuiltInApps.QQ_DOWNLOADER))
         assertFalse(directory.listFiles().orEmpty().any { it.name.endsWith(".tmp") })
 
-        val (second, restarted) = newSession()
+        val (second, restarted) = newSession(Executor { throw AssertionError("READY must not queue workers") })
+        val firstFrame = second.snapshot()
+        assertEquals(first.snapshot().entries, firstFrame.entries)
+        assertTrue(firstFrame.bootstrap.isComplete)
         restarted.start()
+        assertEquals(firstFrame.generation, second.snapshot().generation)
         assertEquals(1, downloader.calls)
         assertEquals(BootstrapPhase.READY, second.state(id)?.phase)
         assertEquals(record, second.record(id))
         assertTrue(second.snapshot().bootstrap.isComplete)
 
         assertTrue(File(requireNotNull(record.baseApkPath)).delete())
+        val unaffected = firstFrame.entries.filterNot { it.appId == id }
         val (third, missing) = newSession()
+        val subscription = third.subscribe { snapshot ->
+            assertEquals(unaffected, snapshot.entries.filterNot { it.appId == id })
+            assertTrue(snapshot.bootstrap.states.filterNot { it.appId == id }.all { it.phase == BootstrapPhase.READY })
+        }
         missing.start()
+        subscription.close()
+        assertEquals(1, chrome.copies)
         assertEquals(1, downloader.calls)
         assertEquals(BootstrapPhase.FAILED, third.state(id)?.phase)
         assertEquals("DOWNLOAD_SOURCE_MISSING", third.state(id)?.error?.code)
         assertTrue(third.state(id)?.error?.retryable == true)
         assertTrue(third.snapshot().entries.none { it.appId == id })
 
-        val (stillMissing, restartBeforeRetry) = newSession()
+        val (stillMissing, restartBeforeRetry) = newSession(Executor { throw AssertionError("Must wait for explicit retry") })
         restartBeforeRetry.start()
         assertEquals(1, downloader.calls)
         assertEquals(BootstrapPhase.FAILED, stillMissing.state(id)?.phase)
@@ -657,6 +703,34 @@ class BootstrapCoordinatorTest {
         assertEquals(BootstrapPhase.READY, third.state(id)?.phase)
         assertEquals(1, third.state(id)?.attempt)
         assertEquals(marketApkPath(filesDir, record.versionCode!!).absolutePath, third.record(id)?.baseApkPath)
+    }
+
+    @Test fun missingChromeQueuesOnlyItsRepairWhileDshAndDownloadedMarketStayReady() {
+        val saved = FileBootstrapPersistence(temp.newFolder("saved"))
+        val downloader = FakeDownloader(temp.root)
+        val chrome = FakeChrome(manifest, chromeBytes)
+        fun session(executor: Executor) = fixture(chrome = chrome, config = marketConfig,
+            persistence = saved, filesDir = filesDir, downloader = downloader, executor = executor)
+        val (initial, start) = session(DirectExecutor())
+        start.start()
+        val id = BuiltInApps.CHROME.appId
+        val file = File(requireNotNull(initial.record(id)?.baseApkPath))
+        assertTrue(file.delete())
+        val otherEntries = initial.snapshot().entries.filterNot { it.appId == id }
+        assertEquals(2, otherEntries.size)
+        val work = mutableListOf<Runnable>()
+        val (store, restart) = session(Executor { work.add(it) })
+        store.subscribe { snapshot ->
+            assertEquals(otherEntries, snapshot.entries.filterNot { it.appId == id })
+            assertTrue(snapshot.bootstrap.isComplete)
+        }
+        restart.start()
+        assertFalse(file.exists())
+        work.single().run()
+        assertTrue(file.isFile)
+        assertEquals(2, chrome.copies)
+        assertEquals(1, downloader.calls)
+        assertEquals(initial.snapshot().entries, store.snapshot().entries)
     }
 
     @Test fun legacyDownloadWithoutAPathDownloadsOnceAndIsReusedOnRestart() {

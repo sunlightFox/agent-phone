@@ -39,7 +39,7 @@ internal fun LaunchResultDialog(
         },
         dismissButton = {
             TextButton(onClick = { clipboard.setText(AnnotatedString(diagnostic.body)) }) {
-                Text(if (diagnostic.installerNotice) "复制信息" else "复制错误")
+                Text("复制错误")
             }
         },
     )

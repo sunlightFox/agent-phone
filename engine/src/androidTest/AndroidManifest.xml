@@ -2,4 +2,7 @@
     <instrumentation
         android:name="dev.agentphone.engine.guest.ProbeInstrumentation"
         android:targetPackage="dev.agentphone.engine" />
+    <instrumentation
+        android:name="dev.agentphone.engine.guest.BcoreProbeInstrumentation"
+        android:targetPackage="dev.agentphone.engine" />
 </manifest>

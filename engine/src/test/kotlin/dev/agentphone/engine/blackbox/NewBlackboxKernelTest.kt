@@ -79,6 +79,17 @@ class NewBlackboxKernelTest {
     }
 
     @Test
+    fun bridgeLaunchFailureIsTerminalWithoutAnUnavailableFallbackCode() {
+        val bridge = FakeBridge(available = true).apply { failLaunch = true }
+        val installed = installed()
+        val kernel = NewBlackboxKernel(bridge)
+        assertEquals(EngineResult.Completed, kernel.register(installed))
+        val failed = kernel.open(installed, OpenMode.MANUAL_FOREGROUND) as OpenResult.Failed
+        assertEquals(InstallErrorCode.IO_FAILURE, failed.code)
+        assertTrue(bridge.launchAttempted)
+    }
+
+    @Test
     fun processSlotsBindGenerationAndFailClosedWhenExhausted() {
         val slots = ProxySlotPlan()
         val first = slots.allocate(AppId("one"), 1)
@@ -114,11 +125,15 @@ class NewBlackboxKernelTest {
     private class FakeBridge(private val available: Boolean) : BlackBoxBridge {
         data class Launch(val appId: AppId, val mode: OpenMode, val displayId: Int?)
         val launched = mutableListOf<Launch>()
+        var failLaunch = false
+        var launchAttempted = false
 
         override fun isAvailable() = available
         override fun bridgeCapabilities() = EngineCapabilities(true, true, true, true, "fake")
         override fun install(installed: InstalledPackage) = EngineResult.Completed
         override fun launch(appId: AppId, mode: OpenMode, displayId: Int?): OpenResult {
+            launchAttempted = true
+            check(!failLaunch) { "launch failed" }
             launched += Launch(appId, mode, displayId)
             return OpenResult.Accepted(appId, 1)
         }

@@ -1,5 +1,6 @@
 package dev.agentphone.app
 
+import dev.agentphone.catalog.BuiltInApps
 import dev.agentphone.catalog.CatalogRecord
 import dev.agentphone.contracts.AppId
 import dev.agentphone.contracts.BootstrapError
@@ -7,7 +8,6 @@ import dev.agentphone.contracts.BootstrapPhase
 import dev.agentphone.contracts.BootstrapSource
 import dev.agentphone.contracts.BootstrapState
 import dev.agentphone.contracts.IconSource
-import dev.agentphone.contracts.LaunchPath
 import dev.agentphone.contracts.LaunchOrigin
 import dev.agentphone.contracts.LaunchRequest
 import dev.agentphone.contracts.LaunchResult
@@ -241,24 +241,58 @@ class AndroidDesktopEntryRouterTest {
     }
 
     @Test
-    fun manualEngineUnavailableCanUseHostOrInstallerFallbackButAgentNeverDoes() {
-        val hostResult = LaunchResult.Accepted(guestId, LaunchPath.HOST_APP)
-        val hostFixture = Fixture(manualFallback = ManualOpenFallback { hostResult })
-        hostFixture.engine.openBehavior = { OpenResult.Failed(it, InstallErrorCode.ENGINE_UNAVAILABLE, "No guest kernel is configured") }
-        assertEquals(hostResult, hostFixture.route())
+    fun manualInstallAndOpenFailuresKeepEngineErrorsAndNeverReportSuccess() {
+        for (code in listOf(InstallErrorCode.ENGINE_UNAVAILABLE, InstallErrorCode.UNSUPPORTED_MODE)) {
+            val raw = "No guest kernel is configured\n" + "full details ".repeat(400)
+            val expected = LaunchResult.Failed(guestId, code.name, engineErrorMessage(code.name, raw))
+            val registration = Fixture()
+            registration.engine.installBehavior = { InstallResult.Rejected(code, raw) }
+            assertEquals(expected, registration.route())
+            assertEquals(hostLaunchCalls(guestId, OpenMode.MANUAL_FOREGROUND).dropLast(1), registration.engine.calls)
 
-        val installerResult = LaunchResult.Accepted(guestId, LaunchPath.SYSTEM_INSTALLER)
-        val installerFixture = Fixture(manualFallback = ManualOpenFallback { installerResult })
-        installerFixture.engine.openBehavior = { OpenResult.Failed(it, InstallErrorCode.UNSUPPORTED_MODE, "manual unsupported") }
-        assertEquals(installerResult, installerFixture.route())
+            val opening = Fixture()
+            opening.engine.openBehavior = { OpenResult.Failed(it, code, raw) }
+            assertEquals(expected, opening.route())
+            assertEquals(hostLaunchCalls(guestId, OpenMode.MANUAL_FOREGROUND), opening.engine.calls)
+        }
+    }
 
-        var agentFallbackCalls = 0
-        val agentFixture = Fixture(manualFallback = ManualOpenFallback { agentFallbackCalls++; hostResult })
-        agentFixture.engine.openBehavior = { OpenResult.Failed(it, InstallErrorCode.ENGINE_UNAVAILABLE, "No guest kernel is configured") }
+    @Test
+    fun builtInArchivesReportGuestFailureWithFullDesktopDiagnostics() {
+        for ((app, source) in listOf(
+            BuiltInApps.CHROME to BootstrapSource.PREINSTALLED_PACKAGE,
+            BuiltInApps.QQ_DOWNLOADER to BootstrapSource.OFFICIAL_DOWNLOAD,
+        )) {
+            val path = "/private/${app.appId.value}/base.apk"
+            val record = app.copy(source = source, baseApkPath = path, ready = true)
+            val raw = "内核未接通\n" + "engine details ".repeat(400)
+            val fixture = Fixture(record = record, files = setOf(path))
+            fixture.engine.openBehavior = { OpenResult.Failed(it, InstallErrorCode.ENGINE_UNAVAILABLE, raw) }
+
+            val result = fixture.route(app.appId)
+            assertEquals(LaunchResult.Failed(app.appId, "ENGINE_UNAVAILABLE", raw), result)
+            assertEquals(listOf(
+                StatusCall(app.appId), InstallRequest.ImportedFiles(app.appId, listOf(path)),
+                OpenCall(app.appId, OpenMode.MANUAL_FOREGROUND),
+            ), fixture.engine.calls)
+            val diagnostic = requireNotNull(launchDiagnostic(record, result))
+            assertTrue(diagnostic.title.contains(app.displayName))
+            assertTrue(diagnostic.title.contains("ENGINE_UNAVAILABLE"))
+            for (field in listOf(app.displayName, "ENGINE_UNAVAILABLE", raw, source.name,
+                requireNotNull(app.packageName), path, "下一步")) {
+                assertTrue(diagnostic.body.contains(field))
+            }
+        }
+    }
+
+    @Test
+    fun agentEngineUnavailableKeepsOriginalEnglishMessage() {
+        val fixture = Fixture()
+        fixture.engine.openBehavior = { OpenResult.Failed(it, InstallErrorCode.ENGINE_UNAVAILABLE, "No guest kernel is configured") }
         assertEquals(LaunchResult.Failed(guestId, "ENGINE_UNAVAILABLE",
             "容器 guest 内核尚未接通，当前无法在容器内打开应用。原始错误码 ENGINE_UNAVAILABLE，原始消息：No guest kernel is configured"),
-            agentFixture.route(origin = LaunchOrigin.AGENT_OFFSCREEN))
-        assertEquals(0, agentFallbackCalls)
+            fixture.route(origin = LaunchOrigin.AGENT_OFFSCREEN))
+        assertEquals(hostLaunchCalls(guestId, OpenMode.AGENT_OFFSCREEN), fixture.engine.calls)
     }
 
     @Test
@@ -304,7 +338,6 @@ class AndroidDesktopEntryRouterTest {
         state: BootstrapState? = null,
         files: Set<String> = emptySet(),
         localRuntime: LocalRuntimeGateway = LocalRuntimeGateway { error("意外打开本地窗口") },
-        manualFallback: ManualOpenFallback = ManualOpenFallback { null },
     ) {
         val engine = FakeEngine()
         private val router = AndroidDesktopEntryRouter(
@@ -313,7 +346,6 @@ class AndroidDesktopEntryRouterTest {
             engine = engine,
             isFile = files::contains,
             localRuntime = localRuntime,
-            manualFallback = manualFallback,
         )
 
         fun route(appId: AppId = guestId, origin: LaunchOrigin = LaunchOrigin.MANUAL_DESKTOP) =

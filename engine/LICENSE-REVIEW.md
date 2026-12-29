@@ -1,34 +1,56 @@
-# S2 依赖许可审查记录
+# S2 依赖与 NewBlackbox 许可审查记录
 
-范围为仓内 `gradle/libs.versions.toml` 声明的版本与候选内核。版本来自当前基线的本仓目录。下表 SPDX 按上游通行许可列为初审值，未在本机核许可证和 NOTICE 原文，也未获取仓外候选材料。NewBlackbox 固定提交 89b5983 的逐文件许可和依赖门禁见 [NEWBLACKBOX-AUDIT.md](NEWBLACKBOX-AUDIT.md)。该候选尚未放行，本仓未 vendoring 上游代码或二进制。
+本记录区分开发测试引入与发行许可结论。lane A 克隆副本开发测试已获授权，engine5 因而已经 vendor 固定提交源码并接入 Bcore API。上游发行许可、完整来源链和第三方闭包仍未审完，本记录不将 Apache-2.0 根文件外推到所有文件。
 
-| 声明 | 版本 | SPDX 初审 | 用途 | 再分发义务 |
-| --- | --- | --- | --- | --- |
-| Android Gradle Plugin，application / library | 8.7.2 | Apache-2.0 | Android 模块构建插件，engine 使用 library | 转发插件或其受覆盖部分时保留许可、归属与适用 NOTICE，标明修改 |
-| Kotlin，Android / JVM / Compose 插件 | 2.1.20 | Apache-2.0 | Kotlin 工具链和 Compose 编译插件，engine 使用 Android，engine-api 使用 JVM | 再分发受覆盖产物时附许可、保留归属与适用 NOTICE，标明修改。由最终构建确认标准库等运行时闭包 |
-| Compose BOM | 2025.03.00 | Apache-2.0 | 既有 Compose 依赖的版本约束 | 分发 BOM 受覆盖材料时保留许可、归属及适用 NOTICE。被解析的各组件按自身许可审查 |
-| androidx.activity:activity-compose | 1.10.1 | Apache-2.0 | 既有 Activity 与 Compose 集成 | 随应用分发时附许可、保留归属与适用 NOTICE，标明修改 |
-| androidx.compose.material3:material3 | 1.3.1 | Apache-2.0 | 既有 Material3 UI 组件 | 随应用分发时附许可、保留归属与适用 NOTICE，标明修改 |
-| androidx.lifecycle:lifecycle-runtime-compose | 2.8.7 | Apache-2.0 | 既有 Compose 生命周期绑定 | 随应用分发时附许可、保留归属与适用 NOTICE，标明修改 |
-| org.jetbrains.kotlinx:kotlinx-coroutines-android | 1.10.1 | Apache-2.0 | 既有 Android 协程调度 | 随应用分发时附许可、保留归属与适用 NOTICE，标明修改 |
-| junit:junit | 4.13.2 | EPL-1.0 OR GPL-2.0 WITH Classpath-exception-2.0 | JVM 单测，两个新模块仅在 test 配置引用 | 分发受覆盖源码时保留许可和通知。分发受覆盖二进制时保留归属，满足对象代码条款并说明如何合理获取对应源码。核对测试产物的传递依赖 |
+逐文件扫描与固定提交哈希见 [VENDORING-AUDIT.md](VENDORING-AUDIT.md)。提交和本仓接入状态见 [NEWBLACKBOX-AUDIT.md](NEWBLACKBOX-AUDIT.md)。
 
-## 候选内核与其他应用
+## 本仓依赖
 
-| 对象 | 当前状态 | 引入前需要的证据 |
+| 声明 | 版本 | SPDX 初审 | 用途 |
+| --- | --- | --- | --- |
+| Android Gradle Plugin | 8.7.2 | Apache-2.0 | Android 构建插件 |
+| Kotlin 插件与标准库 | 2.1.20 | Apache-2.0 | Android 与 JVM 工具链 |
+| Compose BOM | 2025.03.00 | Apache-2.0 | 既有 app 依赖约束 |
+| androidx.activity:activity-compose | 1.10.1 | Apache-2.0 | app Activity 与 Compose |
+| androidx.compose.material3:material3 | 1.3.1 | Apache-2.0 | app UI |
+| androidx.lifecycle:lifecycle-runtime-compose | 2.8.7 | Apache-2.0 | app 生命周期集成 |
+| kotlinx-coroutines-android | 1.10.1 | Apache-2.0 | app 协程 |
+| junit | 4.13.2 | EPL-1.0 OR GPL-2.0 WITH Classpath-exception-2.0 | JVM 单测 |
+| androidx.core:core | 1.13.1 | Apache-2.0 | 新 Bcore 模块运行依赖 |
+| com.squareup:javapoet | 1.10.0 | Apache-2.0 | compiler 注解处理器 |
+
+版本目录本轮只沿用已有声明，没有修改。本机 Gradle module cache 中有 AndroidX Core 及 JavaPoet POM 和产物。本次编译没有下载新依赖。构建缓存不是发行 NOTICE 或传递许可证闭包。
+
+## NewBlackbox 固定提交 89b5983
+
+根 LICENSE 是 Apache-2.0，README 声明 Copyright 2022 BlackBox。固定提交没有根 NOTICE。逐文件扫描得到 643 项，38 项排除，33 项与源 blob 不同，572 项原样。11 项有 AOSP Apache-2.0 文件头，0 项有 SPDX 标识，626 项没有独立许可头。每个纳入与排除路径和 SHA-256 记录在逐文件审计中。
+
+| 对象 | 本轮状态 | 未闭环点 |
 | --- | --- | --- |
-| ALEX5402/NewBlackbox，89b5983 | 固定候选；README 声称 Apache-2.0 且根 LICENSE 为 Apache-2.0 文本。逐文件许可、NOTICE 义务、完整源码来源链和再分发义务未闭环，禁止 vendoring | 按 [NEWBLACKBOX-AUDIT.md](NEWBLACKBOX-AUDIT.md) 固定完整提交与哈希，逐文件核对根许可、NOTICE、谱系来源、依赖许可、产物重建和再分发义务 |
-| BlackReflection、FreeReflection | README 提及；实际依赖、许可证和使用范围未核 | 从固定提交确定实际来源和版本，再逐项核原文许可、NOTICE、修改和分发方式 |
-| Dobby、xDL | 上游许可证分别为 Apache-2.0、MIT；固定提交内的版本、副本、修改和 NOTICE 未核 | 核对固定提交依赖图、源码/二进制原文、哈希、修改及再分发材料 |
-| VirtualApp / VirtualAPK 谱系 | README Credits 提及；谱系有 GPL-3.0 历史与商业授权主张，具体继承文件和权利链未核 | 追踪每个实际纳入文件的来源、历史、许可和授权；不从 fork 根 LICENSE 推定 |
-| 预编译库及其他随包文件 | 尚无候选产物，无许可证或重建证据 | 记录每个 ABI 产物的源码到产物对应关系、可复现构建、哈希以及全部许可与归属材料 |
-| Chrome、应用宝 | 由来源流程评估宿主引用或官方允许的取得方式 | 不随容器包分发。首次获取、用户授权、官方签名与渠道条款另行验证 |
+| Bcore、BlackReflection、compiler | 已 vendor 并按 Java 17 接入 | 多数无头文件的贡献历史、谱系与授权需要逐项确认 |
+| Dobby | arm64-v8a 与 armeabi-v7a .a 均引入，模块只选 arm64-v8a | 静态库源映射、版本、修改、再分发和适用 NOTICE |
+| xDL | 引入源码，上游 MIT 初审 | 实际版本、版权原文、LZMA 相关谱系与 MIT 许可随包方式 |
+| FreeReflection 3.2.2 | 未引入，原备用分支已移除 | 本轮无其发行依赖 |
+| Material 1.3.0 / AppCompat 1.2.0 | 未引入 | 旧 launcher 依赖已移除 |
+| toml4j 0.7.2 | 未引入 | 未发现需要保留的配置依赖 |
+| AutoService 1.1.1 | 未引入 | processor 使用标准 service descriptor |
+| empty.jar | 保留固定提交资源 | 源码、生成工具和可重建性待核 |
+| VirtualApp / VirtualAPK 相关文件 | 随三模块部分引入 | README Credits 和无头文件指向谱系风险，逐文件授权链未闭环 |
 
-在 NOTICE、反射库、Dobby、xDL、VirtualApp 谱系文件和预编译物等依赖逐项核完前，禁止把候选上游源码或二进制 vendoring 到本仓。当前反射桥只是未执行上游代码的失败关闭接口骨架。详细提交、状态、前置门禁及退出条件见 [NEWBLACKBOX-AUDIT.md](NEWBLACKBOX-AUDIT.md)。
+许可审查需要针对实际引入文件、历史、第三方代码和静态归档进行，不可从 fork 根许可证推定。Dobby 上游 Apache-2.0 与 xDL 上游 MIT 仅为初步识别。还需确定适用的许可、版权、NOTICE、修改声明、源码对应和交付方式。
 
-## 未闭环项
+## 构建与安全边界
 
-1. 逐版本核对版本目录依赖的上游 LICENSE、NOTICE、归属与第三方声明。
-2. 在固定构建上解析实际插件、测试和运行时传递依赖；核对最终发布包的许可证清单、NOTICE、源码义务及随包材料。
-3. 对 ALEX5402/NewBlackbox 89b5983 固定完整来源后逐文件审查上游和修改，完成 BlackReflection、FreeReflection、Dobby、xDL、VirtualApp 谱系及每个预编译物审查，记录可重建来源和再分发决定。
-4. 核对 Chrome、应用宝的官方取得渠道与条款，验证发布包和嵌套资源中没有第三方 APK。
+当前 AndroidX Core 与 JavaPoet 使用缓存版本。FreeReflection、Material、AppCompat、toml4j 和 AutoService 未加入依赖图。Bcore 没有可用 NDK 构建的 JNI 共享库，也没有既存 libblackbox.so。Dobby 静态库不能当作 JNI 共享库。empty.jar 来源与可重建性未核。
+
+上游 targetSdk 28 与本仓 app targetSdk 35 不同。library merge 使用最终 app targetSdk。JNI 隐藏 API 兼容调用已接入，但版本行为没有设备证据。无 adb、模拟器、wqf 或真机记录。
+
+本地 SDK / Kotlin / D8 验证和 JVM 48 项测试通过。Gradle daemon socket 被沙箱拒绝，外部重跑审批也被自动审批器拒绝。没有 Gradle APK assemble 证据，详见 ENGINE5-REPORT.md。
+
+## 发行前需要完成
+
+1. 固定无头文件、平台桩、BlackReflection、VirtualApp / VirtualAPK 相关文件的上游出处与贡献历史，确认每项适用许可或获取书面许可。
+2. 获取并核对 Dobby 与 xDL 对应版本、原许可、版权、NOTICE、静态库构建源码、ABI 和哈希。
+3. 核对 empty.jar 的生成输入与可重建结果，并确认随包义务。
+4. 解析发布变体的插件、AndroidX、Kotlin、native 和测试运行时传递依赖，生成可随发行交付的许可与 NOTICE 材料。
+5. 在目标 Android 版本和 ABI 实测 engine 运行、network 行为、guest Activity / service、显示与控件树后再评估产品能力声明。

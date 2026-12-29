@@ -80,7 +80,7 @@ class ParseTests(unittest.TestCase):
             self.assertEqual(["adb", "shell", "dumpsys", "connectivity"], command)
             return (FIXTURES / "connectivity_multi_synthetic.txt").read_text()
         perf, net = AdbCollector(runner).collect("network", "pkg.reader", "reader", "native", "n1",
-                                                 endpoint_url="https://probe.example/echo")
+                                                 endpoint_url="https://probe.example/echo", actor="manual")
         self.assertIsNone(perf)
         self.assertEqual(["WIFI"], net["transports"])
         self.assertIsNone(net["http_status"])
@@ -95,7 +95,7 @@ class ParseTests(unittest.TestCase):
                 return "1767227400,+0800\n"  # 08:30:00 device local time
             self.assertEqual(["adb", "shell", "dumpsys", "activity", "exit-info", "pkg.reader"], command)
             return (FIXTURES / "exit_info_window_synthetic.txt").read_text()
-        row, net = AdbCollector(runner).collect("crash_count", "pkg.reader", "reader", "native", "s1", run_minutes=5)
+        row, net = AdbCollector(runner).collect("crash_count", "pkg.reader", "reader", "native", "s1", run_minutes=5, actor="manual")
         self.assertIsNone(net)
         self.assertEqual((0, 1, 2), (row["crash_count"], row["anr_count"], row["unwindowed_count"]))
         self.assertEqual(("fail", "exit_info_unwindowed"), (row["status"], row["failure_reason"]))
@@ -105,7 +105,7 @@ class ParseTests(unittest.TestCase):
         def runner(command):
             self.assertEqual(["adb", "shell", "dumpsys", "gfxinfo", "pkg.reader"], command)
             return (FIXTURES / "gfxinfo_synthetic.txt").read_text()
-        row, net = AdbCollector(runner).collect("frames", "pkg.reader", "reader", "native", "f1", scroll_seconds=60)
+        row, net = AdbCollector(runner).collect("frames", "pkg.reader", "reader", "native", "f1", scroll_seconds=60, actor="manual")
         self.assertIsNone(net)
         # gfxinfo reports 4 / 100 = 4% janky frames over the harness-supplied interval.
         self.assertEqual((100, 4, 60), (row["frames_total"], row["frames_late"], row["scroll_seconds"]))
@@ -127,7 +127,7 @@ class ParseTests(unittest.TestCase):
         commands = []
         outputs = iter(["", (FIXTURES / "launch_synthetic.txt").read_text()])
         collector = AdbCollector(lambda command: commands.append(command) or next(outputs))
-        row, net = collector.collect("cold_launch", "pkg.reader", "reader", "container", "pair-1")
+        row, net = collector.collect("cold_launch", "pkg.reader", "reader", "container", "pair-1", actor="agent")
         self.assertEqual(2, len(commands))
         self.assertEqual("ok", row["status"])
         self.assertFalse(row["measurement_complete"])
@@ -136,13 +136,20 @@ class ParseTests(unittest.TestCase):
 
 
 class EndToEndTests(unittest.TestCase):
+    def test_json_table_is_the_table_rendered_in_markdown(self):
+        report = build_report(PERF_EXAMPLE, NET_EXAMPLE, {"evidence_level": "L0_SYNTHETIC"})
+        rendered = markdown_report(report)
+        self.assertIn("| synthetic.reader | cold_guest | manual |", rendered)
+        self.assertEqual(sum(1 for row in report["comparison_table"] if row["kind"] == "perf"), 3)
+        self.assertIn("| syn-pair-1 | synthetic.reader | manual | endpoint_id |", rendered)
+
     def test_dispatch_only_is_retained_but_never_counts_as_successful_t1(self):
         # One complete pair, zero successful pairs. The 4 ms dispatch is not T1.
-        native = dict(pair_id="p1", app_id="reader", side="native", launch_type="cold_all",
+        native = dict(pair_id="p1", app_id="reader", side="native", actor="manual", launch_type="cold_all",
                       status="not_interactive", duration_ms=None, dispatch_ms=4,
                       duration_semantics="dispatch_only_no_first_frame_interactive_signal",
                       failure_reason="first_frame_and_interactive_signals_unavailable")
-        container = dict(pair_id="p1", app_id="reader", side="container", launch_type="cold_all",
+        container = dict(pair_id="p1", app_id="reader", side="container", actor="manual", launch_type="cold_all",
                          status="ok", duration_ms=1100)
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "dispatch.csv"
@@ -189,12 +196,12 @@ class EndToEndTests(unittest.TestCase):
         # 20 pairs, each native 1000 ms and container 1100 ms. Nearest-rank p50/p95 are those same values, so slowdown is 10%.
         for index in range(20):
             for side, duration in (("native", parsed["duration_ms"]), ("container", 1100)):
-                rows.append({"pair_id": f"cold-{index}", "app_id": "synthetic.reader", "side": side, "launch_type": "cold_all", "status": "ok", "duration_ms": duration, "first_frame_ms": "", "frames_total": "", "frames_late": "", "scroll_seconds": "", "run_minutes": "", "crash_count": "0", "anr_count": "0", "order_index": index * 2 + (side == "container"), "temp_c": "30", "refresh_hz": "60", "timestamp_iso": "2026-01-01T00:00:00Z", "failure_reason": ""})
+                rows.append({"pair_id": f"cold-{index}", "app_id": "synthetic.reader", "side": side, "actor": "manual", "launch_type": "cold_all", "status": "ok", "duration_ms": duration, "first_frame_ms": "", "frames_total": "", "frames_late": "", "scroll_seconds": "", "run_minutes": "", "crash_count": "0", "anr_count": "0", "order_index": index * 2 + (side == "container"), "temp_c": "30", "refresh_hz": "60", "timestamp_iso": "2026-01-01T00:00:00Z", "failure_reason": ""})
         frames = parse_gfxinfo((FIXTURES / "gfxinfo_synthetic.txt").read_text())
         for index in range(5):
             for side in ("native", "container"):
                 late = frames["frames_late"] if side == "native" else 5
-                rows.append({"pair_id": f"frame-{index}", "app_id": "synthetic.reader", "side": side, "launch_type": "frame", "status": "ok", "duration_ms": "", "first_frame_ms": "", "frames_total": frames["frames_total"], "frames_late": late, "scroll_seconds": 60, "run_minutes": "", "crash_count": 0, "anr_count": 0, "order_index": index, "temp_c": 30, "refresh_hz": 60, "timestamp_iso": "2026-01-01T00:01:00Z", "failure_reason": "", "source": frames["source"]})
+                rows.append({"pair_id": f"frame-{index}", "app_id": "synthetic.reader", "side": side, "actor": "manual", "launch_type": "frame", "status": "ok", "duration_ms": "", "first_frame_ms": "", "frames_total": frames["frames_total"], "frames_late": late, "scroll_seconds": 60, "run_minutes": "", "crash_count": 0, "anr_count": 0, "order_index": index, "temp_c": 30, "refresh_hz": 60, "timestamp_iso": "2026-01-01T00:01:00Z", "failure_reason": "", "source": frames["source"]})
         rows.append({"pair_id": "stability-1", "app_id": "synthetic.reader", "side": "container", "launch_type": "stability", "status": "ok", "duration_ms": "", "first_frame_ms": "", "frames_total": "", "frames_late": "", "scroll_seconds": "", "run_minutes": 30, "crash_count": 0, "anr_count": 0, "order_index": 1, "temp_c": 30, "refresh_hz": 60, "timestamp_iso": "2026-01-01T00:02:00Z", "failure_reason": ""})
         with tempfile.TemporaryDirectory() as temp:
             perf_path = Path(temp) / "perf.csv"

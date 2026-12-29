@@ -85,6 +85,20 @@ class SessionManagerTest {
         assertNull(windows.lookup(lease))
     }
 
+    @Test fun windowDeclarationsReplaceAtomicallyAndRejectWrongDisplayOrEpoch() {
+        val windows = WindowBinding<Any>()
+        val lease = SessionLease(SessionId.create(), 9)
+        val first = Any(); val successor = Any()
+        windows.expect(id, lease, 42)
+        assertFalse(windows.register(GuestWindowDeclaration(id, lease, 0, "bad", "guest"), first))
+        assertFalse(windows.register(GuestWindowDeclaration(id, SessionLease(lease.sessionId, 8), 42, "old", "guest"), first))
+        assertTrue(windows.register(GuestWindowDeclaration(id, lease, 42, "window-a", "guest-1"), first))
+        assertEquals("window-a", windows.lookup(lease)?.second)
+        assertTrue(windows.register(GuestWindowDeclaration(id, lease, 42, "window-b", "guest-1"), successor))
+        assertSame(successor, windows.lookup(lease)?.first)
+        assertEquals("window-b", windows.lookup(lease)?.second)
+    }
+
     @Test fun missingActivityRejectsReadsWaitsAndActions() {
         val lease = SessionLease(SessionId.create(), 1)
         val bridge = GuestViewBridge({ null }, { lease }, { true }, { "w" })

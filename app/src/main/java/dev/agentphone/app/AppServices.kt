@@ -47,7 +47,6 @@ internal class AppServices private constructor(private val context: Context) {
             override fun status(appId: AppId) = engine.status(appId)
         },
         isFile = { File(it).isFile && File(it).canRead() },
-        manualFallback = ManualOpenFallback { record -> AndroidManualOpenFallback(context).launch(record) },
         localRuntime = LocalRuntimeGateway { id ->
             try {
                 AndroidDshSessions.get(context).start()

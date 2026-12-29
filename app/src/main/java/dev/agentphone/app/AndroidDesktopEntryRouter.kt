@@ -29,18 +29,13 @@ internal interface ManagedEngine : LaunchEngineGateway {
     fun revoke(appId: AppId): EngineResult
 }
 
-internal fun interface ManualOpenFallback {
-    /** Null means no host-side path is available. */
-    fun launch(record: CatalogRecord): LaunchResult?
-}
-
 internal fun interface LocalRuntimeGateway {
     fun open(appId: AppId): LaunchResult
 }
 
 /**
  * 所有条目共用一路由，只按目录来源选择装入方式。
- * MANUAL_DESKTOP 在 guest 引擎不能打开时可调用宿主/安装器回退。Agent 永远保持离屏 fail-closed。
+ * guest 只能由引擎打开。手动请求走前台，Agent 必须使用有效的离屏租约。
  */
 internal class AndroidDesktopEntryRouter(
     private val findRecord: (AppId) -> CatalogRecord?,
@@ -50,7 +45,6 @@ internal class AndroidDesktopEntryRouter(
     private val localRuntime: LocalRuntimeGateway = LocalRuntimeGateway {
         LaunchResult.Unsupported(it, "本地运行时宿主页不可用")
     },
-    private val manualFallback: ManualOpenFallback = ManualOpenFallback { null },
 ) {
     fun route(request: LaunchRequest, displayLease: DisplayLease? = null): LaunchResult {
         if ((request.origin == LaunchOrigin.AGENT_OFFSCREEN) != (displayLease != null) ||
@@ -90,7 +84,7 @@ internal class AndroidDesktopEntryRouter(
             BootstrapSource.HOST_REFERENCE -> {
                 val packageName = record.packageName
                 if (packageName.isNullOrBlank()) {
-                    return LaunchResult.Failed(appId, "SOURCE_UNAVAILABLE", "应用 ${record.displayName}（$appId）缺少宿主包名，无法查询或打开宿主界面。请修复目录记录后重试。")
+                    return LaunchResult.Failed(appId, "SOURCE_UNAVAILABLE", "应用 ${record.displayName}（$appId）缺少宿主包名，无法向引擎登记宿主来源。请修复目录记录后重试。")
                 }
                 InstallRequest.HostReference(packageName, appId)
             }
@@ -107,6 +101,9 @@ internal class AndroidDesktopEntryRouter(
                 return localRuntime.open(appId)
         }
 
+        fun failure(code: String, message: String) =
+            LaunchResult.Failed(appId, code, contextualEngineMessage(record, code, message))
+
         val status = engine.status(appId)
         val registeredVersionMatches = status is EngineStatus.Registered &&
             status.entry.state == RegistryState.AVAILABLE &&
@@ -118,8 +115,8 @@ internal class AndroidDesktopEntryRouter(
         } else {
             when (val result = engine.install(installRequest)) {
                 is InstallResult.Installed -> result.installedPackage
-                is InstallResult.Rejected -> return LaunchResult.Failed(appId, result.code.name, contextualEngineMessage(record, result.code.name, result.message))
-                is InstallResult.NeedsUser -> return LaunchResult.Failed(appId, result.code.name, contextualEngineMessage(record, result.code.name, result.message))
+                is InstallResult.Rejected -> return failure(result.code.name, result.message)
+                is InstallResult.NeedsUser -> return failure(result.code.name, result.message)
             }
         }
 
@@ -134,18 +131,9 @@ internal class AndroidDesktopEntryRouter(
         return when (val result = engine.open(appId, mode, displayLease)) {
             // Accepted 只表示引擎已接收请求，窗口能否交互须另行确认。
             is OpenResult.Accepted -> LaunchResult.Accepted(appId)
-            is OpenResult.Failed -> openFailure(request, record, result.code.name, result.message)
-            is OpenResult.NeedsUser -> openFailure(request, record, result.code.name, result.message)
+            is OpenResult.Failed -> failure(result.code.name, result.message)
+            is OpenResult.NeedsUser -> failure(result.code.name, result.message)
         }
-    }
-    private fun openFailure(request: LaunchRequest, record: CatalogRecord, code: String, rawMessage: String): LaunchResult {
-        if (request.origin == LaunchOrigin.MANUAL_DESKTOP &&
-            (code == "ENGINE_UNAVAILABLE" || code == "UNSUPPORTED_MODE")
-        ) {
-            val fallback = runCatching { manualFallback.launch(record) }.getOrNull()
-            if (fallback != null) return fallback
-        }
-        return LaunchResult.Failed(request.appId, code, contextualEngineMessage(record, code, rawMessage))
     }
 }
 
@@ -160,8 +148,6 @@ internal fun engineErrorMessage(code: String, rawMessage: String): String {
     if (rawMessage.any { it in '\u4e00'..'\u9fff' }) return rawMessage
     return "$chinese。原始错误码 $code，原始消息：$rawMessage"
 }
-
-
 
 internal fun contextualEngineMessage(record: CatalogRecord, code: String, rawMessage: String): String {
     val localized = engineErrorMessage(code, rawMessage)

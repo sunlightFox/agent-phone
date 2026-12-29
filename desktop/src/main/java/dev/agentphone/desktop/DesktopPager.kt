@@ -35,6 +35,7 @@ internal fun DesktopPager(
     appearance: DesktopAppearance,
     onLaunch: (LaunchRequest) -> Unit,
     modifier: Modifier = Modifier,
+    iconRevision: Long = 0L,
 ) {
     val labelStyle = MaterialTheme.typography.labelMedium
     val labelHeight = rememberTextMeasurer().measure("国Ag", style = labelStyle, maxLines = 1).size.height
@@ -82,6 +83,7 @@ internal fun DesktopPager(
                                 DesktopAppCell(
                                     entry = entry,
                                     iconSize = iconSize,
+                                    iconRevision = iconRevision,
                                     labelStyle = labelStyle,
                                     onLaunch = onLaunch,
                                     modifier = Modifier.weight(1f).fillMaxHeight(),

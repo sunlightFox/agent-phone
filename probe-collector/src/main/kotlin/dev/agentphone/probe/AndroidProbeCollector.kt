@@ -30,19 +30,45 @@ import org.json.JSONObject
 class AndroidProbeCollector(
     private val context: Context,
     private val windowProvider: (() -> Window?)? = null,
+    private val guestProbePort: GuestProbePort? = null,
 ) : ProbeCollector {
     override fun collect(request: ProbeRequest): Map<String, Any?> {
         require(request.appId.isNotBlank()) { "appId is required" }
         require(request.side == "native" || request.side == "container") { "side must be native or container" }
         require(request.pairId?.isNotBlank() == true) { "pairId is required" }
-        val sample = when (request.kind) {
+        val rawSample = when (request.kind) {
             "network" -> network(request)
             "cold_launch" -> coldLaunch(request)
             "frames" -> frames(request)
             "crash_count" -> crashCount(request)
             else -> throw IllegalArgumentException("kind must be network, cold_launch, frames, or crash_count")
         }
-        return sampleEnvelope(metadata(request) + sample, request.evidenceLevel)
+        val actorKnown = request.actor in setOf("manual", "agent")
+        val guest = request.side == "container"
+        val port = guestProbePort ?: UnavailableGuestProbePort
+        val guestIdentity = if (guest && request.kind != "network") port.processIdentity() else emptyMap()
+        val guestFields = if (guest) {
+            when (request.kind) {
+                "cold_launch" -> port.launchCallbacks()
+                "frames" -> port.frameSnapshot()
+                "network" -> port.networkSnapshot()
+                else -> port.exitReason()
+            }
+        } else emptyMap()
+        val unavailable = buildSet<Any?> {
+            for (fields in listOf(rawSample, guestIdentity, guestFields)) {
+                addAll((fields["api_unavailable"] as? List<*>).orEmpty())
+            }
+            if (!actorKnown) add("actor_missing")
+            if (guest && guestProbePort == null) add("guest_kernel_not_wired")
+        }
+        val mergedSample = metadata(request) + rawSample + guestIdentity + guestFields + mapOf(
+            "actor" to request.actor,
+            "actor_missing" to !actorKnown,
+            "guest_ownership" to guestOwnershipFields(request.side, guestProbePort != null)["guest_ownership"],
+            "api_unavailable" to unavailable.toList(),
+        )
+        return sampleEnvelope(mergedSample, request.evidenceLevel)
     }
 
     private fun coldLaunch(request: ProbeRequest): Map<String, Any?> {
@@ -283,6 +309,7 @@ class AndroidProbeCollector(
         val temperature = temperatureC()
         return mapOf(
             "pair_id" to request.pairId, "app_id" to request.appId, "side" to request.side,
+            "actor" to request.actor,
             "launch_type" to request.launchType, "duration_ms" to null,
             "first_frame_ms" to null, "frames_total" to null, "frames_late" to null,
             "scroll_seconds" to null, "run_minutes" to null, "crash_count" to null, "anr_count" to null,

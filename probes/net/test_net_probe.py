@@ -11,6 +11,7 @@ def observation(probe, pair="pair", side="native", timestamp="2026-01-01T00:00:0
         "probe_id": probe,
         "pair_id": pair,
         "side": side,
+        "actor": "manual",
         "app_id": "app",
         "timestamp_iso": timestamp,
         "endpoint_id": "endpoint",
@@ -57,6 +58,23 @@ def run_records(records, max_interval=60):
 
 
 class NetProbeTests(unittest.TestCase):
+    def test_actor_is_part_of_pair_key_and_unknown_is_insufficient(self):
+        directory, report = run_records([observation("n", actor="manual"), observation("c", side="container", actor="agent")])
+        try:
+            self.assertEqual(2, len(report["pairs"]))
+            self.assertTrue(all(pair["verdict"] == "INSUFFICIENT" for pair in report["pairs"]))
+        finally: directory.cleanup()
+
+    def test_missing_actor_pair_is_unknown_and_cannot_pass(self):
+        native=observation("n"); container=observation("c", side="container")
+        native.pop("actor"); container.pop("actor")
+        directory,report=run_records([native,container])
+        try:
+            self.assertEqual("unknown",report["pairs"][0]["actor"])
+            self.assertEqual("INSUFFICIENT",report["pairs"][0]["verdict"])
+            self.assertIn("actor_missing",report["pairs"][0]["reasons"])
+        finally: directory.cleanup()
+
     def test_full_match_pass(self):
         directory, report = run_records([
             observation("n", timestamp="2026-01-01T00:00:00Z"),

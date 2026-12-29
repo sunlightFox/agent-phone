@@ -98,13 +98,13 @@ data class UiActionRequest(
 enum class ErrorCode {
     USER_ACTIVE, STALE_TREE, AMBIGUOUS_NODE, UNSUPPORTED_SEMANTICS, NEEDS_USER,
     DISPLAY_REJECTED, SESSION_EXPIRED, UNKNOWN_OUTCOME, TIMEOUT, NOT_READY,
-    ENGINE_UNAVAILABLE, NOT_INSTALLED,
+    ENGINE_UNAVAILABLE, NOT_INSTALLED, TRANSPORT_DIED,
 }
 sealed interface ActionResult {
     data class Verified(val evidence: String, val revision: Long) : ActionResult
     data class DispatchedUnverified(val detail: String) : ActionResult
     data class Rejected(val code: ErrorCode, val detail: String) : ActionResult
-    data class UnknownOutcome(val detail: String) : ActionResult
+    data class UnknownOutcome(val detail: String, val code: ErrorCode = ErrorCode.UNKNOWN_OUTCOME) : ActionResult
 }
 
 data class PortResult<out T>(
@@ -136,6 +136,33 @@ interface GuestBridge {
     fun inspect(request: InspectRequest, timeoutMillis: Long): PortResult<TreeSnapshot>
     fun waitFor(request: WaitRequest): PortResult<TreeSnapshot>
     fun perform(request: UiActionRequest): ActionResult
+}
+
+/** Window identity announced by a guest process for one exact offscreen lease. */
+data class GuestWindowDeclaration(
+    val appId: AppId,
+    val lease: SessionLease,
+    val displayId: Int,
+    val windowId: String,
+    val processId: String,
+) {
+    // Keep the event representable even when malformed. The receiving channel must reject it
+    // with DISPLAY_REJECTED or a stale-window error instead of allowing it to become READY.
+}
+
+fun interface GuestUiChannelDeathListener {
+    fun onTransportDied(lease: SessionLease)
+}
+
+/**
+ * Transport-neutral IPC contract. Implementations must bound every call by its timeout,
+ * revalidate the lease/window/revision at dispatch, and report a dead transport explicitly.
+ */
+interface GuestUiChannel : GuestBridge {
+    fun declareWindow(declaration: GuestWindowDeclaration): PortResult<Unit>
+    fun windowGone(lease: SessionLease, windowId: String, processId: String): PortResult<Unit>
+    fun revoke(lease: SessionLease, timeoutMillis: Long): PortResult<Unit>
+    fun setDeathListener(listener: GuestUiChannelDeathListener?)
 }
 interface AppCatalogPort {
     fun listApps(timeoutMillis: Long): PortResult<List<AppId>>

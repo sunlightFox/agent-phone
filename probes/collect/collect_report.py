@@ -65,8 +65,9 @@ def make_comparison_rows(perf: dict, network: dict) -> list[dict]:
             sides = group["sides"]
             native = sides["native"]
             container = sides["container"]
+            launch_type, actor = kind.rsplit("@", 1) if "@" in kind else (kind, group.get("actor", "unknown"))
             rows.append({
-                "kind": "perf", "app_id": app_id, "launch_type": kind,
+                "kind": "perf", "app_id": app_id, "launch_type": launch_type, "actor": actor,
                 "native_p50_ms": native["duration_ms"].get("p50"), "container_p50_ms": container["duration_ms"].get("p50"),
                 "native_p95_ms": native["duration_ms"].get("p95"), "container_p95_ms": container["duration_ms"].get("p95"),
                 "slowdown_percent": group["slowdown_percent"],
@@ -79,7 +80,7 @@ def make_comparison_rows(perf: dict, network: dict) -> list[dict]:
             })
     for pair in network["pairs"]:
         for field, comparison in pair.get("comparisons", {}).items():
-            rows.append({"kind": "network", "app_id": pair.get("app_id"), "pair_id": pair["pair_id"], "field": field, **comparison, "verdict": pair["verdict"]})
+            rows.append({"kind": "network", "app_id": pair.get("app_id"), "actor": pair.get("actor", "unknown"), "pair_id": pair["pair_id"], "field": field, **comparison, "verdict": pair["verdict"]})
     return rows
 
 
@@ -87,20 +88,20 @@ def markdown_report(report: dict) -> str:
     lines = ["# Probe comparison report", "", f"**Evidence level:** `{report['evidence_level']}`", f"**Claim:** `{report['claim']}`", f"**Redline verdict:** `{report['redline_verdict']}`"]
     if report["evidence_banner"]:
         lines += ["", f"> **{report['evidence_banner']}**"]
-    lines += ["", "## Performance and stability", "", "| App | Launch type | Native p50/p95 ms | Container p50/p95 ms | Slowdown p50/p95 % | Late rate native/container | Frame difference pp | Crash native/container | ANR native/container | Verdict |", "|---|---|---:|---:|---:|---:|---:|---:|---:|---|"]
+    lines += ["", "## Performance and stability", "", "| App | Launch type | Actor | Native p50/p95 ms | Container p50/p95 ms | Slowdown p50/p95 % | Late rate native/container | Frame difference pp | Crash native/container | ANR native/container | Verdict |", "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|"]
     for row in report["comparison_table"]:
         if row["kind"] != "perf":
             continue
-        lines.append("| {app_id} | {launch_type} | {n50}/{n95} | {c50}/{c95} | {sp50}/{sp95} | {nr}/{cr} | {diff} | {nc}/{cc} | {na}/{ca} | {verdict} |".format(
-            app_id=row["app_id"], launch_type=row["launch_type"], n50=show(row["native_p50_ms"]), n95=show(row["native_p95_ms"]),
+        lines.append("| {app_id} | {launch_type} | {actor} | {n50}/{n95} | {c50}/{c95} | {sp50}/{sp95} | {nr}/{cr} | {diff} | {nc}/{cc} | {na}/{ca} | {verdict} |".format(
+            app_id=row["app_id"], launch_type=row["launch_type"], actor=row["actor"], n50=show(row["native_p50_ms"]), n95=show(row["native_p95_ms"]),
             c50=show(row["container_p50_ms"]), c95=show(row["container_p95_ms"]), sp50=show(row["slowdown_percent"].get("p50")), sp95=show(row["slowdown_percent"].get("p95")),
             nr=show(row["native_late_rate_percent"]), cr=show(row["container_late_rate_percent"]), diff=show(row["frame_difference_pp"]),
             nc=show(row["native_crash_total"]), cc=show(row["container_crash_total"]), na=show(row["native_anr_total"]), ca=show(row["container_anr_total"]), verdict=row["verdict"],
         ))
-    lines += ["", "## Network field comparison", "", "| Pair | App | Field | Native | Container | Result | Pair verdict |", "|---|---|---|---|---|---|---|"]
+    lines += ["", "## Network field comparison", "", "| Pair | App | Actor | Field | Native | Container | Result | Pair verdict |", "|---|---|---|---|---|---|---|---|"]
     for row in report["comparison_table"]:
         if row["kind"] == "network":
-            lines.append(f"| {row['pair_id']} | {row.get('app_id') or ''} | {row['field']} | {show(row.get('native'))} | {show(row.get('container'))} | {row['category']} | {row['verdict']} |")
+            lines.append(f"| {row['pair_id']} | {row.get('app_id') or ''} | {row['actor']} | {row['field']} | {show(row.get('native'))} | {show(row.get('container'))} | {row['category']} | {row['verdict']} |")
     lines += ["", f"Performance sub-verdict: `{report['perf_report']['overall_verdict']}`. Network sub-verdict: `{report['network_report']['overall_verdict']}`.", ""]
     return "\n".join(lines)
 

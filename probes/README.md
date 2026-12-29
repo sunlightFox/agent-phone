@@ -16,6 +16,7 @@ clearly labelled examples and are not device evidence.
 | `net/example_synthetic.jsonl` | Synthetic matching network pair and server records |
 | `collect/adb_collect.py` | Host-side adb collection and parsers |
 | `collect/collect_report.py` | Combined performance/network evidence-gated report |
+| `collect/paired_run.py` | Interleaved adb collection plan, preflight, and metadata |
 | `collect/fixtures/` | Explicitly synthetic adb command output fixtures |
 | `../probe-collector/` | Android SDK collector module, pure logic and unit tests |
 | `docs/collection-wiring.md` | Integration, adb commands, and outstanding real-device work |
@@ -89,12 +90,36 @@ For an adb-visible sample, for example:
 ```sh
 python3 probes/collect/adb_collect.py --kind cold_launch \
   --package com.example.reader --app-id reader --side native \
-  --pair-id reader-cold-001 --perf-csv /tmp/perf.csv
+  --actor manual --pair-id reader-cold-001 --perf-csv /tmp/perf.csv
 python3 probes/collect/adb_collect.py --kind network \
   --package com.example.reader --app-id reader --side native \
-  --pair-id reader-net-001 --endpoint-url https://probe.example/echo \
+  --actor agent --pair-id reader-net-001 --endpoint-url https://probe.example/echo \
   --net-jsonl /tmp/net.jsonl
 ```
+
+Every acquisition records `actor=manual` or `actor=agent`. Performance and
+network pairs are grouped by actor as well as app, launch type, and pair ID.
+Rows with a missing or empty actor are `unknown`, remain parseable, and cannot
+pass. Legacy CSV without an actor column is therefore capped at `INSUFFICIENT`.
+Run the actors independently or retain both in one file with the actor column.
+
+For an interleaved run, `paired_run.py` prints the complete ABBA plan and adb
+commands before collection. For example,
+
+```sh
+python3 probes/collect/paired_run.py --app-id reader \
+  --native-package com.example.reader --container-package com.example.reader.guest \
+  --actor agent --rounds 20 --serial DEVICE_SERIAL --kind cold_launch \
+  --evidence-level L2_PHYSICAL --perf-csv /tmp/perf.csv --meta /tmp/meta.json
+```
+
+The default is 20 cold pairs. `--dry-run` is a local command/plan inspection
+and accepts only `L0_*`. L3 requires both `--confirm-real-device` and an
+explicit `--serial`. A manual run waits for operator confirmation on each
+round. The runner does not perform scrolling or keep an app alive. Frame
+rounds require a harness or operator to scroll continuously for 60 seconds.
+Stability rounds require a harness or operator to maintain the run window.
+ADB-visible guest ownership remains unverified.
 
 `gfxinfo` rows identify `source=gfxinfo_janky`. Its Janky frames counter is
 not equivalent to FrameTimeline late frames. An adb network row reports
@@ -153,6 +178,8 @@ INSUFFICIENT. A conflicting server record is FAIL.
 * `1` means at least one verdict is FAIL.
 * `2` means there is insufficient data, invalid input, or no data.
 
-These exit codes do not make a product or risk-control acceptance claim. Full
+These exit codes do not make a product or risk-control acceptance claim. With
+no real device data, redlines have not been determined and every combined
+report stays `NOT_CLAIMED`. Full
 real-device rounds for S2-S4 are pending. No pass claim is valid without the
 L3 evidence pack described in `docs/native-baseline-collection.md`.

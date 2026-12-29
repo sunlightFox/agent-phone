@@ -122,6 +122,7 @@ def read_jsonl(path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], 
                 invalid.append({"line": line_number, "reasons": reasons, "record": value})
                 continue
             observation = dict(value)
+            observation["actor"] = observation.get("actor") if observation.get("actor") in {"manual", "agent"} else "unknown"
             observation["_line"] = line_number
             observations.append(observation)
     return observations, server_records, invalid
@@ -242,12 +243,19 @@ def build_report(observations: List[Dict[str, Any]], server_records: List[Dict[s
     by_pair: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     duplicate_probe_ids: Dict[str, List[int]] = defaultdict(list)
     for observation in merged:
-        by_pair[observation["pair_id"]].append(observation)
+        by_pair[(observation["pair_id"], observation["actor"])].append(observation)
         duplicate_probe_ids[observation["probe_id"]].append(observation.get("_line", 0))
     for probe_id, lines in duplicate_probe_ids.items():
         if len(lines) > 1:
             invalid.append({"line": min(lines), "reasons": [f"duplicate probe_id {probe_id!r} on lines {lines}" ]})
-    pairs = [compare_pair(pair_id, pair_observations, max_interval_seconds, conflicts) for pair_id, pair_observations in sorted(by_pair.items())]
+    pairs = []
+    for (pair_id, actor), pair_observations in sorted(by_pair.items()):
+        pair = compare_pair(pair_id, pair_observations, max_interval_seconds, conflicts)
+        pair["actor"] = actor
+        if actor == "unknown":
+            pair["verdict"] = "INSUFFICIENT"
+            pair.setdefault("reasons", []).append("actor_missing")
+        pairs.append(pair)
     verdicts = [p["verdict"] for p in pairs]
     if not pairs or invalid:
         overall = "INSUFFICIENT"

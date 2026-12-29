@@ -154,4 +154,34 @@ class BuiltInToolsTest {
         assertEquals("IO_FAILURE", call("app_uninstall", invalid).content["code"])
         assertEquals(ErrorCode.ENGINE_UNAVAILABLE, call("app_stop", invalid).code)
     }
+
+    @Test fun installOpenSnapshotActionReadbackAndCloseEndToEnd() {
+        val installed = call("app_install", mapOf("appName" to "小红书"))
+        assertEquals("installed", installed.content["status"])
+        val installId = installed.content["installId"]
+        assertEquals("installed", call("app_install_status", mapOf("installId" to installId)).content["status"])
+        val opened = call("app_open", mapOf("packageName" to "example.app"))
+        assertEquals("READY", (opened.content["session"] as Map<*, *>) ["state"])
+        val snapshot = call("ui_snapshot", ref).content["snapshot"] as Map<*, *>
+        assertEquals("w", snapshot["windowId"])
+        val click = call("ui_click", target)
+        assertEquals("verified", click.content["status"])
+        val input = call("ui_input", target + ("text" to "小红书"))
+        assertEquals("verified", input.content["status"])
+        assertEquals(true, call("session_close", ref).content["closed"])
+        assertEquals("CLOSED", (call("session_status", ref).content["session"] as Map<*, *>) ["state"])
+    }
+
+    @Test fun needsUiActionCarriesNextStepsAndEngineUnavailableFailsClosed() {
+        installResult = InstallOutcome("needs", InstallStatus.NEEDS_UI_ACTION, code = "ENGINE_UNAVAILABLE",
+            message = "guest engine unavailable", nextSteps = listOf("start_guest_kernel", "retry_app_install"), targetAppId = id)
+        val result = call("app_install", mapOf("appName" to "小红书"))
+        assertTrue(result.isError)
+        assertEquals("needs_ui_action", result.content["status"])
+        assertEquals(listOf("start_guest_kernel", "retry_app_install"), result.content["nextSteps"])
+        assertEquals("ENGINE_UNAVAILABLE", result.content["code"])
+        val open = call("app_open", mapOf("appId" to id.value))
+        assertEquals("ENGINE_UNAVAILABLE", open.content["code"])
+        assertFalse(open.content.containsKey("session"))
+    }
 }

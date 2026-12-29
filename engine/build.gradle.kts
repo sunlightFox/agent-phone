@@ -25,6 +25,7 @@ kotlin { jvmToolchain(17) }
 
 dependencies {
     api(project(":engine-api"))
+    implementation(project(":engine:bcore"))
     implementation(project(":contracts"))
     testImplementation(libs.junit)
     androidTestImplementation(libs.junit)

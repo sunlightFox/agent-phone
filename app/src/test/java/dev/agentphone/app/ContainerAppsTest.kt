@@ -124,7 +124,7 @@ class ContainerAppsTest {
         assertEquals(result, apps.installStatus(result.installId, 1000).value)
         assertEquals(InstallRequest.HostReference(pkg, id), lastRequest)
         val record = requireNotNull(store.record(id))
-        assertEquals(IconSource.PackageIcon(pkg), record.iconSource)
+        assertEquals(IconSource.PackageIcon(pkg, apkPath = "/published/base.apk"), record.iconSource)
         assertTrue(record.sortOrder > BuiltInApps.all.maxOf { it.sortOrder })
         assertEquals(id, store.snapshot().entries.single().appId)
         val listed = apps.list(1000).value.orEmpty()

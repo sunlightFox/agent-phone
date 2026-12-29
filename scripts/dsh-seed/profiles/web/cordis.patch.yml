@@ -22,6 +22,8 @@
   disabled: true
 - id: ui-sidebar-terminal
   disabled: true
+# Android 资产闭包只有 @vscode/ripgrep 的 JS 包装，没有原生 ripgrep 可执行文件，tool-fs-search 在设备上无法启动，继续禁用。
+# 浏览容器文件使用 agent-phone MCP 的 fs_list 和 fs_read。
 - id: tool-fs-search
   disabled: true
 - id: subprocess

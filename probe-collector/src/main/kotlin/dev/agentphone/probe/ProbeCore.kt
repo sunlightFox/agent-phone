@@ -168,6 +168,7 @@ data class ProbeRequest(
     val packageName: String? = null,
     val pairId: String? = null,
     val side: String? = null,
+    val actor: String = "unknown",
     val endpointUrl: String? = null,
     val evidenceLevel: EvidenceLevel = EvidenceLevel.UNKNOWN,
     val launchType: String = "cold_all",
@@ -213,7 +214,7 @@ object ProbeSerialization {
     }
 
     private val perfFields = listOf(
-        "pair_id", "app_id", "side", "launch_type", "status", "duration_ms", "first_frame_ms",
+        "pair_id", "app_id", "side", "actor", "launch_type", "status", "duration_ms", "first_frame_ms",
         "frames_total", "frames_late", "scroll_seconds", "run_minutes", "crash_count", "anr_count",
         "order_index", "temp_c", "refresh_hz", "timestamp_iso", "failure_reason", "dispatch_ms",
         "duration_semantics", "measurement_complete", "interactive_ms", "frame_scope", "frame_source", "frame_source_note",

@@ -103,7 +103,12 @@ class RuntimePreparerTest {
         val readsAfterFirst = reads
         assertEquals(ready, preparer.prepare())
         assertEquals(readsAfterFirst, reads)
-        assertEquals("edited", seed.readText())
+        assertEquals("seed", seed.readText())
+        val backupPrefix = seed.name + ".bak-" +
+            MessageDigest.getInstance("SHA-256").digest("edited".toByteArray())
+                .joinToString("") { "%02x".format(it) }.take(12)
+        val backup = seed.parentFile.listFiles()!!.single { it.name.startsWith(backupPrefix) }
+        assertEquals("edited", backup.readText())
         assertEquals("seed", File(ready.generationDir, "seed/profile").readText())
         assertTrue(preparer.isCurrent())
         val restarted = this.preparer(archive = null)
@@ -111,6 +116,71 @@ class RuntimePreparerTest {
         ready.entryFile.delete()
         assertFalse(preparer.isCurrent())
         assertFalse(restarted.isCurrent())
+    }
+
+    @Test fun updatesUneditedSeedsAndLeavesUserSettingsAndCredentialsUntouched() {
+        val first = preparer().prepare() as PreparationResult.Ready
+        val config = File(temp.root, "home/settings/model.json").apply {
+            parentFile.mkdirs()
+            writeText("""{"model":"user-model"}""")
+        }
+        val key = File(temp.root, "home/.credentials").apply { writeText("secret-user-key") }
+        val updated = files + ("seed/profile" to "seed-v2")
+        val ready = preparer(text = manifest("r2", updated), archive = zip(updated)).prepare() as PreparationResult.Ready
+        assertNotEquals(first.generationDir, ready.generationDir)
+        assertEquals("seed-v2", File(temp.root, "home/profile").readText())
+        val pristineBackupPrefix = "profile.bak-" +
+            MessageDigest.getInstance("SHA-256").digest("seed".toByteArray())
+                .joinToString("") { "%02x".format(it) }.take(12)
+        assertFalse(File(temp.root, "home").listFiles()!!.any { it.name.startsWith(pristineBackupPrefix) })
+        assertEquals("""{"model":"user-model"}""", config.readText())
+        assertEquals("secret-user-key", key.readText())
+    }
+
+    @Test fun backsUpEditedSeedAndMigratesHomesWithoutState() {
+        preparer().prepare() as PreparationResult.Ready
+        val seed = File(temp.root, "home/profile")
+        seed.writeText("manual edit")
+        val updated = files + ("seed/profile" to "seed-v2")
+        preparer(text = manifest("r2", updated), archive = zip(updated)).prepare() as PreparationResult.Ready
+        val digest = MessageDigest.getInstance("SHA-256").digest("manual edit".toByteArray())
+            .joinToString("") { "%02x".format(it) }.take(12)
+        assertEquals("manual edit", seed.parentFile.listFiles()!!.single { it.name.startsWith("profile.bak-$digest") }.readText())
+        assertEquals("seed-v2", seed.readText())
+
+        val oldHome = temp.newFolder("legacy", "home")
+        File(oldHome, "profile").writeText("legacy seed")
+        val legacyRoot = File(temp.root, "legacy")
+        val legacyNative = installed("legacy-native")
+        val migrated = RuntimePreparer({ path ->
+            when (path) {
+                "dsh/manifest.json" -> manifest("r3", updated).byteInputStream()
+                "dsh/runtime.zip" -> zip(updated).inputStream()
+                else -> null
+            }
+        }, legacyRoot, listOf("arm64-v8a"), legacyNative, checkCa = validCa).prepare()
+        assertTrue(migrated is PreparationResult.Ready)
+        val legacy = File(oldHome, "profile")
+        val oldDigest = MessageDigest.getInstance("SHA-256").digest("legacy seed".toByteArray())
+            .joinToString("") { "%02x".format(it) }.take(12)
+        assertEquals("legacy seed", oldHome.listFiles()!!.single { it.name.startsWith("profile.bak-$oldDigest") }.readText())
+        assertEquals("seed-v2", legacy.readText())
+    }
+
+    @Test fun failedSeedUpdateRestoresEveryOriginalFileAndSeedState() {
+        preparer().prepare() as PreparationResult.Ready
+        val original = File(temp.root, "home/profile").readText()
+        val oldState = File(temp.root, ".seed-state").readText()
+        File(temp.root, "home/blocked").mkdir()
+        val updated = files + ("seed/profile" to "seed-v2") + ("seed/blocked" to "blocked")
+        assertFailure("publish", "PUBLISH_FAILED", preparer(text = manifest("r2", updated), archive = zip(updated)))
+        assertEquals(original, File(temp.root, "home/profile").readText())
+        assertEquals(oldState, File(temp.root, ".seed-state").readText())
+        val backupPrefix = "profile.bak-" +
+            MessageDigest.getInstance("SHA-256").digest(original.toByteArray())
+                .joinToString("") { "%02x".format(it) }.take(12)
+        assertFalse(File(temp.root, "home").listFiles()!!.any { it.name.startsWith(backupPrefix) })
+        assertFalse(temp.root.walkTopDown().any { it.name.startsWith(".seed-rollback-") })
     }
 
     @Test fun assetAbiHashAndCaFailuresAreDistinct() {
@@ -168,7 +238,10 @@ class RuntimePreparerTest {
         File(root, "runtime/current").writeText(old.absolutePath)
         val publisher = AtomicGenerationPublisher(File(root, "runtime"))
         assertEquals(old, publisher.currentGeneration())
-        val profile = File(temp.newFolder("home"), "profile").apply { writeText("user config") }
+        val profile = File(temp.newFolder("home"), "settings/model.json").apply {
+            parentFile.mkdirs()
+            writeText("user config")
+        }
         val work = File(temp.newFolder("workspace"), "draft").apply { writeText("user work") }
 
         val prep = preparer()

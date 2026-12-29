@@ -3,6 +3,7 @@ package dev.agentphone.offscreen
 import dev.agentphone.bridge.*
 import dev.agentphone.contracts.AppId
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.TimeUnit
 
 /** Small platform-free ownership state machine, shared by production and JVM tests. */
 class LeaseStateMachine {
@@ -13,7 +14,27 @@ class LeaseStateMachine {
         val lease = SessionLease(SessionId.create(), epochs.incrementAndGet())
         return SessionInfo(lease, appId, SessionState.STARTING, null, null).also { current = it }
     }
-    @Synchronized fun ready(lease: SessionLease, windowId: String, displayId: Int) = update(lease, SessionState.READY, windowId, displayId)
+    @Synchronized fun displayAllocated(lease: SessionLease, displayId: Int) {
+        require(displayId > 0) { "A private display is required" }
+        val active = current ?: throw IllegalStateException("No session")
+        require(active.lease == lease && active.state == SessionState.STARTING) { "Expired or non-starting lease" }
+        current = active.copy(displayId = displayId)
+    }
+    @Synchronized fun ready(lease: SessionLease, windowId: String, displayId: Int) {
+        require(displayId > 0 && windowId.isNotBlank()) { "Invalid guest window" }
+        val active = current ?: throw IllegalStateException("No session")
+        require(active.lease == lease && active.state == SessionState.STARTING) { "Expired or non-starting lease" }
+        require(active.displayId == null || active.displayId == displayId) { "Guest window is on another display" }
+        current = active.copy(state = SessionState.READY, windowId = windowId, displayId = displayId)
+    }
+    /** Atomically advances the active window while preserving the exact display lease. */
+    @Synchronized fun replaceWindow(lease: SessionLease, windowId: String, displayId: Int): SessionInfo {
+        require(windowId.isNotBlank() && displayId > 0) { "Invalid guest window declaration" }
+        val active = current ?: throw IllegalStateException("No session")
+        require(active.lease == lease && active.state == SessionState.READY) { "Expired or non-ready lease" }
+        require(active.displayId == displayId) { "Successor window moved to another display" }
+        return active.copy(windowId = windowId).also { current = it }
+    }
     @Synchronized fun takeover(lease: SessionLease) = update(lease, SessionState.USER_TAKEOVER)
     @Synchronized fun fail(lease: SessionLease) = update(lease, SessionState.FAILED)
     @Synchronized fun close(lease: SessionLease) = update(lease, SessionState.CLOSED)
@@ -65,11 +86,17 @@ class AndroidOffscreenSessionManager(
 ) : OffscreenSessionManager {
     private val machine = LeaseStateMachine()
     private var backend: DisplayBackend? = null
+    @Volatile private var guestChannel: GuestUiChannel? = null
     private val lock = Any()
     private var last = OpenStatistics()
 
     fun currentSession(): SessionInfo? = machine.current?.takeUnless { it.state == SessionState.CLOSED }
     fun isLeaseValid(lease: SessionLease) = machine.valid(lease) && windowProbe.acceptsInput(lease)
+    /** Connects the transport death signal after the host-side channel has been constructed. */
+    fun attachGuestUiChannel(channel: GuestUiChannel) {
+        guestChannel = channel
+        channel.setDeathListener(GuestUiChannelDeathListener(::onTransportDied))
+    }
     fun statistics(): OpenStatistics = synchronized(lock) {
         last.copy(frames = backend?.let { runCatching { it.statistics() }.getOrNull() } ?: last.frames)
     }
@@ -77,7 +104,9 @@ class AndroidOffscreenSessionManager(
     override fun open(request: OpenSessionRequest): PortResult<SessionInfo> {
         val started = System.nanoTime()
         val session = synchronized(lock) {
-            if (currentSession() != null) return PortResult(code = ErrorCode.USER_ACTIVE, message = "One guest writer is already active")
+            if (machine.current?.state !in setOf(null, SessionState.CLOSED, SessionState.FAILED)) {
+                return PortResult(code = ErrorCode.USER_ACTIVE, message = "One guest writer is already active")
+            }
             last = OpenStatistics()
             machine.begin(request.appId)
         }
@@ -95,7 +124,8 @@ class AndroidOffscreenSessionManager(
                 backend = display
                 val id = display.displayId
                 if (id <= 0) return failed(ErrorCode.DISPLAY_REJECTED, "No private display")
-                windowProbe.expectWindow(request.appId, lease)
+                machine.displayAllocated(lease, id)
+                windowProbe.expectWindow(request.appId, lease, id)
                 display.setOnStopped { revoke(lease) }
                 id
             }
@@ -129,30 +159,62 @@ class AndroidOffscreenSessionManager(
 
     override fun status(lease: SessionLease, timeoutMillis: Long): PortResult<SessionInfo> {
         if (timeoutMillis <= 0) return PortResult(code = ErrorCode.TIMEOUT)
-        val info = currentSession()?.takeIf { it.lease == lease }
+        var info = machine.current?.takeIf { it.lease == lease }
             ?: return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "Lease expired")
-        if (info.state == SessionState.READY && !isLeaseValid(lease)) {
-            return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "Guest window detached")
+        if (info.state == SessionState.CLOSED || info.state == SessionState.FAILED || info.state == SessionState.USER_TAKEOVER) {
+            return PortResult(info)
         }
-        return PortResult(info.copy(windowId = windowProbe.windowIdFor(lease) ?: info.windowId))
+        if (info.state == SessionState.READY) {
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+            var windowId: String? = null
+            while (windowId == null && System.nanoTime() < deadline && machine.valid(lease)) {
+                windowId = windowProbe.windowIdFor(lease)
+                if (windowId == null) {
+                    try { Thread.sleep(minOf(25L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).coerceAtLeast(1))) }
+                    catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return PortResult(code = ErrorCode.TIMEOUT, message = "Interrupted while waiting for guest window")
+                    }
+                }
+            }
+            if (windowId == null || !windowProbe.acceptsInput(lease)) {
+                revoke(lease, notifyGuest = false)
+                return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "Guest window detached without a successor")
+            }
+            val displayId = windowProbe.displayIdFor(lease) ?: info.displayId
+            if (DisplayLaunchPolicy.verify(info.displayId ?: 0, displayId) != null) {
+                revoke(lease, notifyGuest = false)
+                return PortResult(code = ErrorCode.DISPLAY_REJECTED, message = "Successor window is not on the leased display")
+            }
+            if (windowId != info.windowId) {
+                info = try { machine.replaceWindow(lease, windowId, requireNotNull(displayId)) }
+                catch (_: IllegalArgumentException) {
+                    revoke(lease, notifyGuest = false)
+                    return PortResult(code = ErrorCode.DISPLAY_REJECTED, message = "Successor window declaration was rejected")
+                }
+            } else info = machine.current ?: info
+        }
+        return PortResult(info)
     }
 
     override fun close(lease: SessionLease, timeoutMillis: Long): PortResult<Unit> {
         if (timeoutMillis <= 0) return PortResult(code = ErrorCode.TIMEOUT)
-        if (!revoke(lease)) return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "Lease expired")
+        if (!revoke(lease, notifyGuest = true, timeoutMillis = timeoutMillis)) return PortResult(code = ErrorCode.SESSION_EXPIRED, message = "Lease expired")
         return PortResult(Unit)
     }
 
-    fun onTransportDied(lease: SessionLease) { revoke(lease) }
-    fun onDisplayRevoked(lease: SessionLease) { revoke(lease) }
-    fun onSessionTimedOut(lease: SessionLease) { revoke(lease) }
-    fun userTookOver(lease: SessionLease) { revoke(lease, takeover = true) }
+    fun onTransportDied(lease: SessionLease) { revoke(lease, notifyGuest = false) }
+    fun onWindowGone(lease: SessionLease) { revoke(lease, notifyGuest = false) }
+    fun onDisplayRevoked(lease: SessionLease) { revoke(lease, notifyGuest = false) }
+    fun onSessionTimedOut(lease: SessionLease) { revoke(lease, notifyGuest = false) }
+    fun userTookOver(lease: SessionLease) { revoke(lease, takeover = true, notifyGuest = true) }
 
-    private fun revoke(lease: SessionLease, takeover: Boolean = false): Boolean = synchronized(lock) {
+    private fun revoke(lease: SessionLease, takeover: Boolean = false, notifyGuest: Boolean = false, timeoutMillis: Long = 1_000): Boolean = synchronized(lock) {
         if (!machine.matches(lease, SessionState.STARTING) && !machine.valid(lease)) return false
         // Invalidate before marshaling cleanup to the UI thread. UI reads never acquire this lock.
         if (takeover) machine.takeover(lease) else machine.fail(lease)
         runCatching { windowProbe.blockInput(lease) }
+        if (notifyGuest) runCatching { guestChannel?.revoke(lease, timeoutMillis.coerceAtLeast(1)) }
         runCatching { windowProbe.detachBridge(lease) }
         runCatching { windowProbe.closeTargetWindow(lease) }
         val old = backend
@@ -167,8 +229,10 @@ class AndroidOffscreenSessionManager(
 data class TargetWindow(val windowId: String, val displayId: Int)
 interface TargetWindowProbe {
     fun expectWindow(appId: AppId, lease: SessionLease) {}
+    fun expectWindow(appId: AppId, lease: SessionLease, expectedDisplayId: Int) = expectWindow(appId, lease)
     fun acceptsInput(lease: SessionLease): Boolean = true
     fun windowIdFor(lease: SessionLease): String? = null
+    fun displayIdFor(lease: SessionLease): Int? = null
     /** Waits off the main thread, then confirms the target Activity decor display and window identity. */
     fun awaitTargetWindow(appId: AppId, lease: SessionLease, expectedDisplay: Int, timeoutMillis: Long): TargetWindow?
     fun blockInput(lease: SessionLease)

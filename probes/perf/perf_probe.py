@@ -55,13 +55,17 @@ def parse_row(raw: Row, seen: set[tuple]) -> tuple[Row, list[str]]:
     reasons = []
     for field in ("pair_id", "app_id", "side", "launch_type", "status"):
         row[field] = raw[field].strip()
+    actor = raw.get("actor", "").strip() or "unknown"
+    row["actor"] = actor
+    if actor not in {"manual", "agent", "unknown"}:
+        reasons.append(f"unknown actor {actor!r}")
     for field in ("pair_id", "app_id"):
         if not row[field]:
             reasons.append(f"{field} is empty")
     for field, allowed in (("side", SIDES), ("launch_type", LAUNCH_TYPES), ("status", STATUSES)):
         if row[field] not in allowed:
             reasons.append(f"unknown {field} {row[field]!r}")
-    key = (row["pair_id"], row["side"], row["app_id"], row["launch_type"])
+    key = (row["pair_id"], row["side"], row["app_id"], row["launch_type"], row["actor"])
     if key in seen:
         reasons.append("duplicate pair_id+side+app_id+launch_type")
     seen.add(key)
@@ -284,6 +288,8 @@ def group_report(kind: str, rows: list[Row], warnings: list[Row]) -> Row:
     elif kind == "stability":
         details = stability_details(by_side["container"])
     verdict, reason = evaluate(kind, sides, paired, details, slowdown, group_warnings)
+    if any(r["actor"] == "unknown" for r in rows):
+        verdict, reason = "INSUFFICIENT", "actor_missing"
     return {
         "sides": sides, "paired": paired, "slowdown_percent": slowdown, "details": details,
         "verdict": {"verdict": verdict, "reason": reason},
@@ -300,10 +306,16 @@ def aggregate(verdicts: Iterable[str]) -> str:
 def build_report(rows: list[Row], invalid: list[Row], input_name: str) -> Row:
     grouped = defaultdict(lambda: defaultdict(list))
     for row in rows:
-        grouped[row["app_id"]][row["launch_type"]].append(row)
+        grouped[row["app_id"]][row["launch_type"] + "\0" + row["actor"]].append(row)
     apps, warnings = {}, []
     for app_id, groups in sorted(grouped.items()):
-        results = {k: group_report(k, v, warnings) for k, v in sorted(groups.items())}
+        results = {}
+        counts_by_kind = Counter(composite.split("\0")[0] for composite in groups)
+        for composite, values in sorted(groups.items()):
+            kind, actor = composite.split("\0")
+            result = group_report(kind, values, warnings)
+            result["actor"] = actor
+            results[f"{kind}@{actor}" if counts_by_kind[kind] > 1 else kind] = result
         apps[app_id] = {
             "launch_types": results,
             "verdict": aggregate(g["verdict"]["verdict"] for g in results.values()),

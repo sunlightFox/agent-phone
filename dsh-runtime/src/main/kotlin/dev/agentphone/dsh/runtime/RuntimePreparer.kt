@@ -38,7 +38,6 @@ class RuntimePreparer(
     private val publish: AtomicGenerationPublisher = AtomicGenerationPublisher(File(root, "runtime")),
 ) {
     private val runtime = File(root, "runtime")
-    private val home = File(root, "home")
     private val nativeLinks = File(root, "native-links")
 
     /** Desktop restore checks the published generation and installed native files without unpacking. */
@@ -70,7 +69,7 @@ class RuntimePreparer(
     fun prepare(): PreparationResult {
         var stage = "asset"
         var scratch: File? = null
-        val newSeeds = mutableListOf<File>()
+        val seeds = HomeSeeds(root)
         var committed = false
         try {
             val manifestText = asset("dsh/manifest.json")?.use {
@@ -117,7 +116,7 @@ class RuntimePreparer(
                 if (current != null && currentIsValid) {
                     checkDependencies(current, manifest)
                     stage = "publish"
-                    seedHome(current, manifest, newSeeds)
+                    seeds.seedHome(current, manifest)
                     committed = true
                     return ready(current, manifest, node)
                 }
@@ -148,7 +147,7 @@ class RuntimePreparer(
                 val generation = publish.publishOrThrow(staging, beforeCommit = { target ->
                     // 复制代次后重新设置模式，再准备可写 home。
                     makeExecutable(target, manifest)
-                    seedHome(target, manifest, newSeeds)
+                    seeds.seedHome(target, manifest)
                 }) { verifier.verify(it, manifest) }
                 committed = true
                 return ready(generation, manifest, node)
@@ -166,7 +165,7 @@ class RuntimePreparer(
             }
             return PreparationResult.Failed(stage, code, safeDiagnostic(exceptionDetail(e)), true)
         } finally {
-            if (!committed) newSeeds.asReversed().forEach { it.delete() }
+            seeds.finish(committed)
             scratch?.deleteRecursively()
         }
     }
@@ -203,34 +202,6 @@ class RuntimePreparer(
         for (path in manifest.executables.distinct()) {
             if (!File(dir, path).setExecutable(true, true)) {
                 reject("verify", "EXECUTABLE_MODE_FAILED", "无法设置执行位：$path")
-            }
-        }
-    }
-
-    private fun seedHome(dir: File, manifest: RuntimeManifest, created: MutableList<File>) {
-        Files.createDirectories(home.toPath())
-        require(!Files.isSymbolicLink(home.toPath())) { "home 不能是符号链接" }
-        for (file in manifest.files.filter { it.path.startsWith("seed/") }) {
-            val destination = File(home, file.path.removePrefix("seed/"))
-            var parent = destination
-            while (parent != home) {
-                require(!Files.isSymbolicLink(parent.toPath())) { "种子目标不能是符号链接" }
-                parent = parent.parentFile
-            }
-            if (destination.isFile) continue
-            require(!destination.exists()) { "种子目标已存在且不是文件 $destination" }
-            Files.createDirectories(destination.parentFile.toPath())
-            val temporary = File.createTempFile(".seed-", ".tmp", destination.parentFile)
-            try {
-                // 可写种子使用独立 inode，后续写入不会破坏运行时代次。
-                Files.copy(File(dir, file.path).toPath(), temporary.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-                linkOrCopy(temporary, destination) { candidate ->
-                    ManifestVerifier(manifest.abi).verify(candidate.parentFile,
-                        manifest.copy(files = listOf(file.copy(path = candidate.name)))).valid
-                }
-                created += destination
-            } finally {
-                temporary.delete()
             }
         }
     }

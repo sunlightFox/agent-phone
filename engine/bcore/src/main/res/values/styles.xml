@@ -1,0 +1,8 @@
+<!-- Agent Phone: platform theme only. -->
+<resources>
+    <style name="BTheme" parent="@android:style/Theme.Light.NoTitleBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowDisablePreview">true</item>
+    </style>
+
+</resources>

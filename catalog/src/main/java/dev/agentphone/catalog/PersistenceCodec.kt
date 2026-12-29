@@ -52,7 +52,7 @@ data class PersistedItem(
         apkSha256 = apkSha256,
         apkStamp = apkStamp,
         binding = binding,
-    )
+    ).withReadyIcon()
 
     companion object {
         fun fromReady(record: CatalogRecord, attempt: Int) = PersistedItem(

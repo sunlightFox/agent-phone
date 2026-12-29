@@ -9,6 +9,8 @@ import dev.agentphone.engine.api.OpenResult
 
 interface BlackBoxBridge {
     fun isAvailable(): Boolean
+    fun unavailableReason(): String = "NewBlackbox bridge unavailable"
+    fun slotPlan(): ProxySlotPlan = ProxySlotPlan()
     fun bridgeCapabilities(): EngineCapabilities
 
     /** Replace atomically and retire old readers before returning Completed. */

@@ -39,6 +39,21 @@ class HostAppearanceTest {
     }
 
     @Test
+    fun firstFrameAndResolvedGridUseFourThenFiveColumnsAtThePageBoundary() {
+        val initial = DesktopAppearance(isDarkTheme = true, fontScale = 1f)
+        val missing = resolveAppearance(readable.copy(cells = Result.success(null)))
+        val host = resolveAppearance(readable)
+        for ((appearance, columns) in listOf(initial to 4, missing to 4, host to 5)) {
+            val rows = rowsForHeight(239, 80, appearance.rows)
+            val layout = PageLayout(appearance.columns, rows)
+            assertEquals(columns * 2, layout.capacity)
+            assertEquals(1, layout.pageCount(columns * 2))
+            assertEquals(2, layout.pageCount(columns * 2 + 1))
+        }
+        assertEquals(7, rowsForHeight(800, 80, host.rows))
+    }
+
+    @Test
     fun gridRequiresAnExplicitPairAndChecksBoundsSeparately() {
         assertEquals(HostGrid(1, 12), parseCellsSize("1x12"))
         assertEquals(HostGrid(12, 1), parseCellsSize(" 12 × 1 "))

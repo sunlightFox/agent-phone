@@ -13,6 +13,7 @@ redacted representation is required.
 | `probe_id` | string | client-generated correlation ID | yes | Keep exact ID |
 | `pair_id` | string | client pairing script | yes | Keep exact ID |
 | `side` | `native` or `container` | test harness | yes | None |
+| `actor` | `manual`, `agent`, or `unknown` | test harness | recommended | None |
 | `app_id` | string | test harness/package label | yes | Hash only if sensitive |
 | `timestamp_iso` | ISO-8601 string | Android clock | yes | Keep time or document time redaction |
 | `endpoint_id` | string | controlled endpoint config | yes for comparison | Private host may be hashed in a report, with comparison value retained |
@@ -46,6 +47,10 @@ redacted representation is required.
 | `explanation_note` | string | tester evidence note | required when explanation is true | Remove credentials, retain reproducible explanation |
 
 ## Known absence and unavailable fields
+
+Pair identity includes `pair_id` and `actor`. Missing or empty actor values
+are read as `unknown` and force `INSUFFICIENT`, so manual and agent rounds
+cannot complete each other's pairs.
 
 When a setting is known to be absent, record an explicit sentinel. Native and
 container collectors must use the same sentinel vocabulary and casing so

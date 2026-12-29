@@ -17,7 +17,7 @@ import dev.agentphone.engine.api.PackageSource
 /** SingleAdapterEngine serializes operations for each appId. */
 class NewBlackboxKernel(
     private val bridge: BlackBoxBridge,
-    private val slots: ProxySlotPlan = ProxySlotPlan(),
+    private val slots: ProxySlotPlan = bridge.slotPlan(),
 ) : UpstreamKernel {
     private val registry = InstalledRegistry()
 
@@ -31,7 +31,7 @@ class NewBlackboxKernel(
     }
 
     override fun register(installed: InstalledPackage): EngineResult {
-        if (!bridgeAvailable()) return UnavailableKernel.register(installed)
+        if (!bridgeAvailable()) return unavailable()
         registry.checkRegistration(installed)?.let { return EngineResult.Failed(it.code, it.message) }
         val caps = capabilities()
         if (installed.source == PackageSource.HOST_REFERENCE && !caps.supportsHostReference) {
@@ -54,7 +54,7 @@ class NewBlackboxKernel(
             return OpenResult.Failed(installed.appId, InstallErrorCode.UNSUPPORTED_MODE, "Invalid display lease")
         }
         val appId = installed.appId
-        if (!bridgeAvailable()) return UnavailableKernel.openFailure(appId)
+        if (!bridgeAvailable()) return OpenResult.Failed(appId, InstallErrorCode.ENGINE_UNAVAILABLE, reason())
         val current = registry.lookup(appId)?.installed
             ?: return OpenResult.Failed(appId, InstallErrorCode.NOT_REGISTERED, "Guest is not registered")
         if (current.generation != installed.generation || current.dataSpaceId != installed.dataSpaceId ||
@@ -73,7 +73,7 @@ class NewBlackboxKernel(
         val result = runCatching { bridge.launch(appId, mode, displayId) }
             .getOrElse {
                 if (previous == null) slots.release(slot)
-                return OpenResult.Failed(appId, InstallErrorCode.ENGINE_UNAVAILABLE, "Bridge launch failed")
+                return OpenResult.Failed(appId, InstallErrorCode.IO_FAILURE, "Bcore bridge launch failed")
             }
         if (result !is OpenResult.Accepted && previous == null) slots.release(slot)
         if (result is OpenResult.Accepted && (result.appId != appId || result.generation != current.generation ||
@@ -88,10 +88,13 @@ class NewBlackboxKernel(
 
     override fun revoke(appId: AppId): EngineResult = stop(appId, revoke = true)
 
+    private fun reason() = runCatching { bridge.unavailableReason() }.getOrDefault("NewBlackbox unavailable")
+    private fun unavailable() = EngineResult.Failed(InstallErrorCode.ENGINE_UNAVAILABLE, reason())
+
     private fun bridgeAvailable(): Boolean = runCatching { bridge.isAvailable() }.getOrDefault(false)
 
     private fun stop(appId: AppId, revoke: Boolean): EngineResult {
-        if (!bridgeAvailable()) return UnavailableKernel.close(appId)
+        if (!bridgeAvailable()) return unavailable()
         if (registry.lookup(appId) == null) {
             return EngineResult.Failed(InstallErrorCode.NOT_REGISTERED, "Guest is not registered")
         }

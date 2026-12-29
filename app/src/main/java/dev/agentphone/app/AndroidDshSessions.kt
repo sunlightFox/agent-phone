@@ -12,6 +12,7 @@ import dev.agentphone.dsh.runtime.DshSessionManager
 import dev.agentphone.dsh.runtime.NodeProcessLauncher
 import dev.agentphone.mcp.Redaction
 import dev.agentphone.mcp.VerifiedLoopbackMcp
+import dev.agentphone.mcp.registerFsTools
 import dev.agentphone.offscreen.ActivityWindowRegistry
 import dev.agentphone.offscreen.AndroidOffscreenSessionManager
 import dev.agentphone.offscreen.DisplayBackendFactory
@@ -55,6 +56,7 @@ internal object AndroidDshSessions {
             catalog = apps, browser = ContainerChrome(apps, sessions), appManager = apps,
         )
         registry.registerProbeTool(AndroidProbeCollector(context, services.sessions::statistics)::collect)
+        registry.registerFsTools(context.filesDir)
         return DshSessionManager(
             prepare = catalog.dshRuntime::prepare,
             launcher = NodeProcessLauncher(File(root, "logs"), Redaction::text),

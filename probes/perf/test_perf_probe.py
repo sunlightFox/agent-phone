@@ -7,7 +7,7 @@ from probes.perf.perf_probe import build_report, nearest_rank, read_csv_rows
 
 
 HEADERS = [
-    "pair_id", "app_id", "side", "launch_type", "status", "duration_ms",
+    "pair_id", "app_id", "side", "actor", "launch_type", "status", "duration_ms",
     "first_frame_ms", "frames_total", "frames_late", "scroll_seconds",
     "run_minutes", "crash_count", "anr_count", "order_index", "timestamp_iso",
     "temp_c", "refresh_hz", "failure_reason",
@@ -17,7 +17,7 @@ HEADERS = [
 def make_row(pair, side, launch="cold_guest", status="ok", duration="100", **kwargs):
     row = {h: "" for h in HEADERS}
     row.update({
-        "pair_id": pair, "app_id": "app", "side": side, "launch_type": launch,
+        "pair_id": pair, "app_id": "app", "side": side, "actor": "manual", "launch_type": launch,
         "status": status, "duration_ms": duration, "order_index": "1",
         "timestamp_iso": "2026-01-01T00:00:00Z", "temp_c": "30", "refresh_hz": "60",
     })
@@ -36,6 +36,30 @@ def write_rows(rows):
 
 
 class PerfProbeTests(unittest.TestCase):
+    def test_legacy_csv_actor_is_unknown_and_cannot_pass(self):
+        rows = [make_row("p", "native"), make_row("p", "container")]
+        for row in rows: row.pop("actor")
+        directory, path = write_rows(rows)
+        try:
+            valid, invalid = read_csv_rows(path)
+            self.assertFalse(invalid)
+            self.assertEqual({"unknown"}, {r["actor"] for r in valid})
+            result = build_report(valid, invalid, str(path))["apps"]["app"]["launch_types"]["cold_guest"]
+            self.assertEqual("actor_missing", result["verdict"]["reason"])
+            self.assertEqual("INSUFFICIENT", result["verdict"]["verdict"])
+        finally: directory.cleanup()
+
+    def test_manual_and_agent_rows_never_share_pairs(self):
+        rows = [make_row("same", "native", actor="manual"), make_row("same", "container", actor="agent")]
+        directory, path = write_rows(rows)
+        try:
+            parsed, invalid = read_csv_rows(path)
+            report = build_report(parsed, invalid, "memory")
+        finally: directory.cleanup()
+        groups = report["apps"]["app"]["launch_types"]
+        self.assertEqual({"cold_guest@agent", "cold_guest@manual"}, set(groups))
+        self.assertEqual([0, 0], sorted(g["paired"]["complete_pairs"] for g in groups.values()))
+
     def test_nearest_rank_edge_cases(self):
         self.assertEqual(nearest_rank([4, 1, 3, 2], 50), 2)
         self.assertEqual(nearest_rank([4, 1, 3, 2], 95), 4)
