@@ -31,6 +31,7 @@ import black.android.app.BRActivityManagerNative;
 import black.android.app.BRIActivityManager;
 import black.com.android.internal.BRRstyleable;
 import top.niunaijun.blackbox.BlackBoxCore;
+import top.niunaijun.blackbox.EngineDiag;
 import top.niunaijun.blackbox.core.system.BProcessManagerService;
 import top.niunaijun.blackbox.core.system.ProcessRecord;
 import top.niunaijun.blackbox.core.system.pm.BPackageManagerService;
@@ -108,7 +109,8 @@ public class ActivityStack {
 
         ResolveInfo resolveInfo = BPackageManagerService.get().resolveActivity(intent, GET_ACTIVITIES, resolvedType, userId);
         if (resolveInfo == null || resolveInfo.activityInfo == null) {
-            return -1;
+            EngineDiag.log("ams", "stage=resolve_null intent=" + intent);
+            return -2;
         }
         Log.d(TAG, "startActivityLocked : " + resolveInfo.activityInfo);
         ActivityInfo activityInfo = resolveInfo.activityInfo;
@@ -148,7 +150,7 @@ public class ActivityStack {
         
         if (options != null && options.containsKey(BlackBoxCore.LEASE_DISPLAY)) {
             int displayId = options.getInt(BlackBoxCore.LEASE_DISPLAY, -1);
-            if (displayId < 0) return -1;
+            if (displayId < 0) return -3;
             if (displayId == android.view.Display.DEFAULT_DISPLAY) {
                 // Manual launch after an offscreen run must create a default-display task.
                 if (taskRecord != null && !taskRecord.needNewTask() && taskRecord.displayId != displayId) {
@@ -159,10 +161,18 @@ public class ActivityStack {
                 android.view.Display display = context.getSystemService(android.hardware.display.DisplayManager.class)
                         .getDisplay(displayId);
                 if (display == null || !display.isValid()
-                        || (display.getFlags() & android.view.Display.FLAG_PRIVATE) == 0) return -1;
-                if (taskRecord != null && !taskRecord.needNewTask() && taskRecord.displayId != displayId) return -1;
+                        || (display.getFlags() & (android.view.Display.FLAG_PRIVATE
+                                | android.view.Display.FLAG_PRESENTATION)) == 0) {
+                    EngineDiag.log("ams", "stage=display_invalid id=" + displayId
+                            + " display=" + display);
+                    return -3;
+                }
+                if (taskRecord != null && !taskRecord.needNewTask() && taskRecord.displayId != displayId) return -4;
             }
-            options = android.app.ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle();
+            Bundle launchOptions = android.app.ActivityOptions.makeBasic()
+                    .setLaunchDisplayId(displayId).toBundle();
+            launchOptions.putInt(BlackBoxCore.LEASE_DISPLAY, displayId);
+            options = launchOptions;
         }
         if (taskRecord == null || taskRecord.needNewTask()) {
             return startActivityInNewTaskLocked(userId, intent, activityInfo, resultTo, launchModeFlags, options);
@@ -324,7 +334,8 @@ public class ActivityStack {
             mHandler.removeMessages(LAUNCH_TIME_OUT, record);
             if (record.processRecord != null) processes.stopIfCurrent(record.processRecord);
             Log.e(TAG, "Guest Activity rejected", error);
-            return -1;
+            EngineDiag.log("ams", "stage=new_task_failed pkg=" + activityInfo.packageName, error);
+            return -5;
         }
     }
 

@@ -369,7 +369,7 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             
-            return "com.android.vending";
+            return null; // installer unknown, never claim Play
         }
     }
 

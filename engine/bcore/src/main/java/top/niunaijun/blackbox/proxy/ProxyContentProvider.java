@@ -15,6 +15,7 @@ import top.niunaijun.blackbox.app.BActivityThread;
 import top.niunaijun.blackbox.entity.AppConfig;
 import top.niunaijun.blackbox.utils.compat.BundleCompat;
 import top.niunaijun.blackbox.BcoreDiagnostics;
+import top.niunaijun.blackbox.EngineDiag;
 import top.niunaijun.blackbox.utils.Slog;
 
 
@@ -38,7 +39,16 @@ public class ProxyContentProvider extends ContentProvider {
             assert extras != null;
             extras.setClassLoader(AppConfig.class.getClassLoader());
             AppConfig appConfig = extras.getParcelable(AppConfig.KEY);
-            BlackBoxCore.currentActivityThread().initProcess(appConfig);
+            EngineDiag.log("process", "init_process pkg=" + appConfig.packageName
+                    + " pid=" + android.os.Process.myPid());
+            try {
+                BlackBoxCore.currentActivityThread().initProcess(appConfig);
+            } catch (Throwable error) {
+                EngineDiag.log("process", "stage=init_process_failed pkg="
+                        + appConfig.packageName, error);
+                throw error instanceof RuntimeException ? (RuntimeException) error
+                        : new RuntimeException(error);
+            }
 
             Bundle bundle = new Bundle();
             BundleCompat.putBinder(bundle, "_Black_|_client_", BlackBoxCore.currentActivityThread());

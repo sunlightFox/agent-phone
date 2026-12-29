@@ -309,18 +309,30 @@ public class BlackBoxCore extends ClientConfiguration {
 
     /** Null selects the default display. A leased display must never reuse another display's task. */
     public boolean launchApk(String packageName, int userId, Integer displayId) {
+        return launchApkStage(packageName, userId, displayId).startsWith("ok");
+    }
+
+    /** Stage-coded launch: ok / no_launch_intent / bad_display / ams_<code>. */
+    public String launchApkStage(String packageName, int userId, Integer displayId) {
+        EngineDiag.log("launch", "pkg=" + packageName + " display=" + displayId
+                + " installed=" + getBPackageManager().isInstalled(packageName, userId));
         onBeforeMainLaunchApk(packageName, userId);
         Intent target = getBPackageManager().getLaunchIntentForPackage(packageName, userId);
         if (target == null || target.getComponent() == null ||
-                !packageName.equals(target.getComponent().getPackageName())) return false;
-        Bundle options = new Bundle();
-        if (displayId != null) {
-            if (displayId <= 0) return false;
+                !packageName.equals(target.getComponent().getPackageName())) {
+            EngineDiag.log("launch", "stage=no_launch_intent pkg=" + packageName
+                    + " target=" + target);
+            return "no_launch_intent";
         }
+        if (displayId != null && displayId <= 0) return "bad_display";
+        Bundle options = new Bundle();
         options.putInt(LEASE_DISPLAY, displayId == null
                 ? android.view.Display.DEFAULT_DISPLAY : displayId);
-        return getBActivityManager().startActivityAms(
-                userId, target, null, null, null, -1, 0, options) == 0;
+        int code = getBActivityManager().startActivityAms(
+                userId, target, null, null, null, -1, 0, options);
+        EngineDiag.log("launch", "stage=ams code=" + code + " pkg=" + packageName
+                + " component=" + target.getComponent().flattenToShortString());
+        return code == 0 ? "ok" : "ams_" + code;
     }
 
     public static final String LEASE_DISPLAY = "dev.agentphone.leaseDisplay";

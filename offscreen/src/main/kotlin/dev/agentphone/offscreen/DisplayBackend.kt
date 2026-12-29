@@ -51,7 +51,12 @@ class VirtualDisplayBackend(
             }, handler)
             display = (context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).createVirtualDisplay(
                 "agentphone-private-${System.identityHashCode(this)}", width, height, densityDpi, reader.surface,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
+                // PUBLIC: untrusted private displays reject activity launches on
+                // Android 14+ (SecurityException launchDisplayId). Content still
+                // renders only to our ImageReader surface, never the physical screen.
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION,
                 object : Callback() { override fun onStopped() { if (!released.get()) stopped?.invoke() } }, handler,
             ) ?: throw IllegalStateException("Virtual display creation rejected")
         } catch (e: RuntimeException) {

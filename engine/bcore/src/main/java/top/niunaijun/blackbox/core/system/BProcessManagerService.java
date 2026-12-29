@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.Set;
 
 import top.niunaijun.blackbox.BlackBoxCore;
+import top.niunaijun.blackbox.EngineDiag;
 import top.niunaijun.blackbox.core.IBActivityThread;
 import top.niunaijun.blackbox.core.env.BEnvironment;
 import top.niunaijun.blackbox.core.system.notification.BNotificationManagerService;
@@ -159,11 +160,20 @@ public class BProcessManagerService implements ISystemService {
         Bundle bundle = new Bundle();
         bundle.putParcelable(AppConfig.KEY, appConfig);
         Bundle init = ProviderCall.callSafely(record.getProviderAuthority(), "_Black_|_init_process_", null, bundle);
-        if (init == null) return false;
+        if (init == null) {
+            EngineDiag.log("process", "stage=provider_null pkg=" + record.getPackageName()
+                    + " authority=" + record.getProviderAuthority() + " bpid=" + record.bpid);
+            return false;
+        }
         record.pid = init.getInt("guestPid", -1);
-        if (record.pid <= 0 || record.pid == Process.myPid()) return false;
+        if (record.pid <= 0 || record.pid == Process.myPid()) {
+            EngineDiag.log("process", "stage=bad_pid pkg=" + record.getPackageName()
+                    + " pid=" + record.pid);
+            return false;
+        }
         IBinder appThread = BundleCompat.getBinder(init, "_Black_|_client_");
         if (appThread == null || !appThread.isBinderAlive()) {
+            EngineDiag.log("process", "stage=binder_dead pkg=" + record.getPackageName());
             return false;
         }
         attachClientL(record, appThread);

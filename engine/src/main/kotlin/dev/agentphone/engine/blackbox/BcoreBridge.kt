@@ -15,6 +15,7 @@ import dev.agentphone.engine.api.OpenResult
 import dev.agentphone.engine.api.PackageSource
 import top.niunaijun.blackbox.BcoreRuntime
 import top.niunaijun.blackbox.BcoreDiagnostics
+import top.niunaijun.blackbox.EngineDiag
 import top.niunaijun.blackbox.BlackBoxCore
 import top.niunaijun.blackbox.proxy.ProxyManifest
 import java.io.File
@@ -119,6 +120,7 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
                 return EngineResult.Failed(InstallErrorCode.INVALID_PACKAGE, result?.msg ?: "Bcore install rejected")
             }
             packages[installed.appId] = installed
+            EngineDiag.log("bridge", "install ok pkg=$pkg source=$source splits=${installed.splits.size}")
             return EngineResult.Completed
         } finally {
             if (existing == null && packages[installed.appId] == null && !service.isInstalled(pkg, USER)) {
@@ -136,10 +138,12 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
         }
         val pkg = installed.identity.packageName
         val start = SystemClock.elapsedRealtime()
-        val accepted = ready.join()?.launchApk(pkg, USER, displayId) == true
-        Log.i(TAG, "launchMs=${SystemClock.elapsedRealtime() - start} mode=$mode display=$displayId accepted=$accepted")
-        if (accepted) return OpenResult.Accepted(appId, installed.generation, displayId)
-        return OpenResult.Failed(appId, InstallErrorCode.IO_FAILURE, "Bcore guest launch request failed")
+        val stage = ready.join()?.launchApkStage(pkg, USER, displayId) ?: "engine_unavailable"
+        Log.i(TAG, "launchMs=${SystemClock.elapsedRealtime() - start} mode=$mode display=$displayId stage=$stage")
+        EngineDiag.log("bridge", "launch pkg=$pkg mode=$mode display=$displayId stage=$stage")
+        if (stage.startsWith("ok")) return OpenResult.Accepted(appId, installed.generation, displayId)
+        return OpenResult.Failed(appId, InstallErrorCode.IO_FAILURE,
+            "Bcore guest launch failed [stage=$stage] pkg=$pkg display=$displayId，诊断日志 logs/engine.log")
     }
 
     override fun stop(appId: AppId) = stopGuest(appId, remove = false)
