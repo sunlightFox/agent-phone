@@ -74,6 +74,7 @@ class CatalogTest {
         assertNull(downloadConfiguration(map, BuiltInApps.CHROME.appId))
     }
     @Test fun builtinRecordsMatchFrozenDefaults() {
+        assertEquals(BuiltInAppIds.DSH, BuiltInApps.DSH.appId)
         assertEquals(listOf("builtin.dsh", "browser.chrome", "market.qqdownloader"), BuiltInApps.all.map { it.appId.value })
         assertEquals(listOf(0, 1, 2), BuiltInApps.all.map { it.sortOrder })
     }
@@ -100,7 +101,13 @@ private class FakeChrome(
         file.outputStream().use { output -> Sha256.copyAndHash(input, output) }
     }
 }
-private class FakeDownloader(private val directory: File, private val throws: Boolean = false) : PackageDownloader {
+private val fakeMarketApk = byteArrayOf(0x50, 0x4b) + ByteArray(1022) { 0x6d }
+
+private class FakeDownloader(
+    private val directory: File,
+    private val throws: Boolean = false,
+    private val content: ByteArray = fakeMarketApk,
+) : PackageDownloader {
     var calls = 0
         private set
 
@@ -108,8 +115,8 @@ private class FakeDownloader(private val directory: File, private val throws: Bo
         calls++
         if (throws) throw java.io.IOException("offline")
         val file = File.createTempFile("test-package", ".apk", directory)
-        val hash = "market".byteInputStream().use { input ->
-            file.outputStream().use { output -> Sha256.copyAndHash(input, output) { onProgress(it, 6L) } }
+        val hash = content.inputStream().use { input ->
+            file.outputStream().use { output -> Sha256.copyAndHash(input, output) { onProgress(it, content.size.toLong()) } }
         }
         return DownloadedPackage(file, hash)
     }
@@ -118,7 +125,7 @@ private class FakeDownloader(private val directory: File, private val throws: Bo
 class BootstrapCoordinatorTest {
     @get:Rule val temp = TemporaryFolder()
     private val marketConfig = DownloadConfiguration(
-        "https://official.example/market.apk", Sha256.hex("market".toByteArray()),
+        "https://imtt2.dd.qq.com/market.apk", Sha256.hex(fakeMarketApk),
         "a".repeat(64), "com.tencent.android.qqdownloader",
     )
     private val chromeBytes = "chrome".toByteArray()
@@ -134,6 +141,7 @@ class BootstrapCoordinatorTest {
         config: DownloadConfiguration? = null,
         downloader: FakeDownloader = FakeDownloader(temp.root),
         persistence: BootstrapPersistence = MemoryPersistence(),
+        dshStatus: DshRuntimeStatus = DshRuntimeStatus(dshReady, "r1"),
         archive: (File) -> HostPackageInfo? = { f ->
             if (Sha256.hex(f) == manifest.sha256) chromeArchive() else packageInfo(marketConfig.packageName)
         },
@@ -141,7 +149,7 @@ class BootstrapCoordinatorTest {
         val store = CatalogStore()
         val cfg = object : DownloadConfigurationProbe { override fun config(appId: AppId) = config }
         val inspector = object : ArchiveInspector { override fun inspect(file: File) = archive(file) }
-        val c = BootstrapCoordinator(store, host, object : DshRuntimeProbe { override fun runtime() = DshRuntimeStatus(dshReady, "r1") }, chrome, cfg, downloader, persistence, inspector, DirectExecutor())
+        val c = BootstrapCoordinator(store, host, object : DshRuntimeProbe { override fun runtime() = dshStatus }, chrome, cfg, downloader, persistence, inspector, DirectExecutor())
         return store to c
     }
     @Test fun successForDshPreinstalledChromeAndHostMarket() {
@@ -239,6 +247,37 @@ class BootstrapCoordinatorTest {
         val (okStore, okC) = fixture(config = marketConfig); okC.retry(BuiltInApps.QQ_DOWNLOADER.appId); assertEquals(BootstrapPhase.READY, okStore.state(BuiltInApps.QQ_DOWNLOADER.appId)?.phase)
         val (netStore, netC) = fixture(config = marketConfig, downloader = FakeDownloader(temp.root, throws = true)); netC.retry(BuiltInApps.QQ_DOWNLOADER.appId); assertEquals(BootstrapPhase.WAITING_NETWORK, netStore.state(BuiltInApps.QQ_DOWNLOADER.appId)?.phase)
     }
+    @Test fun dshFailureDetailsReachBootstrapOnFirstStartAndRestore() {
+        for (restoring in listOf(false, true)) {
+            val persistence = MemoryPersistence()
+            if (restoring) persistence.write(BuiltInAppIds.DSH,
+                PersistedItem(BootstrapPhase.READY, 2, BootstrapSource.LOCAL_RUNTIME, false, true))
+            val (store, coordinator) = fixture(persistence = persistence,
+                dshStatus = DshRuntimeStatus(false, code = "ABI_MISMATCH", message = "设备不支持 ABI", retryable = false))
+            coordinator.start()
+            assertEquals(BootstrapError("ABI_MISMATCH", "设备不支持 ABI", false), store.state(BuiltInAppIds.DSH)?.error)
+        }
+    }
+
+    @Test fun nonOfficialMarketHostInConfigIsRejected() {
+        val host = FakeHost(market = packageInfo(marketConfig.packageName))
+        val (store, coordinator) = fixture(host = host, config = marketConfig.copy(url = "https://official.example/market.apk"))
+        coordinator.retry(BuiltInApps.QQ_DOWNLOADER.appId)
+        assertEquals(BootstrapPhase.FAILED, store.state(BuiltInApps.QQ_DOWNLOADER.appId)?.phase)
+        assertEquals("DOWNLOAD_CONFIG_INVALID", store.state(BuiltInApps.QQ_DOWNLOADER.appId)?.error?.code)
+        assertTrue(store.state(BuiltInApps.QQ_DOWNLOADER.appId)?.error?.retryable == true)
+    }
+
+    @Test fun mismatchedHostMarketSignerFallsBackToSuccessfulOfficialDownload() {
+        val host = FakeHost(market = packageInfo(marketConfig.packageName, signer = "b".repeat(64)))
+        val downloader = FakeDownloader(temp.root)
+        val (store, coordinator) = fixture(host = host, config = marketConfig, downloader = downloader)
+        coordinator.retry(BuiltInApps.QQ_DOWNLOADER.appId)
+        assertEquals(1, downloader.calls)
+        assertEquals(BootstrapPhase.READY, store.state(BuiltInApps.QQ_DOWNLOADER.appId)?.phase)
+        assertEquals(BootstrapSource.OFFICIAL_DOWNLOAD, store.state(BuiltInApps.QQ_DOWNLOADER.appId)?.source)
+    }
+
     @Test fun retryOnlyTouchesSelectedItemAndIncrementsAttempt() {
         val (s, c) = fixture(dshReady = false); c.retry(BuiltInApps.DSH.appId); val before = s.state(BuiltInApps.CHROME.appId)
         c.retry(BuiltInApps.DSH.appId); assertEquals(2, s.state(BuiltInApps.DSH.appId)?.attempt); assertEquals(before, s.state(BuiltInApps.CHROME.appId))
@@ -316,6 +355,34 @@ class BootstrapCoordinatorTest {
         coordinator.retry(BuiltInApps.QQ_DOWNLOADER.appId)
         assertEquals("HASH_MISMATCH", store.state(BuiltInApps.QQ_DOWNLOADER.appId)?.error?.code)
         assertTrue(requireNotNull(directory.listFiles()).isEmpty())
+    }
+
+    @Test fun nonApkDownloadFailsWithRetryableErrorAndDeletesFile() {
+        val directory = temp.newFolder("non-apk-download")
+        val html = "<html>EdgeOne verification</html>".toByteArray()
+        val (store, coordinator) = fixture(
+            config = marketConfig,
+            downloader = FakeDownloader(directory, content = html),
+        )
+        coordinator.retry(BuiltInApps.QQ_DOWNLOADER.appId)
+        val state = requireNotNull(store.state(BuiltInApps.QQ_DOWNLOADER.appId))
+        assertEquals(BootstrapPhase.FAILED, state.phase)
+        assertEquals("DOWNLOAD_NOT_APK", state.error?.code)
+        assertTrue(state.error?.retryable == true)
+        assertTrue(state.error?.message?.contains("网络校验页") == true)
+        assertTrue(requireNotNull(directory.listFiles()).isEmpty())
+    }
+
+    @Test fun persistedReadyHostWithMismatchedMarketSignerFailsOnRestore() {
+        val id = BuiltInApps.QQ_DOWNLOADER.appId
+        val persistence = MemoryPersistence()
+        persistence.write(id, PersistedItem(BootstrapPhase.READY, 2, BootstrapSource.HOST_REFERENCE, false, true))
+        val host = FakeHost(market = packageInfo(marketConfig.packageName, signer = "b".repeat(64)))
+        val (store, coordinator) = fixture(host = host, config = marketConfig, persistence = persistence)
+        coordinator.start()
+        assertEquals(BootstrapPhase.FAILED, store.state(id)?.phase)
+        assertEquals("SIGNATURE_MISMATCH", store.state(id)?.error?.code)
+        assertTrue(store.state(id)?.error?.retryable == true)
     }
 
     @Test fun persistedReadyHostDisappearanceFailsAndRemovedNeverRuns() {

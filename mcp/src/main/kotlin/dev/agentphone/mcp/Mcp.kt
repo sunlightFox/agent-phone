@@ -27,10 +27,15 @@ object ConstantTime { fun equals(a: String, b: String): Boolean { val aa=a.toByt
 class McpProtocol(private val registry: ToolRegistry, private val dispatcher: ToolDispatcher, private val bearerToken: String = UUID.randomUUID().toString(), private val sessionIdFactory: () -> String = { UUID.randomUUID().toString() }) {
     companion object { val SUPPORTED_VERSIONS = listOf("2025-03-26", "2024-11-05") }
     private var sessionId: String? = null
+    @Volatile private var revoked = false
+
+    @Synchronized internal fun resetSession() { sessionId = null }
+    internal fun revoke() { revoked = true }
+
     @Synchronized fun handle(request: HttpRequest): HttpResponse {
         if (request.headers.any { (key, value) -> key.hasLineBreak() || value.hasLineBreak() }) return HttpResponse(400)
         val auth=request.headers.entries.firstOrNull{it.key.equals("Authorization",true)}?.value
-        if(auth == null || !auth.startsWith("Bearer ") || !ConstantTime.equals(auth.removePrefix("Bearer "), bearerToken)) return HttpResponse(401, mapOf("WWW-Authenticate" to "Bearer"))
+        if(revoked || auth == null || !auth.startsWith("Bearer ") || !ConstantTime.equals(auth.removePrefix("Bearer "), bearerToken)) return HttpResponse(401, mapOf("WWW-Authenticate" to "Bearer"))
         if(request.remoteAddress != "127.0.0.1" && request.remoteAddress != "::1") return HttpResponse(403, body="forbidden")
         val origin=request.headers.entries.firstOrNull{it.key.equals("Origin",true)}?.value
         if(origin != null && !isLoopbackOrigin(origin)) return HttpResponse(403, body="forbidden origin")
@@ -96,9 +101,33 @@ class McpProtocol(private val registry: ToolRegistry, private val dispatcher: To
 /** Pure request core is separate from the socket so protocol behavior is unit-testable. */
 class StreamableHttpCore(private val protocol: McpProtocol) { fun handle(method:String,path:String,headers:Map<String,String>,body:String,remoteAddress:String="127.0.0.1")=protocol.handle(HttpRequest(method,path,headers,body,remoteAddress)) }
 class LoopbackHttpServer(private val core: StreamableHttpCore, private val bodyLimit:Int=1_048_576) {
-    private var server: ServerSocket?=null; private var worker: Thread?=null
-    val port: Int get()=server?.localPort ?: -1
-    @Synchronized fun start(): Int { if(server!=null)return port; val s=ServerSocket(0,50,InetAddress.getByName("127.0.0.1")); server=s; worker=thread(isDaemon=true,name="mcp-loopback") { while(!s.isClosed) try { val c=s.accept(); thread(isDaemon=true){ handle(c) } } catch(_:Exception){} }; return s.localPort }
+    @Volatile private var server: ServerSocket? = null
+    private val clients = mutableSetOf<Socket>()
+    val port: Int get() = server?.localPort ?: -1
+
+    @Synchronized fun start(): Int {
+        if (server != null) return port
+        val listener = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        server = listener
+        thread(isDaemon = true, name = "mcp-loopback") {
+            while (!listener.isClosed) {
+                val client = try { listener.accept() } catch (_: IOException) { break }
+                synchronized(this) {
+                    if (server !== listener) client.close()
+                    else {
+                        clients += client
+                        thread(isDaemon = true) {
+                            try { handle(client) } finally {
+                                synchronized(this) { clients -= client }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return listener.localPort
+    }
+
     private fun handle(socket: Socket) = socket.use {
         it.soTimeout = 5000
         try {
@@ -179,5 +208,10 @@ class LoopbackHttpServer(private val core: StreamableHttpCore, private val bodyL
         output.flush()
     }
 
-    @Synchronized fun stop(){server?.close();server=null;worker=null}
+    @Synchronized fun stop() {
+        server?.close()
+        server = null
+        clients.forEach { runCatching { it.close() } }
+        clients.clear()
+    }
 }

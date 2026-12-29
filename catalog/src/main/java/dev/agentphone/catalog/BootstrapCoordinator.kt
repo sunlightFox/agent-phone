@@ -7,7 +7,10 @@ import java.util.concurrent.Executor
 data class HostPackageInfo(val packageName: String, val label: String, val versionName: String?, val versionCode: Long, val sourceDir: String, val splitSourceDirs: List<String>, val signerSha256: String?, val abis: Set<String>)
 interface HostPackageProbe { fun find(packageName: String): HostPackageInfo?; fun supportsAbi(abi: String): Boolean }
 interface DshRuntimeProbe { fun runtime(): DshRuntimeStatus }
-data class DshRuntimeStatus(val ready: Boolean, val version: String? = null)
+data class DshRuntimeStatus(
+    val ready: Boolean, val version: String? = null, val code: String? = null,
+    val message: String? = null, val retryable: Boolean = true,
+)
 interface PreinstalledChromeProbe {
     fun chrome(): PreinstalledPackageManifest?
     fun assetExists(path: String): Boolean
@@ -74,12 +77,7 @@ class BootstrapCoordinator(
                     return
                 }
             }
-            BootstrapSource.LOCAL_RUNTIME -> {
-                if (!dsh.runtime().ready) {
-                    failed(record, attempt, "RUNTIME_MISSING", "dsh 本地运行时资源未随包提供")
-                    return
-                }
-            }
+            BootstrapSource.LOCAL_RUNTIME -> return processDsh(record, attempt)
             BootstrapSource.PREINSTALLED_PACKAGE -> return processChrome(base, attempt)
             BootstrapSource.HOST_REFERENCE -> {
                 val current = host.find(base.packageName.orEmpty())
@@ -94,6 +92,17 @@ class BootstrapCoordinator(
                         return failed(record, attempt, "ABI_MISMATCH", "宿主 Chrome 未提供设备支持的 arm64-v8a")
                     }
                 }
+                if (base.appId == BuiltInApps.QQ_DOWNLOADER.appId) {
+                    val config = downloads.config(base.appId)
+                    if (config != null) {
+                        if (!isValidMarketConfig(config)) {
+                            return failed(record, attempt, "DOWNLOAD_CONFIG_INVALID", "应用宝官方下载配置的 HTTPS 官方 CDN URL、包名、SHA-256 或签名字段无效")
+                        }
+                        if (current.signerSha256?.equals(config.signingCertificateSha256, ignoreCase = true) != true) {
+                            return failed(record, attempt, "SIGNATURE_MISMATCH", "宿主应用宝签名与官方下载配置不符")
+                        }
+                    }
+                }
                 return ready(fromHost(base, current, current.label.ifBlank { base.displayName }, saved.source), attempt)
             }
         }
@@ -101,8 +110,13 @@ class BootstrapCoordinator(
     }
 
     private fun processDsh(base: CatalogRecord, attempt: Int) {
+        set(base.copy(ready = false), BootstrapPhase.PREPARING, attempt)
         val status = dsh.runtime()
-        if (!status.ready) { failed(base, attempt, "RUNTIME_MISSING", "dsh 本地运行时资源未随包提供"); return }
+        if (!status.ready) {
+            blocked(base, attempt, BootstrapPhase.FAILED, status.code ?: "RUNTIME_MISSING",
+                status.message ?: "dsh 本地运行时资源未随包提供", status.retryable)
+            return
+        }
         ready(base.copy(source = BootstrapSource.LOCAL_RUNTIME, versionName = status.version, ready = true), attempt)
     }
     private fun processChrome(base: CatalogRecord, attempt: Int) {
@@ -145,11 +159,16 @@ class BootstrapCoordinator(
         ready(fromHost(base, hostPkg, "Chrome", BootstrapSource.HOST_REFERENCE), attempt)
     }
     private fun processMarket(base: CatalogRecord, attempt: Int) {
-        val pkg = host.find("com.tencent.android.qqdownloader")
-        if (pkg != null) { ready(fromHost(base, pkg, pkg.label.ifBlank { base.displayName }, BootstrapSource.HOST_REFERENCE), attempt); return }
         val config = downloads.config(base.appId)
-        if (config != null && (!config.url.startsWith("https://", true) || config.packageName != "com.tencent.android.qqdownloader" || !config.sha256.matches(Regex("[0-9a-f]{64}")) || !config.signingCertificateSha256.matches(Regex("[0-9a-f]{64}")))) {
-            failed(base, attempt, "DOWNLOAD_CONFIG_INVALID", "应用宝官方下载配置的 HTTPS URL、包名、SHA-256 或签名字段无效"); return
+        if (config != null && !isValidMarketConfig(config)) {
+            failed(base, attempt, "DOWNLOAD_CONFIG_INVALID", "应用宝官方下载配置的 HTTPS 官方 CDN URL、包名、SHA-256 或签名字段无效")
+            return
+        }
+        val pkg = host.find("com.tencent.android.qqdownloader")
+        if (pkg != null && (config == null || pkg.signerSha256?.equals(config.signingCertificateSha256, ignoreCase = true) == true)) {
+            // 没有配置时保留旧的宿主引用行为。有效配置存在时必须先匹配腾讯签名。
+            ready(fromHost(base, pkg, pkg.label.ifBlank { base.displayName }, BootstrapSource.HOST_REFERENCE), attempt)
+            return
         }
         if (config == null) { blocked(base, attempt, BootstrapPhase.NEEDS_USER, "NO_DOWNLOAD_CONFIG", "宿主未安装应用宝且未配置官方下载源"); return }
         val download = base.copy(source = BootstrapSource.OFFICIAL_DOWNLOAD)
@@ -171,14 +190,17 @@ class BootstrapCoordinator(
         var keepFile = false
         try {
             set(download, BootstrapPhase.VERIFYING, attempt)
-            if (result.sha256 != config.sha256) {
+            if (!isApkLike(result.file)) {
+                return failed(download, attempt, "DOWNLOAD_NOT_APK", "官方下载源返回的不是安装包，可能是网络校验页，请重试")
+            }
+            if (!result.sha256.equals(config.sha256, ignoreCase = true)) {
                 return failed(download, attempt, "HASH_MISMATCH", "应用宝下载文件 SHA-256 与配置不符")
             }
             val archive = archiveInspector.inspect(result.file)
-            if (archive?.packageName != config.packageName) {
+            if (archive == null || archive.packageName != config.packageName) {
                 return failed(download, attempt, "PACKAGE_MISMATCH", "官方下载包名与配置不符")
             }
-            if (archive.signerSha256 != config.signingCertificateSha256) {
+            if (!archive.signerSha256.equals(config.signingCertificateSha256, ignoreCase = true)) {
                 return failed(download, attempt, "SIGNATURE_MISMATCH", "应用宝下载包签名与配置不符")
             }
             set(download, BootstrapPhase.PREPARING, attempt)
@@ -197,6 +219,19 @@ class BootstrapCoordinator(
         }
     }
 
+    private fun isValidMarketConfig(config: DownloadConfiguration?): Boolean {
+        if (config == null) return false
+        return marketDownloadUri(config.url) != null &&
+            config.packageName == "com.tencent.android.qqdownloader" &&
+            config.sha256.matches(Regex("[0-9a-fA-F]{64}")) &&
+            config.signingCertificateSha256.matches(Regex("[0-9a-fA-F]{64}"))
+    }
+
+    private fun isApkLike(file: File): Boolean {
+        if (!file.isFile || file.length() < 1024L) return false
+        return runCatching { file.inputStream().use { it.read() == 0x50 && it.read() == 0x4b } }.getOrDefault(false)
+    }
+
     private fun fromHost(base: CatalogRecord, p: HostPackageInfo, name: String, source: BootstrapSource) = base.copy(displayName = name, source = source, packageName = p.packageName, versionName = p.versionName, versionCode = p.versionCode, signerSha256 = p.signerSha256, baseApkPath = p.sourceDir, splitApkPaths = p.splitSourceDirs, ready = true)
     private fun set(base: CatalogRecord, phase: BootstrapPhase, attempt: Int) = update(base, BootstrapState(base.appId, phase, attempt = attempt, source = base.source))
     private fun ready(record: CatalogRecord, attempt: Int) {
@@ -204,8 +239,8 @@ class BootstrapCoordinator(
         update(record, state)
     }
     private fun failed(base: CatalogRecord, attempt: Int, code: String, msg: String) = blocked(base, attempt, BootstrapPhase.FAILED, code, msg)
-    private fun blocked(base: CatalogRecord, attempt: Int, phase: BootstrapPhase, code: String, msg: String) {
-        val state = BootstrapState(base.appId, phase, error = BootstrapError(code, msg, true), attempt = attempt, source = base.source)
+    private fun blocked(base: CatalogRecord, attempt: Int, phase: BootstrapPhase, code: String, msg: String, retryable: Boolean = true) {
+        val state = BootstrapState(base.appId, phase, error = BootstrapError(code, msg, retryable), attempt = attempt, source = base.source)
         update(base.copy(ready = false), state)
     }
     private fun update(record: CatalogRecord, state: BootstrapState) {

@@ -1,4 +1,6 @@
 /app/src/main/assets/preinstalled/chrome/base.apk
+/app/src/main/assets/dsh/runtime.zip
+/app/src/main/assets/dsh/manifest.json
 build/
 .gradle/
 local.properties

@@ -9,7 +9,11 @@ android {
 
     defaultConfig {
         minSdk = 28
+        testInstrumentationRunner = "dev.agentphone.engine.guest.ProbeInstrumentation"
     }
+
+    useLibrary("android.test.base")
+    useLibrary("android.test.runner")
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -23,4 +27,5 @@ dependencies {
     api(project(":engine-api"))
     implementation(project(":contracts"))
     testImplementation(libs.junit)
+    androidTestImplementation(libs.junit)
 }

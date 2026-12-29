@@ -6,16 +6,11 @@ import java.io.IOException
 import java.nio.file.Files
 
 class RuntimeTest {
- @Test fun descriptorIsOrdinaryAndRouteOnlyRecognizesLaunch(){ val d=DshAppDescriptor(); assertEquals("DeepSeek Harness",d.displayName); assertEquals(LaunchRoute.DSH_WEB,routeFor(d,d.appId)); assertEquals(LaunchRoute.ORDINARY,routeFor(d,dev.agentphone.contracts.AppId("other"))) }
+ @Test fun descriptorIsOrdinaryAndRouteOnlyRecognizesLaunch(){ val d=DshAppDescriptor(); assertEquals("DeepSeek Harness",d.displayName); assertEquals(dev.agentphone.contracts.BuiltInAppIds.DSH,d.appId); assertTrue(isDshApp(d.appId)); assertEquals(LaunchRoute.DSH_WEB,routeFor(d,d.appId)); assertEquals(LaunchRoute.ORDINARY,routeFor(d,dev.agentphone.contracts.AppId("other"))) }
  @Test fun environmentNeverDisablesTls(){ val dir=Files.createTempDirectory("dsh").toFile(); val e=buildEnvironment(RuntimeLayout(File(dir,"h"),File(dir,"r"),File(dir,"w"),File(dir,"t")),"http://127.0.0.1","secret"); assertEquals("secret",e.values["MCP_TOKEN"]); assertNotEquals("0",e.values["NODE_TLS_REJECT_UNAUTHORIZED"]) }
  @Test fun manifestReportsMissingAndAbi(){ val v=ManifestVerifier("arm64").verify(File("/missing"),RuntimeManifest("1","x",listOf(RuntimeFile("a",1,"a")),"s","l")); assertFalse(v.valid); assertTrue(v.issues.any{it.code=="ABI_MISMATCH"});assertTrue(v.issues.any{it.code=="MISSING"}) }
  @Test fun presetAndLinkFallbackRules(){ assertEquals(1,validatePresets(listOf(Preset("tool-document",listOf("missing"))),emptySet()).size); val d=Files.createTempDirectory("link").toFile();val s=File(d,"a").also{it.writeText("x")};val r=linkOrCopy(s,File(d,"b"));assertTrue(r.destination.isFile) }
  @Test fun migrationIsIdempotentForCurrentVersion(){val d=Files.createTempDirectory("mig").toFile();val r=MigrationRunner(d,emptyList()).run(2,1);assertTrue(r.success);assertEquals(2,r.version)}
- @Test fun lifecycleReportsMissingAssetsAndDoesNotInventWebHealth(){
-  val launcher=object:ProcessLauncher{override fun launch(env:Map<String,String>,port:Int,token:String)=ProcessHandle(1,"s");override fun stop(handle:ProcessHandle){};override fun isAlive(handle:ProcessHandle)=true}
-  val notReady=DshLifecycle(launcher); assertTrue(notReady.start(mapOf("MCP_TOKEN" to "t")).get() is RuntimeState.Failed)
-  val ready=DshLifecycle(launcher,assetsReady={true}); assertTrue(ready.start(mapOf("MCP_TOKEN" to "t")).get() is RuntimeState.Running); assertFalse(ready.lastHealth.web);assertFalse(ready.lastHealth.model)
- }
  @Test fun workspaceRestoresAndCaMissingIsExplicit(){
   val root=Files.createTempDirectory("workspace").toFile(); val first=WorkspaceRegistry(root); first.workspace("session-a"); val second=WorkspaceRegistry(root); second.restore(); assertEquals(File(root,"session-a"),second.snapshot()["session-a"]); assertEquals("CA_MISSING",validateCa(File(root,"missing")).code)
  }
@@ -71,10 +66,6 @@ class RuntimeTest {
   assertThrows(IllegalArgumentException::class.java) { linkOrCopy(lock, dst) }
  }
 
- @Test fun lifecycleReusesLiveSessionAndReportsDeath(){
-  val launcher=object:ProcessLauncher{var alive=true;override fun launch(env:Map<String,String>,port:Int,token:String)=ProcessHandle(1,"session");override fun stop(handle:ProcessHandle){alive=false};override fun isAlive(handle:ProcessHandle)=alive}
-  val runtime=DshLifecycle(launcher,assetsReady={true}); assertTrue(runtime.start(mapOf("MCP_TOKEN" to "t")).get() is RuntimeState.Running);assertTrue(runtime.reconnect("session"));assertTrue(runtime.processDied() is RuntimeState.Failed);assertFalse(runtime.reconnect("session"))
- }
  @Test fun verifierRejectsEscapingManifestPaths(){
   val root=Files.createTempDirectory("manifest").toFile(); val outside=File(root.parentFile,"${root.name}-outside").also{it.writeText("x")}; val hash=java.security.MessageDigest.getInstance("SHA-256").digest(outside.readBytes()).joinToString(""){"%02x".format(it)}
   val r=ManifestVerifier("abi").verify(root,RuntimeManifest("1","abi",listOf(RuntimeFile("../${outside.name}",outside.length(),hash)),"src","license"));assertTrue(r.issues.any{it.code=="PATH_INVALID"})

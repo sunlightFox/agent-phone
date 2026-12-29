@@ -1,6 +1,7 @@
 package dev.agentphone.dsh.runtime
 
 import dev.agentphone.contracts.AppId
+import dev.agentphone.contracts.BuiltInAppIds
 import java.io.File
 import java.io.IOException
 import java.net.URI
@@ -8,34 +9,19 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
-import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 
 /** dsh is deliberately represented as an ordinary desktop entry. */
-data class DshAppDescriptor(val appId: AppId = AppId("dsh"), val displayName: String = "DeepSeek Harness", val icon: String = "builtin:dsh")
-fun isDshApp(appId: AppId) = appId == AppId("dsh")
+data class DshAppDescriptor(val appId: AppId = BuiltInAppIds.DSH, val displayName: String = "DeepSeek Harness", val icon: String = "builtin:dsh")
+fun isDshApp(appId: AppId) = appId == BuiltInAppIds.DSH
 fun routeFor(entry: DshAppDescriptor, clicked: AppId): LaunchRoute = if (entry.appId == clicked) LaunchRoute.DSH_WEB else LaunchRoute.ORDINARY
 enum class LaunchRoute { ORDINARY, DSH_WEB }
 
-sealed interface RuntimeState { data object NotPrepared:RuntimeState; data object Preparing:RuntimeState; data object Ready:RuntimeState; data object Starting:RuntimeState; data class Running(val sessionId:String):RuntimeState; data class Failed(val stage:String,val code:String,val retryable:Boolean):RuntimeState; data object Stopped:RuntimeState }
-data class ProcessHandle(val pid:Long,val sessionId:String)
-interface ProcessLauncher { fun launch(env:Map<String,String>, port:Int, token:String): ProcessHandle; fun stop(handle:ProcessHandle):Unit; fun isAlive(handle:ProcessHandle):Boolean }
-
-/** Lifecycle operations are serialized. Calling start while start is in flight shares one future. */
-class DshLifecycle(private val launcher: ProcessLauncher, private val portAllocator: PortAllocator = PortAllocator(), private val assetsReady: () -> Boolean = { false }) {
-    @Volatile var state:RuntimeState=RuntimeState.NotPrepared; private set
-    @Volatile var lastHealth:HealthReport=HealthReport(false,false,false,false)
-    private var handle:ProcessHandle?=null; private var startFlight:CompletableFuture<RuntimeState>?=null
-    @Synchronized fun prepare():RuntimeState { if(state==RuntimeState.NotPrepared||state is RuntimeState.Failed){state=RuntimeState.Preparing; state=if(assetsReady()) RuntimeState.Ready else RuntimeState.Failed("prepare","ASSETS_NOT_READY",true)}; return state }
-    @Synchronized fun start(env:Map<String,String> = emptyMap()):CompletableFuture<RuntimeState> { if(state is RuntimeState.Running && handle?.let(launcher::isAlive)==true)return CompletableFuture.completedFuture(state); startFlight?.let{return it}; prepare(); if (state != RuntimeState.Ready) return CompletableFuture.completedFuture(state); state=RuntimeState.Starting; val f=CompletableFuture<RuntimeState>(); startFlight=f; try { val port=portAllocator.allocate(); val token=env["MCP_TOKEN"] ?: throw IllegalStateException("MCP token missing"); val h=launcher.launch(env,port,token); handle=h; state=RuntimeState.Running(h.sessionId); lastHealth=HealthReport(true,false,false,false); f.complete(state) } catch(e:Exception){state=RuntimeState.Failed("start","START_FAILED",true);f.complete(state)} finally {startFlight=null}; return f }
-    @Synchronized fun stopWhenIdle(hasTasks:Boolean):RuntimeState { if(!hasTasks){handle?.let{launcher.stop(it)};handle=null;state=RuntimeState.Stopped}; return state }
-    @Synchronized fun processDied():RuntimeState { handle=null; lastHealth=HealthReport(false,false,false,false); state=RuntimeState.Failed("process","PROCESS_DIED",true); return state }
-    @Synchronized fun reconnect(sessionId:String):Boolean = state is RuntimeState.Running && state.sessionIdOrNull()==sessionId && handle?.let(launcher::isAlive)==true
-    private fun RuntimeState.sessionIdOrNull()= (this as? RuntimeState.Running)?.sessionId
-}
-
-data class HealthReport(val process:Boolean,val web:Boolean,val mcp:Boolean,val model:Boolean)
-data class RuntimeManifest(val version:String,val abi:String,val files:List<RuntimeFile>,val source:String,val license:String)
+data class RuntimeManifest(
+    val version: String, val abi: String, val files: List<RuntimeFile>, val source: String, val license: String,
+    val nodePath: String = "", val entryPath: String = "", val executables: List<String> = emptyList(),
+    val provides: List<String> = emptyList(), val presets: List<Preset> = emptyList(),
+)
 data class RuntimeFile(val path:String,val size:Long,val sha256:String)
 data class ManifestIssue(val path:String,val code:String,val detail:String)
 data class ManifestVerification(val issues:List<ManifestIssue>){val valid get()=issues.isEmpty()}
@@ -49,7 +35,11 @@ class AtomicGenerationPublisher(
 ) {
     private val current = File(root, "current")
 
-    fun publish(staging: File, verify: (File) -> ManifestVerification): Boolean {
+    fun publish(
+        staging: File,
+        beforeCommit: (File) -> Unit = {},
+        verify: (File) -> ManifestVerification,
+    ): Boolean {
         if (!staging.isDirectory || !verify(staging).valid) return false
         val entries = staging.listFiles() ?: return false
         root.mkdirs()
@@ -65,6 +55,7 @@ class AtomicGenerationPublisher(
                 if (entry.name != "COMPLETE") entry.copyRecursively(File(target, entry.name))
             }
             if (!verify(target).valid) throw IOException("Generation verification failed")
+            beforeCommit(target)
             File(target, "COMPLETE").writeText(target.name.removePrefix("generation-"))
             try {
                 symlink(pointer.toPath(), target.toPath().fileName)
@@ -99,7 +90,9 @@ class AtomicGenerationPublisher(
 }
 
 data class RuntimeLayout(val home:File,val runtime:File,val workspace:File,val tmp:File){fun create(){listOf(home,runtime,workspace,tmp).forEach{it.mkdirs()}}}
-data class RuntimeEnvironment(val values:Map<String,String>){init{require(values["NODE_TLS_REJECT_UNAUTHORIZED"] != "0")}}
+class RuntimeEnvironment(val values: Map<String, String>) {
+    init { require(values["NODE_TLS_REJECT_UNAUTHORIZED"] != "0") }
+}
 /** Validate the bundle with validateCa before preparing the launch environment. */
 fun buildEnvironment(layout: RuntimeLayout, endpoint: String, token: String): RuntimeEnvironment {
     val uri = URI.create(endpoint)
@@ -108,11 +101,15 @@ fun buildEnvironment(layout: RuntimeLayout, endpoint: String, token: String): Ru
         "MCP endpoint must be a loopback HTTP(S) URL"
     }
     layout.create()
+    val ca = File(layout.runtime, CA_PATH).path
     return RuntimeEnvironment(mapOf(
         "DSH_HOME" to layout.home.path,
         "HOME" to layout.home.path,
         "TMPDIR" to layout.tmp.path,
-        "NODE_EXTRA_CA_CERTS" to File(layout.runtime, "ca/ca-bundle.pem").path,
+        "DSH_PERMISSION_MODE" to "danger-full-access",
+        // Termux 的共享 OpenSSL 默认指向原安装前缀，和 Node 一起显式使用随包 CA。
+        "NODE_EXTRA_CA_CERTS" to ca,
+        "SSL_CERT_FILE" to ca,
         "MCP_ENDPOINT" to endpoint,
         "MCP_TOKEN" to token,
     ))
@@ -143,7 +140,7 @@ class WorkspaceRegistry(private val root: File) {
 }
 
 data class CaCheck(val ok:Boolean,val code:String,val message:String)
-fun validateCa(file:File, nowMillis:Long=System.currentTimeMillis()):CaCheck { if(!file.isFile)return CaCheck(false,"CA_MISSING","CA bundle missing"); if(file.length()==0L)return CaCheck(false,"CA_EMPTY","CA bundle empty"); return try { val certificates=java.security.cert.CertificateFactory.getInstance("X.509").generateCertificates(file.inputStream()); if(certificates.isEmpty()) CaCheck(false,"CA_INVALID","CA bundle contains no certificates") else { certificates.forEach { (it as java.security.cert.X509Certificate).checkValidity(java.util.Date(nowMillis)) }; CaCheck(true,"OK","CA bundle valid") } } catch(_:java.security.cert.CertificateExpiredException) { CaCheck(false,"CA_EXPIRED","CA certificate expired") } catch(_:Exception) { CaCheck(false,"CA_INVALID","CA bundle invalid") } }
+fun validateCa(file:File, nowMillis:Long=System.currentTimeMillis()):CaCheck { if(!file.isFile)return CaCheck(false,"CA_MISSING","CA bundle missing"); if(file.length()==0L)return CaCheck(false,"CA_EMPTY","CA bundle empty"); return try { val certificates=java.security.cert.CertificateFactory.getInstance("X.509").let { factory -> file.inputStream().use { factory.generateCertificates(it) } }; if(certificates.isEmpty()) CaCheck(false,"CA_INVALID","CA bundle contains no certificates") else { certificates.forEach { (it as java.security.cert.X509Certificate).checkValidity(java.util.Date(nowMillis)) }; CaCheck(true,"OK","CA bundle valid") } } catch(_:java.security.cert.CertificateExpiredException) { CaCheck(false,"CA_EXPIRED","CA certificate expired") } catch(_:Exception) { CaCheck(false,"CA_INVALID","CA bundle invalid") } }
 data class LinkCopyResult(val usedHardLink:Boolean,val destination:File)
 fun linkOrCopy(
     source: File,
@@ -222,4 +219,4 @@ class MigrationRunner(private val root: File, private val migrations: List<Migra
     }
 }
 
-class PortAllocator(private val first:Int=0,private val attempts:Int=5,private val probe:(Int)->Boolean={true}) { fun allocate():Int { repeat(attempts){val p=if(first==0)java.net.ServerSocket(0).use{it.localPort}else first+it;if(probe(p))return p};throw IOException("No loopback port available") } }
+class PortAllocator(private val first:Int=0,private val attempts:Int=5,private val probe:(Int)->Boolean={true}) { fun allocate():Int { repeat(attempts){val p=if(first==0)java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use{it.localPort}else first+it;if(probe(p))return p};throw IOException("No loopback port available") } }

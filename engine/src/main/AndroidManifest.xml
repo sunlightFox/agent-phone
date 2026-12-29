@@ -1,1 +1,17 @@
-<manifest />
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name="dev.agentphone.engine.guest.ProxyGuestActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+
+        <activity android:name="dev.agentphone.engine.blackbox.GuestSlotActivity0" android:exported="false" android:process=":guest0" />
+        <activity android:name="dev.agentphone.engine.blackbox.GuestSlotActivity1" android:exported="false" android:process=":guest1" />
+        <service android:name="dev.agentphone.engine.blackbox.GuestSlotService0" android:exported="false" android:process=":guest0" />
+        <service android:name="dev.agentphone.engine.blackbox.GuestSlotService1" android:exported="false" android:process=":guest1" />
+        <provider android:name="dev.agentphone.engine.blackbox.GuestSlotProvider0" android:authorities="${applicationId}.engine.guest.provider0" android:exported="false" android:process=":guest0" />
+        <provider android:name="dev.agentphone.engine.blackbox.GuestSlotProvider1" android:authorities="${applicationId}.engine.guest.provider1" android:exported="false" android:process=":guest1" />
+        <receiver android:name="dev.agentphone.engine.blackbox.GuestSlotReceiver0" android:exported="false" android:process=":guest0" />
+        <receiver android:name="dev.agentphone.engine.blackbox.GuestSlotReceiver1" android:exported="false" android:process=":guest1" />
+    </application>
+</manifest>

@@ -1,0 +1,6 @@
+{
+  "market.qqdownloader.url": "https://imtt2.dd.qq.com/sjy.00008/sjy.00004/16891/apk/BB0E3AAAB7ADFE335874C23C85F1F4CF.apk?fsname=com.tencent.android.qqdownloader_9.3.2.apk",
+  "market.qqdownloader.sha256": "2623f3bf6963b0d8aacc8f095bd9c82b07ea48fbd080d45c33ab2103599d1a19",
+  "market.qqdownloader.signingCertificateSha256": "9c286b8beb45a6bc2642e2e52255c7f892573a7d5da7cb4598c419a46e898d36",
+  "market.qqdownloader.packageName": "com.tencent.android.qqdownloader"
+}

@@ -5,10 +5,14 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import dev.agentphone.contracts.*
+import dev.agentphone.dsh.runtime.PreparationResult
+import dev.agentphone.dsh.runtime.RuntimePreparer
+import java.io.FileNotFoundException
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
-import java.net.URL
+import java.net.URI
+import java.net.URISyntaxException
 import java.util.zip.ZipFile
 import java.util.concurrent.Executors
 
@@ -59,11 +63,27 @@ internal fun abisFromSplitNames(names: List<String>): Set<String> = names.mapNot
     }
 }.toSet()
 
-class AndroidDshRuntimeProbe(private val context: Context) : DshRuntimeProbe {
-    override fun runtime(): DshRuntimeStatus = try {
-        val names = context.assets.list("dsh")?.toSet().orEmpty()
-        DshRuntimeStatus("manifest.json" in names && "runtime" in names, null)
-    } catch (_: Exception) { DshRuntimeStatus(false) }
+class AndroidDshRuntimeProbe(context: Context) : DshRuntimeProbe {
+    private val appContext = context.applicationContext
+    private val preparer = RuntimePreparer(
+        openAsset = { path ->
+            try {
+                appContext.assets.open(path)
+            } catch (_: FileNotFoundException) {
+                null
+            }
+        },
+        root = File(appContext.filesDir, "dsh"),
+        supportedAbis = Build.SUPPORTED_ABIS.toList(),
+    )
+
+    fun prepare(): PreparationResult = preparer.prepare()
+
+    override fun runtime(): DshRuntimeStatus = when (val result = prepare()) {
+        is PreparationResult.Ready -> DshRuntimeStatus(true, result.version)
+        is PreparationResult.Failed -> DshRuntimeStatus(false, code = result.code,
+            message = result.message, retryable = result.retryable)
+    }
 }
 
 class AndroidPreinstalledChromeProbe(private val context: Context) : PreinstalledChromeProbe {
@@ -91,32 +111,50 @@ class AndroidDownloadConfigurationProbe(private val context: Context) : Download
 
 internal fun downloadConfiguration(map: Map<String, String>, appId: AppId): DownloadConfiguration? {
     val prefix = "${appId.value}."
-    val url = map[prefix + "url"] ?: return null
-    if (!url.startsWith("https://", true)) return null
+    // Let the coordinator distinguish a malformed entry from a missing download source.
+    if (map.keys.none { it.startsWith(prefix) }) return null
     return DownloadConfiguration(
-        url, map[prefix + "sha256"] ?: return null,
-        map[prefix + "signingCertificateSha256"] ?: return null,
-        map[prefix + "packageName"] ?: return null,
+        map[prefix + "url"].orEmpty(), map[prefix + "sha256"].orEmpty(),
+        map[prefix + "signingCertificateSha256"].orEmpty(),
+        map[prefix + "packageName"].orEmpty(),
     )
+}
+
+private val marketCdnHost = Regex("""imtt[0-9]*\.dd\.qq\.com""", RegexOption.IGNORE_CASE)
+
+internal fun marketDownloadUri(url: String): URI? {
+    val uri = try { URI(url) } catch (_: URISyntaxException) { return null }
+    return uri.takeIf {
+        it.scheme.equals("https", ignoreCase = true) && it.rawUserInfo == null &&
+            marketCdnHost.matches(it.host.orEmpty())
+    }
+}
+
+internal fun marketRedirect(current: URI, location: String, redirects: Int): URI {
+    if (redirects > 5) throw IOException("重定向次数过多")
+    val next = marketDownloadUri(current.resolve(location).toString())
+    if (next == null || !next.host.equals(current.host, ignoreCase = true)) {
+        throw IOException("拒绝非 HTTPS 或跨主机的应用宝重定向")
+    }
+    return next
 }
 
 class AndroidPackageDownloader(private val directory: File) : PackageDownloader {
     override fun download(url: String, onProgress: (Long, Long?) -> Unit): DownloadedPackage {
-        require(url.startsWith("https://", true)) { "仅允许 HTTPS 下载" }
+        var current = requireNotNull(marketDownloadUri(url)) { "仅允许腾讯官方 CDN 的 HTTPS 地址" }
         directory.mkdirs()
-        var current = URL(url)
         var redirects = 0
         while (true) {
-            val c = current.openConnection() as HttpURLConnection
+            val c = current.toURL().openConnection() as HttpURLConnection
             try {
                 c.connectTimeout = 15000
                 c.readTimeout = 30000
                 c.instanceFollowRedirects = false
+                c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36")
+                c.setRequestProperty("Referer", "https://sj.qq.com/appdetail/com.tencent.android.qqdownloader")
                 if (c.responseCode in 300..399) {
                     val location = c.getHeaderField("Location") ?: throw IOException("重定向缺少 Location")
-                    if (++redirects > 5) throw IOException("重定向次数过多")
-                    current = URL(current, location)
-                    if (current.protocol != "https") throw IOException("拒绝非 HTTPS 重定向")
+                    current = marketRedirect(current, location, ++redirects)
                     continue
                 }
                 if (c.responseCode !in 200..299) throw IOException("HTTP ${c.responseCode}")
@@ -163,17 +201,22 @@ class FileBootstrapPersistence(private val directory: File) : BootstrapPersisten
     }
 }
 
-data class CatalogBootstrap(val store: CatalogStore, val coordinator: BootstrapCoordinator) {
+data class CatalogBootstrap(
+    val store: CatalogStore,
+    val coordinator: BootstrapCoordinator,
+    val dshRuntime: AndroidDshRuntimeProbe,
+) {
     companion object {
         fun create(context: Context): CatalogBootstrap {
             val store = CatalogStore()
             val host = AndroidHostPackageProbe(context)
+            val dshRuntime = AndroidDshRuntimeProbe(context)
             val coordinator = BootstrapCoordinator(
-                store, host, AndroidDshRuntimeProbe(context), AndroidPreinstalledChromeProbe(context),
+                store, host, dshRuntime, AndroidPreinstalledChromeProbe(context),
                 AndroidDownloadConfigurationProbe(context), AndroidPackageDownloader(File(context.filesDir, "bootstrap")),
                 FileBootstrapPersistence(File(context.filesDir, "catalog")), host, Executors.newSingleThreadExecutor(),
             )
-            return CatalogBootstrap(store, coordinator)
+            return CatalogBootstrap(store, coordinator, dshRuntime)
         }
     }
 }

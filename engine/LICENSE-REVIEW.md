@@ -1,6 +1,6 @@
 # S2 依赖许可审查记录
 
-范围为仓内 `gradle/libs.versions.toml` 声明的全部版本与候选内核。版本来自当前基线的本仓目录。下表 SPDX 按上游通行许可列为初审值，未在本机核许可证和 NOTICE 原文，也未获取仓外候选材料。
+范围为仓内 `gradle/libs.versions.toml` 声明的版本与候选内核。版本来自当前基线的本仓目录。下表 SPDX 按上游通行许可列为初审值，未在本机核许可证和 NOTICE 原文，也未获取仓外候选材料。NewBlackbox 固定提交 89b5983 的逐文件许可和依赖门禁见 [NEWBLACKBOX-AUDIT.md](NEWBLACKBOX-AUDIT.md)。该候选尚未放行，本仓未 vendoring 上游代码或二进制。
 
 | 声明 | 版本 | SPDX 初审 | 用途 | 再分发义务 |
 | --- | --- | --- | --- | --- |
@@ -17,16 +17,18 @@
 
 | 对象 | 当前状态 | 引入前需要的证据 |
 | --- | --- | --- |
-| NewBlackbox/Bcore 类候选 | 未选定具体仓库和提交，许可证未核，SPDX 待定 | 固定来源与提交，核对根许可、各文件许可证、NOTICE、修改清单、再分发及源码义务 |
-| 反射库、Dobby、xdl | 尚无候选依赖图，许可证和使用范围未核 | 逐项记录对应源码和版本、SPDX、许可与 NOTICE 文本、修改和分发方式。另核对公开 SDK 边界 |
+| ALEX5402/NewBlackbox，89b5983 | 固定候选；README 声称 Apache-2.0 且根 LICENSE 为 Apache-2.0 文本。逐文件许可、NOTICE 义务、完整源码来源链和再分发义务未闭环，禁止 vendoring | 按 [NEWBLACKBOX-AUDIT.md](NEWBLACKBOX-AUDIT.md) 固定完整提交与哈希，逐文件核对根许可、NOTICE、谱系来源、依赖许可、产物重建和再分发义务 |
+| BlackReflection、FreeReflection | README 提及；实际依赖、许可证和使用范围未核 | 从固定提交确定实际来源和版本，再逐项核原文许可、NOTICE、修改和分发方式 |
+| Dobby、xDL | 上游许可证分别为 Apache-2.0、MIT；固定提交内的版本、副本、修改和 NOTICE 未核 | 核对固定提交依赖图、源码/二进制原文、哈希、修改及再分发材料 |
+| VirtualApp / VirtualAPK 谱系 | README Credits 提及；谱系有 GPL-3.0 历史与商业授权主张，具体继承文件和权利链未核 | 追踪每个实际纳入文件的来源、历史、许可和授权；不从 fork 根 LICENSE 推定 |
 | 预编译库及其他随包文件 | 尚无候选产物，无许可证或重建证据 | 记录每个 ABI 产物的源码到产物对应关系、可复现构建、哈希以及全部许可与归属材料 |
 | Chrome、应用宝 | 由来源流程评估宿主引用或官方允许的取得方式 | 不随容器包分发。首次获取、用户授权、官方签名与渠道条款另行验证 |
 
-在 NOTICE、反射库、Dobby、xdl、预编译库等依赖逐项核完前，禁止把候选上游源码或二进制 vendoring 到本仓。本次两个模块只接入仓内模块、公开 Android/JVM API 与既有 JUnit 测试依赖。
+在 NOTICE、反射库、Dobby、xDL、VirtualApp 谱系文件和预编译物等依赖逐项核完前，禁止把候选上游源码或二进制 vendoring 到本仓。当前反射桥只是未执行上游代码的失败关闭接口骨架。详细提交、状态、前置门禁及退出条件见 [NEWBLACKBOX-AUDIT.md](NEWBLACKBOX-AUDIT.md)。
 
 ## 未闭环项
 
 1. 逐版本核对版本目录依赖的上游 LICENSE、NOTICE、归属与第三方声明。
 2. 在固定构建上解析实际插件、测试和运行时传递依赖；核对最终发布包的许可证清单、NOTICE、源码义务及随包材料。
-3. 选定候选 URL 与提交后逐文件审查上游和修改，完成反射库、Dobby、xdl 及每个预编译产物审查，记录可重建来源及再分发决定。
+3. 对 ALEX5402/NewBlackbox 89b5983 固定完整来源后逐文件审查上游和修改，完成 BlackReflection、FreeReflection、Dobby、xDL、VirtualApp 谱系及每个预编译物审查，记录可重建来源和再分发决定。
 4. 核对 Chrome、应用宝的官方取得渠道与条款，验证发布包和嵌套资源中没有第三方 APK。

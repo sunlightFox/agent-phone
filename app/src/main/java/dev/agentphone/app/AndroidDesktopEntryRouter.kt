@@ -20,6 +20,10 @@ internal interface LaunchEngineGateway {
     fun status(appId: AppId): EngineStatus
 }
 
+internal fun interface LocalRuntimeGateway {
+    fun open(appId: AppId): LaunchResult
+}
+
 /**
  * 所有条目共用一路由，只按目录来源选择装入方式。
  * 手动请求直达前台，Agent 请求只打开离屏窗口。失败时不回退宿主或另一模式。
@@ -29,6 +33,9 @@ internal class AndroidDesktopEntryRouter(
     private val findState: (AppId) -> BootstrapState?,
     private val engine: LaunchEngineGateway,
     private val isFile: (String) -> Boolean,
+    private val localRuntime: LocalRuntimeGateway = LocalRuntimeGateway {
+        LaunchResult.Unsupported(it, "本地运行时宿主页不可用")
+    },
 ) {
     fun route(request: LaunchRequest): LaunchResult = try {
         routeLaunch(request)
@@ -40,11 +47,14 @@ internal class AndroidDesktopEntryRouter(
         val appId = request.appId
         val record = findRecord(appId)
             ?: return LaunchResult.Failed(appId, "UNKNOWN_APP", "应用不在容器目录中")
+        if (record.source == BootstrapSource.LOCAL_RUNTIME && request.origin == LaunchOrigin.AGENT_OFFSCREEN) {
+            return LaunchResult.Unsupported(appId, "本地运行时不支持 Agent 离屏打开")
+        }
         val state = findState(appId)
         if (!record.ready || (state != null && state.phase != BootstrapPhase.READY)) {
             val reason = buildString {
                 append("应用尚未就绪（装入阶段 ${state?.phase?.name ?: "未记录"}）")
-                state?.error?.let { append("：${it.message}") }
+                state?.error?.let { append("：[${it.code}] ${it.message}") }
             }
             return LaunchResult.NotReady(appId, reason)
         }
@@ -65,7 +75,7 @@ internal class AndroidDesktopEntryRouter(
                 InstallRequest.ImportedFiles(appId, listOf(base) + record.splitApkPaths)
             }
             BootstrapSource.LOCAL_RUNTIME ->
-                return LaunchResult.Unsupported(appId, "本地运行时宿主页尚未接入")
+                return localRuntime.open(appId)
         }
 
         val status = engine.status(appId)

@@ -5,6 +5,7 @@ import dev.agentphone.contracts.BootstrapError
 import dev.agentphone.contracts.BootstrapPhase
 import dev.agentphone.contracts.BootstrapSnapshot
 import dev.agentphone.contracts.BootstrapState
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -33,5 +34,21 @@ class BootstrapProgressTest {
             val state = BootstrapState(AppId("c"), phase, error = error)
             assertTrue(phase.name, showBootstrapArea(BootstrapSnapshot(listOf(ready, removed, state))))
         }
+    }
+
+    @Test
+    fun builtInNamesAndUnknownFallbackAreStable() {
+        assertEquals("DeepSeek Harness", bootstrapDisplayName(AppId("builtin.dsh")))
+        assertEquals("Chrome", bootstrapDisplayName(AppId("browser.chrome")))
+        assertEquals("应用宝", bootstrapDisplayName(AppId("market.qqdownloader")))
+        assertEquals("custom.app", bootstrapDisplayName(AppId("custom.app")))
+    }
+
+    @Test
+    fun downloadProgressFormatsPercentAndMegabytes() {
+        assertEquals("25%（已下载 1.0/4.0 MB）", formatDownloadProgress(0.25f, 1L * 1024 * 1024, 4L * 1024 * 1024))
+        assertEquals("100%", formatDownloadProgress(1f, null, null))
+        assertEquals("0.0", formatMegabytes(0))
+        assertEquals("1.5", formatMegabytes(1_572_864))
     }
 }

@@ -1,6 +1,7 @@
 package dev.agentphone.app
 
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -28,7 +29,7 @@ import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
-    private companion object {
+    companion object {
         private var catalogInstance: CatalogBootstrap? = null
         private var routerInstance: AndroidDesktopEntryRouter? = null
 
@@ -38,7 +39,7 @@ class MainActivity : ComponentActivity() {
         private val pendingLaunches = mutableSetOf<AppId>() // 只在主线程访问。
 
         @Synchronized
-        fun catalogFor(applicationContext: Context): CatalogBootstrap =
+        internal fun catalogFor(applicationContext: Context): CatalogBootstrap =
             catalogInstance ?: CatalogBootstrap.create(applicationContext).also {
                 it.coordinator.start()
                 catalogInstance = it
@@ -58,10 +59,21 @@ class MainActivity : ComponentActivity() {
                         override fun status(appId: AppId) = adapter.status(appId)
                     },
                     isFile = { path -> File(path).isFile },
+                    localRuntime = LocalRuntimeGateway { appId ->
+                        // 路由在工作线程，用 application Context 交给系统创建普通 Activity。
+                        try {
+                            AndroidDshSessions.get(applicationContext).start()
+                            applicationContext.startActivity(Intent(applicationContext, DshWebActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            LaunchResult.Accepted(appId)
+                        } catch (_: Exception) {
+                            LaunchResult.Failed(appId, "HOST_OPEN_FAILED", "无法打开本地运行时窗口")
+                        }
+                    },
                 ).also { routerInstance = it }
             }
 
-        fun enqueueLaunch(
+        private fun enqueueLaunch(
             applicationContext: Context,
             catalog: CatalogBootstrap,
             request: LaunchRequest,

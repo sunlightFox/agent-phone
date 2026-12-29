@@ -28,6 +28,7 @@
         android:name=".AgentPhoneApplication"
         android:icon="@android:drawable/sym_def_app_icon"
         android:label="agent-phone"
+        android:networkSecurityConfig="@xml/loopback_network_security"
         android:theme="@style/Theme.AgentPhone">
 
         <!-- 移除 AndroidX 自动合入的启动组件，保持单一入口。 -->
@@ -38,6 +39,11 @@
         <receiver
             android:name="androidx.profileinstaller.ProfileInstallReceiver"
             tools:node="remove" />
+
+        <activity
+            android:name=".DshWebActivity"
+            android:exported="false"
+            android:launchMode="singleTop" />
 
         <activity
             android:name=".MainActivity"

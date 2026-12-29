@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <instrumentation
+        android:name="dev.agentphone.engine.guest.ProbeInstrumentation"
+        android:targetPackage="dev.agentphone.engine" />
+</manifest>

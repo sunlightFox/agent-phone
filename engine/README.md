@@ -1,6 +1,26 @@
-# S2 容器装入适配器小样
+# Engine 模块与合作式 guest 探针
 
-基线为 `dev fc3fe24`，使用 `:contracts` 的 `AppId`。`:engine-api` 提供 JVM 契约、包集校验、数据空间布局和内存注册表。`:engine` 提供公开 SDK 的包读取、文件导入和薄适配器，面向 compileSdk 35、minSdk 28 和 JVM 17。
+本模块使用 `:contracts` 的 `AppId` 和 `:engine-api` 的 JVM 契约、包集校验、数据空间布局与内存注册表，面向 compileSdk 35、minSdk 28 和 JVM 17。默认 `SingleAdapterEngine` 仍注入 `UnavailableKernel`。真实上游未 vendoring、未加编译依赖，也未在模拟器或真机验证。固定提交、许可状态和接入退出门槛见 [NEWBLACKBOX-AUDIT.md](NEWBLACKBOX-AUDIT.md)。
+
+## 合作式 guest 真启动小样
+
+`CooperativeGuestEntry` 是供合作式探针 APK 实现的窄接口。代理 Activity 从登记的 APK 路径用 `DexClassLoader` 加载指定入口，父加载器共享宿主中的接口身份，再显示入口返回的真实 Android View。合作式测试代码提供手动和离屏显示链路探针，但没有模拟器或真机实跑记录。
+
+它不证明第三方 App 可运行，也不证明 Chrome、应用宝、任意 Android 组件生命周期、JNI、子进程、多进程、性能对等或网络对等。它不是第三方 App 内核。离屏能力位只说明探针路径尝试显式显示路由，`verifiedOnDevice=false`。探针、guest 和任何设备行为尚未在模拟器或真机实跑。编译与 JVM 单测证据由上级独立构建补充。
+
+探针使用独立 instrumentation 入口和 JUnit4。构建产物的测试包名由上级构建确定，执行形式如下，需把占位包名替换为实际 APK 的 instrumentation 包名：
+
+```sh
+adb shell am instrument -w dev.agentphone.engine.test/dev.agentphone.engine.guest.ProbeInstrumentation
+```
+
+探针代码包含手动打开、私有 `OWN_CONTENT_ONLY` VirtualDisplay 离屏打开、无 displayId 拒绝，以及 NewBlackbox 反射桥不可用时返回 `ENGINE_UNAVAILABLE` 且不启动代理 Activity 的 fail-closed 用例。探针尚未实跑。它通过 View 控件树检查标题、EditText、Button 和计数文本，并经按钮写入随机串到 guest 数据目录后读回。不截图、不做 OCR、不用坐标猜测。ImageReader 在线程中只消费最新缓冲并关闭，不解码像素。
+
+## NewBlackbox 适配骨架
+
+`NewBlackboxKernel` 仅在调用方显式注入 bridge 时启用，默认行为仍是 `UnavailableKernel`。`ReflectiveBlackBoxBridge` 只有调用方显式传入入口类名时才探测，默认不引用或加载上游类并失败关闭。API 尚待固定提交原文复核。该骨架没有接通 guest 启动或控件树。能力报告固定 upstreamName 为 NewBlackbox、revision 为 89b5983，并保持 `verifiedOnDevice=false`。不可用时能力位全关。
+
+清单声明两组惰性 Activity、Service、Provider 和 Receiver 槽，按 `:guestN` 命名并与 `ProxySlotPlan` 数量一致。它们不是已验证的上游代理清单。不得将 Chrome 或应用宝真 guest 支持视为已实现。
 
 ## 已实现的装入路径
 
@@ -14,11 +34,11 @@
 - 宿主引用的零副本实现只到路径登记层。真实 guest、组件生命周期、类加载和资源、JNI、WebView、进程隔离、离屏、控件树、性能与网络对等均未实跑。数据目录隔离只验证布局与删除范围，guest 文件访问重定向及系统服务需要真实内核接入。
 - Android 的公开 archive API 对独立 split 的签名和包字段可得性未实测。APK 清单可提供 split 身份，PackageManager 仍须返回可用的包版本及签名。返回空值或缺字段时直接拒绝，文件名不会用作 split 身份。具体 required split type 的完整闭包、资源/Dynamic Feature 依赖、签名轮换历史、ELF 及页大小都待用设备和 fixture 验证。当前版本只接受同一当前签名集合，ABI 按 ZIP 原生库目录和适配器所在进程的受支持架构判断。
 - 注册表、失效状态和代次水位只在进程内保存。集成需要目录持久化、重启时装载已提交记录、已发布但未登记的代次与遗留 staging 对账，以及按包变更事件定向调用 `markHostUnavailable` 并协调停止活动会话。现有代次目录发生碰撞会拒绝发布，保留磁盘上的既有文件。进程被杀与掉电恢复未覆盖。
-- 没有选定上游仓库或提交。当前模块缺少系统分享和选择器入口、包可见性声明以及启动线上的目录接线，由调用方组合。签名集合一致性也不建立首次装入的发布者信任，官方包的信任依据由来源层提供。
+- 本轮固定审计候选为 ALEX5402/NewBlackbox 提交 89b5983。许可证和依赖闭环未完成，源码执行风险检查未放行。当前模块缺少系统分享和选择器入口、包可见性声明以及启动线上的目录接线，由调用方组合。签名集合一致性也不建立首次装入的发布者信任，官方包的信任依据由来源层提供。
 
 ## 上游选型与接入
 
-1. 记录候选仓库、固定提交、可重建产物、修改清单和依赖来源，逐项关闭 [许可审查](LICENSE-REVIEW.md)。以公开 SDK、目标 ABI、无需特权及可验证的隔离与启动开销为选型条件。
+1. 按 [NewBlackbox 审计](NEWBLACKBOX-AUDIT.md) 复核固定提交、逐文件许可、NOTICE、依赖闭包、AAR 可重建性和源码执行风险，逐项关闭 [许可审查](LICENSE-REVIEW.md)。当前固定候选仅进入审计，不代表许可放行。旧选型背景见 [UPSTREAM-SELECTION.md](UPSTREAM-SELECTION.md)。
 2. 在适配器内实现 `UpstreamKernel`。绑定 appId 与数据空间后才启动 guest 组件。按 base/split 依赖建立类和资源路径，验证 Application、Activity、Service、Provider、receiver、Intent、JNI 及各宿主代理槽。主进程和子进程共享相同实例映射，WebView 创建前选择数据目录后缀，换租户前退出对应进程。
 3. 内核登记升级应原子替换，失败保留上一完整代次。成功前停止旧代进程和文件读取；撤销成功前停止该实例的所有进程。保持宿主引用原路径与零 APK/原生库副本。真机矩阵验证后再按证据开放对应能力。
 

@@ -4,7 +4,7 @@ import dev.agentphone.contracts.*
 
 /** Stable launch identities and presentation defaults for the first-run catalog. */
 object BuiltInApps {
-    val DSH = CatalogRecord(AppId("builtin.dsh"), "DeepSeek Harness", IconSource.BuiltIn("dsh"), 0, BootstrapSource.LOCAL_RUNTIME)
+    val DSH = CatalogRecord(BuiltInAppIds.DSH, "DeepSeek Harness", IconSource.BuiltIn("dsh"), 0, BootstrapSource.LOCAL_RUNTIME)
     val CHROME = CatalogRecord(AppId("browser.chrome"), "Chrome", IconSource.PackageIcon("com.android.chrome"), 1, BootstrapSource.HOST_REFERENCE, packageName = "com.android.chrome")
     val QQ_DOWNLOADER = CatalogRecord(AppId("market.qqdownloader"), "应用宝", IconSource.PackageIcon("com.tencent.android.qqdownloader"), 2, BootstrapSource.HOST_REFERENCE, packageName = "com.tencent.android.qqdownloader")
     val all = listOf(DSH, CHROME, QQ_DOWNLOADER)

@@ -23,5 +23,6 @@ kotlin {
 
 dependencies {
     implementation(project(":contracts"))
+    implementation(project(":dsh-runtime"))
     testImplementation(libs.junit)
 }

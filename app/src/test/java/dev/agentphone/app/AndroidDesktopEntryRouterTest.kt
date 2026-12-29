@@ -55,16 +55,26 @@ class AndroidDesktopEntryRouterTest {
     }
 
     @Test
-    fun anyLocalRuntimeSourceReportsUnsupportedWithoutCallingEngine() {
+    fun manualLocalRuntimeUsesGatewayAndAgentNeverCallsIt() {
         for (appId in appIds) {
-            val fixture = Fixture(record = hostRecord(appId).copy(source = BootstrapSource.LOCAL_RUNTIME))
+            val calls = mutableListOf<AppId>()
+            val fixture = Fixture(record = hostRecord(appId).copy(source = BootstrapSource.LOCAL_RUNTIME),
+                localRuntime = LocalRuntimeGateway { calls += it; LaunchResult.Accepted(it) })
 
-            assertEquals(
-                LaunchResult.Unsupported(appId, "本地运行时宿主页尚未接入"),
-                fixture.route(appId),
-            )
+            assertEquals(LaunchResult.Accepted(appId), fixture.route(appId))
+            assertTrue(fixture.route(appId, LaunchOrigin.AGENT_OFFSCREEN) is LaunchResult.Unsupported)
+            assertEquals(listOf(appId), calls)
             assertTrue(fixture.engine.calls.isEmpty())
         }
+    }
+
+    @Test
+    fun localRuntimeGatewayFailureKeepsCodeAndMessage() {
+        val failure = LaunchResult.Failed(guestId, "HOST_OPEN_FAILED", "无法打开本地运行时窗口")
+        val fixture = Fixture(record = hostRecord().copy(source = BootstrapSource.LOCAL_RUNTIME),
+            localRuntime = LocalRuntimeGateway { failure })
+        assertEquals(failure, fixture.route())
+        assertTrue(fixture.engine.calls.isEmpty())
     }
 
     @Test
@@ -247,6 +257,7 @@ class AndroidDesktopEntryRouterTest {
         record: CatalogRecord = hostRecord(),
         state: BootstrapState? = null,
         files: Set<String> = emptySet(),
+        localRuntime: LocalRuntimeGateway = LocalRuntimeGateway { error("意外打开本地窗口") },
     ) {
         val engine = FakeEngine()
         private val router = AndroidDesktopEntryRouter(
@@ -254,6 +265,7 @@ class AndroidDesktopEntryRouterTest {
             findState = { appId -> state?.takeIf { it.appId == appId } },
             engine = engine,
             isFile = files::contains,
+            localRuntime = localRuntime,
         )
 
         fun route(appId: AppId = guestId, origin: LaunchOrigin = LaunchOrigin.MANUAL_DESKTOP) =
