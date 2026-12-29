@@ -108,11 +108,12 @@ void enableIO(JNIEnv *env, jclass clazz) {
 }
 
 bool disableHiddenApi(JNIEnv *env, jclass clazz) {
-    ALOGD("set disableHiddenApi");
+    ALOGD("HiddenAPI stage=jni_entry");
     if(!disable_hidden_api(env)){
-        ALOGD("set disableHiddenApi Fail!!!");
+        ALOGE("HiddenAPI stage=jni_exit result=disabled");
         return false;
     }
+    ALOGD("HiddenAPI stage=jni_exit result=enabled");
     return true;
 }
 

@@ -28,6 +28,7 @@ import top.niunaijun.blackbox.app.BActivityThread;
 import top.niunaijun.blackbox.app.configuration.AppLifecycleCallback;
 import top.niunaijun.blackbox.app.configuration.ClientConfiguration;
 import top.niunaijun.blackbox.core.GmsCore;
+import top.niunaijun.blackbox.core.HiddenApiCompat;
 import top.niunaijun.blackbox.core.env.BEnvironment;
 import top.niunaijun.blackbox.core.system.ServiceManager;
 import top.niunaijun.blackbox.core.system.user.BUserInfo;
@@ -62,13 +63,17 @@ public class BlackBoxCore extends ClientConfiguration {
     
     
     private ProcessType mProcessType;
+    private volatile boolean mAttached;
+    private volatile boolean mCreated;
     private final Map<String, IBinder> mServices = new java.util.concurrent.ConcurrentHashMap<>();
     private Thread.UncaughtExceptionHandler mExceptionHandler;
     private ClientConfiguration mClientConfiguration;
     private final List<AppLifecycleCallback> mAppLifecycleCallbacks = new ArrayList<>();
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private final int mHostUid = Process.myUid();
-    private final int mHostUserId = BRUserHandle.get().myUserId();
+    // BRUserHandle is a generated hidden-API wrapper. Resolve it after the best-effort
+    // hidden-API setup instead of touching it while this singleton is being initialized.
+    private volatile int mHostUserId = Integer.MIN_VALUE;
 
     private int mCurrentAppUid = -1;
     private String mCurrentAppPackage = null;
@@ -95,7 +100,17 @@ public class BlackBoxCore extends ClientConfiguration {
     }
 
     public static int getHostUserId() {
-        return get().mHostUserId;
+        BlackBoxCore core = get();
+        int cached = core.mHostUserId;
+        if (cached != Integer.MIN_VALUE) return cached;
+        try {
+            cached = BRUserHandle.get().myUserId();
+        } catch (Throwable error) {
+            Slog.e(TAG, "Could not resolve host user id, using user 0", error);
+            cached = 0;
+        }
+        core.mHostUserId = cached;
+        return cached;
     }
 
     public static Context getContext() {
@@ -177,7 +192,15 @@ public class BlackBoxCore extends ClientConfiguration {
         return binder;
     }
 
-    public void doAttachBaseContext(Context context, ClientConfiguration configuration) {
+    public synchronized void doAttachBaseContext(Context context, ClientConfiguration configuration) {
+        if (mAttached) return;
+        if (context == null) throw new IllegalArgumentException("context == null");
+        if (configuration == null) throw new IllegalArgumentException("configuration == null");
+        HiddenApiCompat.Result hiddenApi = HiddenApiCompat.ensure();
+        if (!hiddenApi.enabled) {
+            Slog.e(TAG, "Hidden API compatibility unavailable, continuing attach: "
+                    + hiddenApi.reason);
+        }
         sContext = context;
         mClientConfiguration = configuration;
         String process = Application.getProcessName();
@@ -190,14 +213,18 @@ public class BlackBoxCore extends ClientConfiguration {
             BEnvironment.load();
             HookManager.get().init();
         }
+        mAttached = true;
     }
 
-    public void doCreate() {
+    public synchronized void doCreate() {
+        if (mCreated) return;
+        if (!mAttached) throw new IllegalStateException("BlackBoxCore.doAttachBaseContext was not called");
         if (isBlackProcess()) {
             addAppLifecycleCallback(new top.niunaijun.blackbox.app.GuestActivityEvidence());
             ContentProviderDelegate.init();
             BActivityThread.hookActivityThread();
         }
+        mCreated = true;
     }
 
     public static Object mainThread() {

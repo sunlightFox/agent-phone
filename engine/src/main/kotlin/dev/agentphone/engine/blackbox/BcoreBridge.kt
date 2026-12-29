@@ -14,6 +14,7 @@ import dev.agentphone.engine.api.OpenMode
 import dev.agentphone.engine.api.OpenResult
 import dev.agentphone.engine.api.PackageSource
 import top.niunaijun.blackbox.BcoreRuntime
+import top.niunaijun.blackbox.BcoreDiagnostics
 import top.niunaijun.blackbox.BlackBoxCore
 import top.niunaijun.blackbox.proxy.ProxyManifest
 import java.io.File
@@ -36,13 +37,18 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
     private val ready = CompletableFuture.supplyAsync {
         val start = SystemClock.elapsedRealtime()
         runCatching {
-            val core = BcoreRuntime.require(app)
+            val core = bootstrapWithBoundedRetry()
             checkNotNull(BlackBoxCore.getBPackageManager().service) { "Bcore package service unavailable" }
             checkNotNull(BlackBoxCore.getBActivityManager().service) { "Bcore activity service unavailable" }
             core
         }.onFailure {
-            failure = if (it is UnsatisfiedLinkError) "Bcore JNI unavailable (libblackbox.so)"
-                else "Bcore initialization failed (${it.javaClass.simpleName})"
+            failure = if (it is UnsatisfiedLinkError) {
+                "Bcore JNI unavailable (libblackbox.so): ${BcoreDiagnostics.causeChain(it)}"
+            } else {
+                val runtimeReason = BcoreRuntime.failureReason()
+                if (runtimeReason.startsWith("Bcore initialization failed")) runtimeReason
+                else "Bcore initialization failed: ${BcoreDiagnostics.causeChain(it)}"
+            }
             Log.e(TAG, failure, it)
         }.also {
             Log.i(TAG, "prewarmMs=${SystemClock.elapsedRealtime() - start} ready=${it.isSuccess}")
@@ -51,7 +57,11 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
 
     override fun isAvailable(): Boolean {
         if (!ready.isDone && Looper.myLooper() == Looper.getMainLooper()) return false
-        return ready.join() != null
+        return runCatching { ready.join() != null }.getOrElse {
+            failure = "Bcore initialization failed: ${BcoreDiagnostics.causeChain(it)}"
+            Log.e(TAG, failure, it)
+            false
+        }
     }
 
     override fun bridgeCapabilities() = EngineCapabilities(
@@ -163,7 +173,24 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
         owners.edit().remove("owner/$pkg").remove("package/$id").commit()
 
     private fun unavailable() =
-        EngineResult.Failed(InstallErrorCode.ENGINE_UNAVAILABLE, "Bcore service unavailable")
+        EngineResult.Failed(InstallErrorCode.ENGINE_UNAVAILABLE, failure)
+
+    private fun bootstrapWithBoundedRetry(): BlackBoxCore {
+        var last: Throwable? = null
+        repeat(2) { attempt ->
+            try {
+                return BcoreRuntime.require(app)
+            } catch (error: Throwable) {
+                last = error
+                if (attempt == 0 && BcoreRuntime.canRetry()) {
+                    Log.w(TAG, "Bcore bootstrap retry after: ${BcoreDiagnostics.causeChain(error)}", error)
+                } else {
+                    throw error
+                }
+            }
+        }
+        throw last ?: IllegalStateException("Bcore initialization failed")
+    }
 
     private companion object {
         const val USER = 0

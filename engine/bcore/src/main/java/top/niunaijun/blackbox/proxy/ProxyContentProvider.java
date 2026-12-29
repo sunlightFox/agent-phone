@@ -14,13 +14,21 @@ import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.app.BActivityThread;
 import top.niunaijun.blackbox.entity.AppConfig;
 import top.niunaijun.blackbox.utils.compat.BundleCompat;
+import top.niunaijun.blackbox.BcoreDiagnostics;
+import top.niunaijun.blackbox.utils.Slog;
 
 
 public class ProxyContentProvider extends ContentProvider {
     @Override
     public boolean onCreate() {
-        top.niunaijun.blackbox.BcoreRuntime.require(getContext());
-        return true;
+        try {
+            top.niunaijun.blackbox.BcoreRuntime.require(getContext());
+            return true;
+        } catch (Throwable error) {
+            Slog.e("ProxyContentProvider", "Bcore unavailable during onCreate: "
+                    + BcoreDiagnostics.causeChain(error), error);
+            return false;
+        }
     }
 
     @Nullable

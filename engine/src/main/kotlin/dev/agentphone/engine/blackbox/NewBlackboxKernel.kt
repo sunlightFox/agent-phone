@@ -13,6 +13,7 @@ import dev.agentphone.engine.api.InstalledRegistry
 import dev.agentphone.engine.api.OpenMode
 import dev.agentphone.engine.api.OpenResult
 import dev.agentphone.engine.api.PackageSource
+import top.niunaijun.blackbox.BcoreDiagnostics
 
 /** SingleAdapterEngine serializes operations for each appId. */
 class NewBlackboxKernel(
@@ -41,7 +42,12 @@ class NewBlackboxKernel(
             return EngineResult.Failed(InstallErrorCode.INVALID_PACKAGE, "Split APKs are unsupported")
         }
         val result = runCatching { bridge.install(installed) }
-            .getOrElse { return EngineResult.Failed(InstallErrorCode.ENGINE_UNAVAILABLE, "Bridge install failed") }
+            .getOrElse {
+                return EngineResult.Failed(
+                    InstallErrorCode.ENGINE_UNAVAILABLE,
+                    "Bridge install failed: ${BcoreDiagnostics.causeChain(it)}",
+                )
+            }
         if (result == EngineResult.Completed) {
             slots.find(installed.appId)?.let(slots::release)
             registry.register(installed)
@@ -73,7 +79,11 @@ class NewBlackboxKernel(
         val result = runCatching { bridge.launch(appId, mode, displayId) }
             .getOrElse {
                 if (previous == null) slots.release(slot)
-                return OpenResult.Failed(appId, InstallErrorCode.IO_FAILURE, "Bcore bridge launch failed")
+                return OpenResult.Failed(
+                    appId,
+                    InstallErrorCode.IO_FAILURE,
+                    "Bcore bridge launch failed: ${BcoreDiagnostics.causeChain(it)}",
+                )
             }
         if (result !is OpenResult.Accepted && previous == null) slots.release(slot)
         if (result is OpenResult.Accepted && (result.appId != appId || result.generation != current.generation ||
@@ -99,7 +109,12 @@ class NewBlackboxKernel(
             return EngineResult.Failed(InstallErrorCode.NOT_REGISTERED, "Guest is not registered")
         }
         val result = runCatching { if (revoke) bridge.revoke(appId) else bridge.stop(appId) }
-            .getOrElse { return EngineResult.Failed(InstallErrorCode.ENGINE_UNAVAILABLE, "Bridge stop failed") }
+            .getOrElse {
+                return EngineResult.Failed(
+                    InstallErrorCode.ENGINE_UNAVAILABLE,
+                    "Bridge stop failed: ${BcoreDiagnostics.causeChain(it)}",
+                )
+            }
         if (result == EngineResult.Completed) {
             slots.find(appId)?.let(slots::release)
             if (revoke) registry.revoke(appId)

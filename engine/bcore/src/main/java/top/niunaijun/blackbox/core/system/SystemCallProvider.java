@@ -13,6 +13,7 @@ import androidx.annotation.Nullable;
 
 import top.niunaijun.blackbox.utils.Slog;
 import top.niunaijun.blackbox.utils.compat.BundleCompat;
+import top.niunaijun.blackbox.BcoreDiagnostics;
 
 
 public class SystemCallProvider extends ContentProvider {
@@ -22,13 +23,14 @@ public class SystemCallProvider extends ContentProvider {
 
     @Override
     public boolean onCreate() {
-        top.niunaijun.blackbox.BcoreRuntime.require(getContext());
         try {
+            top.niunaijun.blackbox.BcoreRuntime.require(getContext());
             Slog.d(TAG, "SystemCallProvider onCreate called");
             ready = initSystem();
             return ready;
-        } catch (Exception e) {
-            Slog.e(TAG, "Error in SystemCallProvider onCreate", e);
+        } catch (Throwable e) {
+            Slog.e(TAG, "Error in SystemCallProvider onCreate: "
+                    + BcoreDiagnostics.causeChain(e), e);
             return false;
         }
     }
@@ -39,7 +41,7 @@ public class SystemCallProvider extends ContentProvider {
             BlackBoxSystem.getSystem().startup();
             Slog.d(TAG, "BlackBox system initialized successfully");
             return true;
-        } catch (Exception e) {
+        } catch (Throwable e) {
             Slog.e(TAG, "Failed to initialize BlackBox system", e);
             return false;
         }
@@ -66,7 +68,7 @@ public class SystemCallProvider extends ContentProvider {
                 return bundle;
             }
             return super.call(method, arg, extras);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             Slog.e(TAG, "Error in SystemCallProvider call method: " + method, e);
             
             Bundle errorBundle = new Bundle();

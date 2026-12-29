@@ -26,6 +26,11 @@ internal fun manualFallbackDecision(
     else -> ManualFallbackDecision.UNAVAILABLE
 }
 
+internal fun interface ManualOpenFallback {
+    /** Null means no host-side path is available. */
+    fun launch(record: CatalogRecord): LaunchResult?
+}
+
 internal class AndroidManualOpenFallback(private val context: Context) : ManualOpenFallback {
     @Suppress("DEPRECATION")
     override fun launch(record: CatalogRecord): LaunchResult? {

@@ -12,8 +12,8 @@ android {
         applicationId = "dev.agentphone"
         minSdk = 28
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.1.4"
     }
 
     packaging {
@@ -42,6 +42,7 @@ dependencies {
     implementation(project(":desktop"))
     implementation(project(":catalog"))
     implementation(project(":engine"))
+    implementation(project(":engine:bcore"))
     implementation(project(":contracts"))
     implementation(project(":dsh-runtime"))
     implementation(project(":mcp"))
