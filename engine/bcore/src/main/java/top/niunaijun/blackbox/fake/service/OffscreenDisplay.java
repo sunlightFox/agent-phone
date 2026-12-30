@@ -43,6 +43,10 @@ public final class OffscreenDisplay {
 
     private static volatile Map<String, Entry> cached = new LinkedHashMap<>();
     private static volatile String cachedText = null;
+    // final14 G2: versioned cache key (inode+mtime+size); stable generation
+    // skips file IO on every relayout. Atomic rename changes inode, so
+    // same-length same-tick epoch writes are still detected.
+    private static volatile String cachedVersion = null;
 
     // Last main-window redirect actually applied in this guest process;
     // host-side proof that the window went to the VD (decor display may
@@ -97,9 +101,18 @@ public final class OffscreenDisplay {
                 configFile = new File(ctx.getFilesDir(), FILE_NAME);
             }
         } catch (Throwable ignored) {}
-        // Read the tiny config on each window operation. File metadata alone
-        // can collide when consecutive epochs have same-length lines and an
-        // atomic rename lands within one timestamp tick.
+        String version = null;
+        try {
+            if (configFile != null && configFile.exists()) {
+                java.nio.file.attribute.BasicFileAttributes attrs = java.nio.file.Files.readAttributes(
+                        configFile.toPath(), java.nio.file.attribute.BasicFileAttributes.class);
+                version = String.valueOf(attrs.fileKey()) + "|" + attrs.lastModifiedTime().toMillis()
+                        + "|" + attrs.size();
+                if (version.equals(cachedVersion) && cachedText != null) return cached;
+            } else if (cachedVersion == null && cachedText != null && cachedText.isEmpty()) {
+                return cached;
+            }
+        } catch (Throwable ignored) { version = null; }
         StringBuilder text = new StringBuilder();
         try {
             if (configFile != null) {
@@ -114,6 +127,7 @@ public final class OffscreenDisplay {
             EngineDiag.log("offscreen", "stage=config_read_failed", t);
         }
         String t = text.toString();
+        cachedVersion = version;
         if (t.equals(cachedText)) return cached;
         cachedText = t;
         cached = parse(t);
@@ -200,6 +214,7 @@ public final class OffscreenDisplay {
     }
 
     private static synchronized void invalidateCache() {
+        cachedVersion = null;
         cachedText = null;
         cached = new LinkedHashMap<>();
     }

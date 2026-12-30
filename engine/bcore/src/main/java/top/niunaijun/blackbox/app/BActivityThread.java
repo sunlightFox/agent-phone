@@ -654,14 +654,14 @@ public class BActivityThread extends IBActivityThread.Stub {
             final ConditionVariable conditionVariable = new ConditionVariable();
             BlackBoxCore.get().getHandler().post(() -> {
                 
-                Object bindData = createBindApplicationData(packageName, processName);
+                // final14 C1: single GET_PROVIDERS query in handleBindApplication
                 handleBindApplication(packageName, processName);
                 conditionVariable.open();
             });
             conditionVariable.block();
         } else {
             
-            Object bindData = createBindApplicationData(packageName, processName);
+            // final14 C1: single GET_PROVIDERS query in handleBindApplication
             handleBindApplication(packageName, processName);
         }
     }
@@ -694,12 +694,16 @@ public class BActivityThread extends IBActivityThread.Stub {
     public synchronized void handleBindApplication(String packageName, String processName) {
         if (isInit())
             return;
+        final long perfBindStartMs = System.currentTimeMillis();
         PackageInfo packageInfo = BlackBoxCore.getBPackageManager().getPackageInfo(packageName, PackageManager.GET_PROVIDERS, BActivityThread.getUserId());
         ApplicationInfo applicationInfo = packageInfo.applicationInfo;
         if (packageInfo.providers == null) {
             packageInfo.providers = new ProviderInfo[]{};
         }
         mProviders.addAll(Arrays.asList(packageInfo.providers));
+        top.niunaijun.blackbox.EngineDiag.log("perf", "stage=perf_bind_query pkg=" + packageName
+                + " providers=" + packageInfo.providers.length
+                + " ms=" + (System.currentTimeMillis() - perfBindStartMs));
 
         Object boundApplication = BRActivityThread.get(BlackBoxCore.mainThread()).mBoundApplication();
 

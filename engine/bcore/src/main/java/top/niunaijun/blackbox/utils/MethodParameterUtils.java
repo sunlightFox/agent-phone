@@ -7,6 +7,26 @@ import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.app.BActivityThread;
 
 public class MethodParameterUtils {
+    // final14 P2: local identity判定 + short-TTL cache, eliminates per-String
+    // cross-process isInstalled Binder round-trips on hot proxy paths.
+    private static final java.util.concurrent.ConcurrentHashMap<String, long[]> sInstalledCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final long INSTALLED_TTL_MS = 30_000L;
+
+    static boolean isInstalledLocal(String value) {
+        if (value == null || value.isEmpty()) return false;
+        try {
+            String guest = BActivityThread.getAppPackageName();
+            if (value.equals(guest)) return true;
+        } catch (Throwable ignored) {}
+        long now = System.currentTimeMillis();
+        long[] hit = sInstalledCache.get(value);
+        if (hit != null && now - hit[1] < INSTALLED_TTL_MS) return hit[0] == 1L;
+        boolean installed = BlackBoxCore.get().isInstalled(value, BlackBoxCore.getUserId());
+        sInstalledCache.put(value, new long[]{installed ? 1L : 0L, now});
+        return installed;
+    }
+
 
     public static <T> T getFirstParam(Object[] args, Class<T> tClass) {
         if (args == null) {
@@ -26,7 +46,7 @@ public class MethodParameterUtils {
         for (int i = 0; i < args.length; i++) {
             if (args[i] instanceof String) {
                 String value = (String) args[i];
-                if (BlackBoxCore.get().isInstalled(value, BlackBoxCore.getUserId())) {
+                if (isInstalledLocal(value)) {
                     args[i] = BlackBoxCore.getHostPkg();
                     return value;
                 }
@@ -44,7 +64,7 @@ public class MethodParameterUtils {
                 continue;
             if (args[i] instanceof String) {
                 String value = (String) args[i];
-                if (BlackBoxCore.get().isInstalled(value, BlackBoxCore.getUserId())) {
+                if (isInstalledLocal(value)) {
                     args[i] = BlackBoxCore.getHostPkg();
                 }
             }
@@ -78,7 +98,7 @@ public class MethodParameterUtils {
         int index = ArrayUtils.indexOfLast(args, String.class);
         if (index != -1) {
             String pkg = (String) args[index];
-            if (BlackBoxCore.get().isInstalled(pkg, BlackBoxCore.getUserId())) {
+            if (isInstalledLocal(pkg)) {
                 args[index] = BlackBoxCore.getHostPkg();
             }
             return pkg;
@@ -90,7 +110,7 @@ public class MethodParameterUtils {
         int index = ArrayUtils.indexOf(args, String.class, sequence);
         if (index != -1) {
             String pkg = (String) args[index];
-            if (BlackBoxCore.get().isInstalled(pkg, BlackBoxCore.getUserId())) {
+            if (isInstalledLocal(pkg)) {
                 args[index] = BlackBoxCore.getHostPkg();
             }
             return pkg;

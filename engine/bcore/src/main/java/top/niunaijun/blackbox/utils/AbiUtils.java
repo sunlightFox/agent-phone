@@ -17,6 +17,10 @@ import android.os.Build;
 public class AbiUtils {
     private final Set<String> mLibs = new HashSet<>();
     private static final Map<File, AbiUtils> sAbiUtilsMap = new HashMap<>();
+    // final14 C2: static-fact cache keyed by path+length+mtime (install generation)
+    private static final java.util.concurrent.ConcurrentHashMap<String, String> sBestAbiCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final String NO_ABI = "";
 
     public static boolean isSupport(File apkFile) {
         AbiUtils abiUtils = sAbiUtilsMap.get(apkFile);
@@ -38,6 +42,15 @@ public class AbiUtils {
     /** Best ABI found in an APK, ordered by the current process ABI preference. */
     public static String bestAbi(File apkFile) {
         if (apkFile == null) return null;
+        String cacheKey = apkFile.getAbsolutePath() + "|" + apkFile.length() + "|" + apkFile.lastModified();
+        String cachedAbi = sBestAbiCache.get(cacheKey);
+        if (cachedAbi != null) return cachedAbi.isEmpty() ? null : cachedAbi;
+        String result = bestAbiUncached(apkFile);
+        sBestAbiCache.put(cacheKey, result == null ? NO_ABI : result);
+        return result;
+    }
+
+    private static String bestAbiUncached(File apkFile) {
         Set<String> found = new LinkedHashSet<>();
         ZipFile zipFile = null;
         try {
