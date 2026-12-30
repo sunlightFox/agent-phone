@@ -32,7 +32,12 @@ internal object BoundedHierarchySummary {
         while (pending.isNotEmpty() && total < MAX_NODES) {
             val current = pending.removeLast()
             total++
-            val chainVisible = current.parentVisible && isVisible(current.node)
+            // Root decor visibility is system-owned: moveTaskToBack marks
+            // the decor INVISIBLE even though the hierarchy stays alive and
+            // operable in-process on the leased display. Ignore the root's
+            // own flag; every descendant's own visibility still counts.
+            val chainVisible = current.parentVisible &&
+                (current.node === root || isVisible(current.node))
             if (chainVisible && isLaidOut(current.node)) visible++
             if (current.inContent) contentNodes++
 

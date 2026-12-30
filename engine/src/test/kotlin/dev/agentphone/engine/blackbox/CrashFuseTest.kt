@@ -58,6 +58,24 @@ class CrashFuseTest {
         assertTrue(f.isOpen(child)); assertFalse(f.isOpen(main))
         assertTrue(f.beforeStart(main, false).allowed)
     }
+    @Test fun manualProbeIsRateLimitedAgainstDaemonRestartLoop() {
+        val c = FakeClock(); val f = fuse(c)
+        val key = CrashFuse.Key("com.example.daemon", "com.example.daemon:daemon", 0)
+        repeat(3) { die(f, key, c) }
+        assertTrue(f.isOpen(key))
+        // First manual probe allowed, immediate repeats blocked.
+        assertTrue(f.beforeStart(key, true).allowed)
+        die(f, key, c)
+        repeat(20) {
+            c.now += 100
+            assertFalse(f.beforeStart(key, true).allowed)
+            die(f, key, c, 100)
+        }
+        // After cooldown interval a manual probe is allowed again.
+        c.now += 30_000
+        assertTrue(f.beforeStart(key, true).allowed)
+    }
+
     @Test fun providerInformationIsOnlyConsistentWhenForwardedValueMatches() {
         listOf("android.webkit", "vendor.webview", null).forEach { provider ->
             assertTrue(WebViewFactoryProxy.providerInfoConsistent(provider, provider))

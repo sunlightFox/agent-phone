@@ -400,6 +400,36 @@ class BinderWindowProbe(
         }
     }
 
+    private data class BackgroundVerify(
+        val info: GuestWindowInfo?, val onLeasedDisplay: Boolean, val intact: Boolean,
+    )
+
+    private fun verifyBackground(app: AppId, lease: SessionLease, stage: String): BackgroundVerify {
+        val after = poll(app, lease, force = true)
+        val onLeasedDisplay = isOnLeasedDisplay(after, expectedDisplay)
+        val tree = if (onLeasedDisplay) {
+            synchronized(lock) { channel }?.probeInspect(
+                InspectRequest(lease, windowId = after?.declaration?.windowId, maxNodes = 512),
+                CONTENT_TREE_CHECK_TIMEOUT_MS,
+            )
+        } else null
+        val viewIntact = ContentReadinessPolicy.isReady(after)
+        val snapshotIntact = ContentReadinessPolicy.isSnapshotUsable(tree?.value)
+        val intact = viewIntact && snapshotIntact
+        val treeSummary = tree?.value?.let { "snapshotNodes=${it.nodes.size} snapshotVisible=${it.nodes.count { node -> node.visible }}" }
+            ?: "snapshotNodes=0 snapshotVisible=0"
+        OffscreenDiag.log("offscreen", "stage=$stage app=$app" +
+            " ${ContentReadinessPolicy.describe(after)}" +
+            " applied=${after?.appliedDisplayId} decor=${after?.decorDisplayId}" +
+            " onLeasedDisplay=$onLeasedDisplay treeIntact=$intact" +
+            " viewIntact=$viewIntact snapshotIntact=$snapshotIntact $treeSummary")
+        return BackgroundVerify(after, onLeasedDisplay, intact)
+    }
+
+    private fun sleepQuiet(ms: Long) {
+        try { Thread.sleep(ms) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+    }
+
     /** Background the guest only after content readiness, then verify the tree and display route. */
     override fun backgroundGuest(lease: SessionLease): Boolean {
         val app = synchronized(lock) { expectedApp } ?: return false
@@ -419,45 +449,50 @@ class BinderWindowProbe(
             return false
         }
         val ok = runCatching { backgroundGuest(app) }.getOrDefault(false)
-        try { Thread.sleep(BACKGROUND_VERIFY_DELAY_MS) }
-        catch (_: InterruptedException) { Thread.currentThread().interrupt() }
-        val after = poll(app, lease, force = true)
-        val onLeasedDisplay = isOnLeasedDisplay(after, expectedDisplay)
-        val tree = if (onLeasedDisplay) {
-            val guestChannel = synchronized(lock) { channel }
-            guestChannel?.probeInspect(
-                InspectRequest(lease, windowId = after?.declaration?.windowId, maxNodes = 512),
-                CONTENT_TREE_CHECK_TIMEOUT_MS,
-            )
-        } else null
-        val viewIntact = ContentReadinessPolicy.isReady(after)
-        val snapshotIntact = ContentReadinessPolicy.isSnapshotUsable(tree?.value)
-        val intact = viewIntact && snapshotIntact
-        val treeSummary = tree?.value?.let { "snapshotNodes=${it.nodes.size} snapshotVisible=${it.nodes.count { node -> node.visible }}" }
-            ?: "snapshotNodes=0 snapshotVisible=0"
-        OffscreenDiag.log("offscreen", "stage=background_verify app=$app accepted=$ok" +
-            " ${ContentReadinessPolicy.describe(after)}" +
-            " applied=${after?.appliedDisplayId} decor=${after?.decorDisplayId}" +
-            " onLeasedDisplay=$onLeasedDisplay treeIntact=$intact" +
-            " viewIntact=$viewIntact snapshotIntact=$snapshotIntact $treeSummary")
-        if (!ok || !intact || !onLeasedDisplay) {
-            val code = if (!onLeasedDisplay) ErrorCode.DISPLAY_REJECTED else ErrorCode.NOT_READY
-            val message = if (!onLeasedDisplay) {
-                "Guest window left the leased display after backgrounding: ${ContentReadinessPolicy.describe(after)}"
-            } else if (!ok) {
-                "Guest task background action was rejected: ${ContentReadinessPolicy.describe(after)}"
-            } else {
-                "Guest content tree collapsed after backgrounding: ${ContentReadinessPolicy.describe(after)}"
-            }
-            failure = PortResult(code = code, message = message)
-            if (onLeasedDisplay && ok) OffscreenDiag.log("offscreen", "stage=background_tree_collapse app=$app" +
-                " recovery=none reason=avoid_foreground_screen_steal")
-            else if (!onLeasedDisplay) OffscreenDiag.log("offscreen", "stage=background_display_lost app=$app recovery=none")
-            else OffscreenDiag.log("offscreen", "stage=background_failed app=$app recovery=none" +
-                " reason=task_back_rejected")
+        sleepQuiet(BACKGROUND_VERIFY_DELAY_MS)
+        var verify = verifyBackground(app, lease, "background_verify")
+        if (ok && verify.onLeasedDisplay && verify.intact) {
+            failure = null
+            OffscreenDiag.log("offscreen", "stage=background_guest app=$app ok=true treeIntact=true")
+            return true
         }
-        OffscreenDiag.log("offscreen", "stage=background_guest app=$app ok=$ok treeIntact=$intact")
-        return ok && intact && onLeasedDisplay
+        // Recovery instead of failing the session (and killing the guest):
+        // some apps collapse their tree when the task goes to back. Reveal
+        // to foreground so the Activity resumes and content loads, verify,
+        // then re-migrate onto the leased display and keep it resumed there
+        // (no second moveTaskToBack). Bounded: two attempts.
+        for (attempt in 1..2) {
+            if (synchronized(lock) { expectedLease } != lease) return false
+            val revealed = runCatching { revealForeground(app) }.getOrDefault(false)
+            OffscreenDiag.log("offscreen", "stage=background_recovery app=$app attempt=$attempt" +
+                " action=reveal_foreground ok=$revealed")
+            sleepQuiet(BACKGROUND_RECOVERY_DELAY_MS)
+            verify = verifyBackground(app, lease, "background_recovery_verify")
+            if (!verify.intact) continue
+            val restored = runCatching { restoreOffscreen(app, lease, expectedDisplay) }.getOrDefault(false)
+            OffscreenDiag.log("offscreen", "stage=background_recovery app=$app attempt=$attempt" +
+                " action=restore_offscreen ok=$restored display=$expectedDisplay")
+            sleepQuiet(BACKGROUND_RECOVERY_DELAY_MS)
+            verify = verifyBackground(app, lease, "background_recovery_verify")
+            if (verify.onLeasedDisplay && verify.intact) {
+                failure = null
+                OffscreenDiag.log("offscreen", "stage=background_guest app=$app ok=true treeIntact=true" +
+                    " recovery=reveal_restore attempt=$attempt")
+                return true
+            }
+        }
+        val after = verify.info
+        val code = if (!verify.onLeasedDisplay) ErrorCode.DISPLAY_REJECTED else ErrorCode.NOT_READY
+        val message = if (!verify.onLeasedDisplay) {
+            "Guest window left the leased display after backgrounding and recovery: ${ContentReadinessPolicy.describe(after)}"
+        } else {
+            "Guest content tree collapsed after backgrounding and recovery: ${ContentReadinessPolicy.describe(after)}"
+        }
+        failure = PortResult(code = code, message = message)
+        OffscreenDiag.log("offscreen", "stage=background_tree_collapse app=$app" +
+            " recovery=exhausted reason=avoid_foreground_screen_steal")
+        OffscreenDiag.log("offscreen", "stage=background_guest app=$app ok=false treeIntact=${verify.intact}")
+        return false
     }
 
     private fun isOnLeasedDisplay(info: GuestWindowInfo?, display: Int): Boolean =
@@ -616,5 +651,6 @@ internal class StaleAppliedWindowGate(private val verifyMillis: Long) {
 }
 
 private const val BACKGROUND_VERIFY_DELAY_MS = 500L
+private const val BACKGROUND_RECOVERY_DELAY_MS = 700L
 private const val CONTENT_TREE_CHECK_INTERVAL_MS = 750L
 private const val CONTENT_TREE_CHECK_TIMEOUT_MS = 1_500L

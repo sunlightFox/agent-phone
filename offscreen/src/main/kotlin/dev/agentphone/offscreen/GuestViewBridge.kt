@@ -170,7 +170,10 @@ class GuestViewBridge(
             }
             val loc = IntArray(2); view.getLocationOnScreen(loc)
             val bounds = UiBounds(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
-            val chainVisible = parentChainVisible && view.visibility == View.VISIBLE
+            // Root decor: system sets it INVISIBLE on moveTaskToBack while
+            // the tree stays operable; ignore root's own flag only.
+            val chainVisible = parentChainVisible &&
+                (view === root || view.visibility == View.VISIBLE)
             val node = UiNode(handle, parent, role(view, info), view.javaClass.name, text, info?.contentDescription?.toString(), view.resourceNameSafe(), bounds, chainVisible && view.width > 0 && view.height > 0, view.isEnabled, info?.isEditable == true || view is android.widget.EditText, if (info?.isCheckable == true) info.isChecked else null, info?.isSelected == true, view.isFocused, actionSet, password)
             handles.register(handle, GuestTarget.ViewTarget(view).also { targets.add(it) }, request.lease, currentRevision); all += node
             if (view is ViewGroup) for (i in 0 until view.childCount) visit(view.getChildAt(i), handle, chainVisible)
@@ -344,10 +347,10 @@ class GuestViewBridge(
         return if (current != initialRevision) ActionResult.Verified("Tree revision changed after semantic action", current)
         else ActionResult.DispatchedUnverified("No semantic tree change observed before deadline")
     }
-    /** Own-visibility chain decor->view; ignores window visibility (backgrounded state). */
+    /** Own-visibility chain below decor; root decor flag is system-owned when backgrounded. */
     private fun chainVisible(view: View): Boolean {
         var current: View? = view
-        while (current != null) {
+        while (current != null && current.parent != null) {
             if (current.visibility != View.VISIBLE) return false
             current = current.parent as? View
         }

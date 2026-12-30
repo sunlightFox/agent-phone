@@ -246,6 +246,14 @@ object GuestProcessAgent {
         // Check once after lifecycle callbacks settle. Some apps remove
         // content on pause/stop, leaving an attached framework-only decor.
         Handler(Looper.getMainLooper()).postDelayed({
+            // Keep-alive: system marks decor INVISIBLE when task goes to
+            // back; re-assert so hierarchy stays laid out/operable on VD.
+            activity.window?.decorView?.let { decor ->
+                if (decor.visibility != View.VISIBLE) {
+                    decor.visibility = View.VISIBLE
+                    decor.requestLayout()
+                }
+            }
             val after = windowInfo()
             val decor = activity.window?.decorView
             val intact = ContentReadinessPolicy.isReady(after)
@@ -261,7 +269,7 @@ object GuestProcessAgent {
                 " finishing=${activity.isFinishing} destroyed=${activity.isDestroyed}" +
                 " treeIntact=$intact")
             if (!intact) OffscreenDiag.log("offscreen", "stage=background_tree_collapse pkg=$pkg" +
-                " recovery=none reason=avoid_foreground_screen_steal")
+                " recovery=host_reveal_restore reason=avoid_foreground_screen_steal")
         }, 450)
         return ok
     }

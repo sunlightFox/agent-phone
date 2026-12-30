@@ -57,6 +57,8 @@ public final class CrashFuse {
         long cooldownUntil;
         long cooldownMs;
         boolean probeInFlight;
+        long lastManualProbeAt;
+        boolean hasManualProbe;
     }
 
     private final Clock clock;
@@ -93,8 +95,13 @@ public final class CrashFuse {
                 return new Gate(false, false, state.shortDeaths.size(), 0, "probe_in_flight");
             return new Gate(true, false, state.shortDeaths.size(), 0, "closed");
         }
-        if (manual && !state.probeInFlight) {
+        // Manual probe is rate-limited: daemon/service auto-restarts arrive
+        // through the same AMS path as manual starts, so an unlimited manual
+        // probe bypasses the cooldown forever (failures in the hundreds).
+        if (manual && !state.probeInFlight && (!state.hasManualProbe || now - state.lastManualProbeAt >= cooldownMs)) {
             state.probeInFlight = true;
+            state.lastManualProbeAt = now;
+            state.hasManualProbe = true;
             return new Gate(true, true, state.shortDeaths.size(), state.cooldownUntil - now,
                     "manual_probe");
         }
