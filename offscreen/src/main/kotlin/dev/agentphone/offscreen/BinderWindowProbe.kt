@@ -122,6 +122,7 @@ class BinderWindowProbe(
         var readyWindowId: String? = null
         var lastContentTreeCheckMs = 0L
         var contentTracker = ContentReadinessTracker()
+        val splashGate = SplashLoadingGate()
         while (System.nanoTime() < deadline && blocked != lease) {
             if (synchronized(lock) { expectedLease != lease || expectedApp != appId }) return null
             val crash = crashSinceLaunch(appId)
@@ -197,7 +198,12 @@ class BinderWindowProbe(
                     lastContentTreeCheckMs = 0L
                 }
                 val contentReady = contentTracker.observe(ContentReadinessPolicy.isReady(info))
-                if (!contentReady) {
+                val splashAccepted = !contentReady && splashGate.observe(
+                    info.declaration.windowId,
+                    ContentReadinessPolicy.isWindowStable(info),
+                    System.currentTimeMillis(),
+                )
+                if (!contentReady && !splashAccepted) {
                     if (!loggedContentWait) {
                         loggedContentWait = true
                         OffscreenDiag.log("offscreen", "stage=window_content_wait app=$appId" +
@@ -212,7 +218,11 @@ class BinderWindowProbe(
                     val tree = if (declared?.isSuccess == true) {
                         current?.probeInspect(InspectRequest(lease, windowId = info.declaration.windowId, maxNodes = 512), CONTENT_TREE_CHECK_TIMEOUT_MS)
                     } else null
-                    val usableTree = ContentReadinessPolicy.isSnapshotUsable(tree?.value)
+                    val usableTree = if (splashAccepted) {
+                        ContentReadinessPolicy.isSnapshotPresent(tree?.value)
+                    } else {
+                        ContentReadinessPolicy.isSnapshotUsable(tree?.value)
+                    }
                     val treeSummary = tree?.value?.let { "nodes=${it.nodes.size} visible=${it.nodes.count { node -> node.visible }}" }
                         ?: "nodes=0 visible=0"
                     if (usableTree && declared?.isSuccess == true &&
@@ -220,6 +230,9 @@ class BinderWindowProbe(
                         OffscreenDiag.log("offscreen", "stage=window_content_ready app=$appId" +
                             " stableSamples=${ContentReadinessPolicy.REQUIRED_CONSECUTIVE_SAMPLES}" +
                             " ${ContentReadinessPolicy.describe(info)} $treeSummary")
+                        if (splashAccepted) OffscreenDiag.log("offscreen",
+                            "stage=window_loading_ready app=$appId graceMs=${ContentReadinessPolicy.SPLASH_GRACE_MS}" +
+                                " ${ContentReadinessPolicy.describe(info)} $treeSummary")
                         OffscreenDiag.log("offscreen", "stage=window_ready app=$appId" +
                             " window=${info.declaration.windowId} display=$expectedDisplay" +
                             " applied=${info.appliedDisplayId} decor=${info.decorDisplayId}" +
@@ -404,7 +417,9 @@ class BinderWindowProbe(
         val info: GuestWindowInfo?, val onLeasedDisplay: Boolean, val intact: Boolean,
     )
 
-    private fun verifyBackground(app: AppId, lease: SessionLease, stage: String): BackgroundVerify {
+    private fun verifyBackground(
+        app: AppId, lease: SessionLease, stage: String, expectContent: Boolean = true,
+    ): BackgroundVerify {
         val after = poll(app, lease, force = true)
         val onLeasedDisplay = isOnLeasedDisplay(after, expectedDisplay)
         val tree = if (onLeasedDisplay) {
@@ -413,8 +428,14 @@ class BinderWindowProbe(
                 CONTENT_TREE_CHECK_TIMEOUT_MS,
             )
         } else null
-        val viewIntact = ContentReadinessPolicy.isReady(after)
-        val snapshotIntact = ContentReadinessPolicy.isSnapshotUsable(tree?.value)
+        // A splash/loading session (content not yet populated when it was
+        // established) only has to keep a stable window and a present tree
+        // after backgrounding; a content-ready session must keep its
+        // populated tree, which is the collapse this check exists for.
+        val viewIntact = if (expectContent) ContentReadinessPolicy.isReady(after)
+            else ContentReadinessPolicy.isWindowStable(after)
+        val snapshotIntact = if (expectContent) ContentReadinessPolicy.isSnapshotUsable(tree?.value)
+            else ContentReadinessPolicy.isSnapshotPresent(tree?.value)
         val intact = viewIntact && snapshotIntact
         val treeSummary = tree?.value?.let { "snapshotNodes=${it.nodes.size} snapshotVisible=${it.nodes.count { node -> node.visible }}" }
             ?: "snapshotNodes=0 snapshotVisible=0"
@@ -438,7 +459,9 @@ class BinderWindowProbe(
         OffscreenDiag.log("offscreen", "stage=background_probe_before app=$app" +
             " ${ContentReadinessPolicy.describe(before)}" +
             " applied=${before?.appliedDisplayId} decor=${before?.decorDisplayId} expected=$expectedDisplay")
-        if (!isOnLeasedDisplay(before, expectedDisplay) || !ContentReadinessPolicy.isReady(before)) {
+        val expectContent = ContentReadinessPolicy.isReady(before)
+        if (!isOnLeasedDisplay(before, expectedDisplay) ||
+            !ContentReadinessPolicy.isWindowStable(before)) {
             val onLeasedDisplay = isOnLeasedDisplay(before, expectedDisplay)
             val code = if (onLeasedDisplay) ErrorCode.NOT_READY else ErrorCode.DISPLAY_REJECTED
             val message = "Guest window failed pre-background checks: onLeasedDisplay=$onLeasedDisplay " +
@@ -450,7 +473,7 @@ class BinderWindowProbe(
         }
         val ok = runCatching { backgroundGuest(app) }.getOrDefault(false)
         sleepQuiet(BACKGROUND_VERIFY_DELAY_MS)
-        var verify = verifyBackground(app, lease, "background_verify")
+        var verify = verifyBackground(app, lease, "background_verify", expectContent)
         if (ok && verify.onLeasedDisplay && verify.intact) {
             failure = null
             OffscreenDiag.log("offscreen", "stage=background_guest app=$app ok=true treeIntact=true")
@@ -467,13 +490,13 @@ class BinderWindowProbe(
             OffscreenDiag.log("offscreen", "stage=background_recovery app=$app attempt=$attempt" +
                 " action=reveal_foreground ok=$revealed")
             sleepQuiet(BACKGROUND_RECOVERY_DELAY_MS)
-            verify = verifyBackground(app, lease, "background_recovery_verify")
+            verify = verifyBackground(app, lease, "background_recovery_verify", expectContent)
             if (!verify.intact) continue
             val restored = runCatching { restoreOffscreen(app, lease, expectedDisplay) }.getOrDefault(false)
             OffscreenDiag.log("offscreen", "stage=background_recovery app=$app attempt=$attempt" +
                 " action=restore_offscreen ok=$restored display=$expectedDisplay")
             sleepQuiet(BACKGROUND_RECOVERY_DELAY_MS)
-            verify = verifyBackground(app, lease, "background_recovery_verify")
+            verify = verifyBackground(app, lease, "background_recovery_verify", expectContent)
             if (verify.onLeasedDisplay && verify.intact) {
                 failure = null
                 OffscreenDiag.log("offscreen", "stage=background_guest app=$app ok=true treeIntact=true" +

@@ -60,6 +60,29 @@ class ContentReadinessPolicyTest {
         assertFalse(tracker.observe(false))
     }
 
+    @Test fun splashWindowIsStableButNotContentReady() {
+        val splash = info(treeNodes = 4, visibleNodes = 2, contentPresent = false, contentNodes = 0)
+        assertFalse(ContentReadinessPolicy.isReady(splash))
+        assertTrue(ContentReadinessPolicy.isWindowStable(splash))
+        assertFalse(ContentReadinessPolicy.isWindowStable(info(attached = false)))
+        assertFalse(ContentReadinessPolicy.isWindowStable(info(treeNodes = 0)))
+        assertFalse(ContentReadinessPolicy.isWindowStable(null))
+    }
+
+    @Test fun splashGateAcceptsOnlySameStableWindowAfterGrace() {
+        val gate = SplashLoadingGate(graceMillis = 6_000)
+        assertFalse(gate.observe("w1", true, 0))
+        assertFalse(gate.observe("w1", true, 5_999))
+        assertTrue(gate.observe("w1", true, 6_000))
+        // Window switch restarts the clock.
+        assertFalse(gate.observe("w2", true, 6_100))
+        assertFalse(gate.observe("w2", true, 12_099))
+        assertTrue(gate.observe("w2", true, 12_100))
+        // Unstable sample resets.
+        assertFalse(gate.observe("w2", false, 12_200))
+        assertFalse(gate.observe("w2", true, 12_300))
+    }
+
     @Test fun snapshotGateRequiresAVisibleUsableTree() {
         fun snapshot(visibleCount: Int): TreeSnapshot {
             val lease = SessionLease(SessionId("tree"), 1)

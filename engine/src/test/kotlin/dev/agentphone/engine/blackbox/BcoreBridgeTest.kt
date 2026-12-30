@@ -61,6 +61,20 @@ class BcoreBridgeTest {
         assertFalse(installFingerprint(base) == installFingerprint(newSplit))
     }
 
+    @Test fun residualBindingIsClaimedInsteadOfRejectingReinstall() {
+        val owner = "9:guest.appdata-1"
+        assertEquals(BindingDecision.PROCEED, bindingDecision(owner, owner, true))
+        assertEquals(BindingDecision.PROCEED, bindingDecision(owner, owner, false))
+        // Previous data space (catalog registration lost) -> claim.
+        assertEquals(BindingDecision.CLAIM, bindingDecision("9:guest.appdata-0", owner, true))
+        // Bcore package with no owner record -> claim, not "unclaimed".
+        assertEquals(BindingDecision.CLAIM, bindingDecision(null, owner, true))
+        assertEquals(BindingDecision.CLAIM, bindingDecision(null, owner, false))
+        assertEquals("guest.app", parseOwnerAppId(owner))
+        assertEquals(null, parseOwnerAppId("garbage"))
+        assertEquals(null, parseOwnerAppId("99:short"))
+    }
+
     @Test fun bcoreReservationsCanHoldThreeGuests() {
         val plan = ProxySlotPlan(50, ":p")
         repeat(3) { assertNotNull(plan.allocate(AppId("probe-$it"), 1)) }

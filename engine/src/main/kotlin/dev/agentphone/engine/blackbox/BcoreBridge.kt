@@ -85,8 +85,9 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
         val pkg = installed.identity.packageName
         val id = installed.appId.value
         val owner = "${id.length}:$id${installed.dataSpaceId}"
-        val existing = owners.getString("owner/$pkg", null)
-        if ((existing != null && existing != owner) || owners.getString("package/$id", pkg) != pkg) {
+        var existing = owners.getString("owner/$pkg", null)
+        val packageForId = owners.getString("package/$id", null)
+        if (packageForId != null && packageForId != pkg) {
             return EngineResult.Failed(InstallErrorCode.INVALID_PACKAGE, "Bcore package or instance already bound")
         }
         val source = installed.source
@@ -105,8 +106,25 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
             }
         }
         val service = BlackBoxCore.getBPackageManager().service ?: return unavailable()
-        if (existing == null && service.isInstalled(pkg, USER)) {
-            return EngineResult.Failed(InstallErrorCode.INVALID_PACKAGE, "Unclaimed Bcore package")
+        // Residual-binding self-heal: the catalog registration can be lost
+        // (data cleared, older build) while Bcore still holds the package
+        // and/or the owner record points at a previous data space. That
+        // used to reject every reinstall as "already bound" forever.
+        // Claim the binding for this install instead: identity is still
+        // verified below (version/fingerprint/host paths) before reuse,
+        // and a mismatched package goes through a real reinstall.
+        val bcoreInstalled = service.isInstalled(pkg, USER)
+        when (bindingDecision(existing, owner, bcoreInstalled)) {
+            BindingDecision.CLAIM -> {
+                EngineDiag.log("bridge", "install stage=claim_residual pkg=$pkg" +
+                    " previousOwner=${existing?.let { parseOwnerAppId(it) }} bcoreInstalled=$bcoreInstalled")
+                if (!owners.edit().putString("owner/$pkg", owner)
+                        .putString("package/$id", pkg).commit()) {
+                    return EngineResult.Failed(InstallErrorCode.IO_FAILURE, "Could not persist Bcore owner")
+                }
+                existing = owner
+            }
+            BindingDecision.PROCEED -> Unit
         }
         // Re-registering an unchanged package must not reinstall it: Bcore
         // install kills the running guest (install_replace), so every repeat
@@ -380,3 +398,25 @@ internal fun installFingerprint(installed: InstalledPackage): String = buildStri
             .append(':').append(artifact.sha256 ?: "-")
     }
 }
+
+internal enum class BindingDecision { PROCEED, CLAIM }
+
+/** Owner records are "<appId length>:<appId><dataSpaceId>". */
+internal fun parseOwnerAppId(owner: String): String? {
+    val sep = owner.indexOf(':')
+    if (sep <= 0) return null
+    val length = owner.substring(0, sep).toIntOrNull() ?: return null
+    if (length <= 0 || sep + 1 + length > owner.length) return null
+    return owner.substring(sep + 1, sep + 1 + length)
+}
+
+/**
+ * A binding is claimed (adopted by the current install) whenever the
+ * recorded owner is not exactly this install: a previous data space, a
+ * lost catalog registration, or a Bcore package with no owner record at
+ * all. Only an exact owner match proceeds untouched. Claiming never
+ * skips identity verification; it only stops a stale record from
+ * rejecting reinstalls forever.
+ */
+internal fun bindingDecision(existingOwner: String?, owner: String, bcoreInstalled: Boolean): BindingDecision =
+    if (existingOwner == owner) BindingDecision.PROCEED else BindingDecision.CLAIM

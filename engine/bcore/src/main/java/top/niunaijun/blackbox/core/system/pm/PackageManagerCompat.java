@@ -198,24 +198,103 @@ public class PackageManagerCompat {
         } catch (PackageManager.NameNotFoundException ignored) {
         }
         if ((flags & PackageManager.GET_SIGNATURES) != 0) {
-            if (base == null) {
-                pi.signatures = p.mSignatures;
+            if (base == null || base.signatures == null) {
+                pi.signatures = p.mSignatures != null ? p.mSignatures
+                        : new android.content.pm.Signature[0];
             } else {
                 pi.signatures = base.signatures;
             }
         }
         if (BuildCompat.isPie()) {
             if ((flags & PackageManager.GET_SIGNING_CERTIFICATES) != 0) {
-                if (base == null) {
-                    PackageParser.SigningDetails signingDetails = PackageParser.SigningDetails.UNKNOWN;
-                    BRPackageParserSigningDetails.get(signingDetails)._set_signatures(p.mSigningDetails.signatures);
-                    pi.signingInfo = BRSigningInfo.get()._new(signingDetails);
-                } else {
+                if (base != null && base.signingInfo != null) {
                     pi.signingInfo = base.signingInfo;
+                } else {
+                    // Guest-only package (not installed on the host, e.g. an
+                    // imported/preinstalled APK): build a real SigningDetails
+                    // from the guest's own certificates. The previous code
+                    // took SigningDetails.UNKNOWN (which is null) and set a
+                    // field on it, throwing inside generatePackageInfo; the
+                    // caller swallowed it and returned no PackageInfo at all,
+                    // which signature-checking guests (Chromium/trichrome)
+                    // surface as a SecurityException native abort.
+                    pi.signingInfo = buildSigningInfo(p);
                 }
             }
         }
         return pi;
+    }
+
+    /**
+     * Constructs android.content.pm.SigningInfo carrying the guest
+     * package's own signing certificates, for packages the host
+     * PackageManager does not know. SigningDetails constructors vary by
+     * Android version, so try the known shapes and fall back to field
+     * injection; never return a SigningInfo wrapping null details.
+     */
+    private static android.content.pm.SigningInfo buildSigningInfo(BPackage p) {
+        android.content.pm.Signature[] signatures = p.mSigningDetails != null
+                && p.mSigningDetails.signatures != null
+                ? p.mSigningDetails.signatures
+                : (p.mSignatures != null ? p.mSignatures
+                        : new android.content.pm.Signature[0]);
+        try {
+            Class<?> detailsClass = Class.forName(
+                    "android.content.pm.PackageParser$SigningDetails");
+            Object details = null;
+            // (Signature[], int signatureSchemeVersion) - Android 9+
+            try {
+                java.lang.reflect.Constructor<?> ctor = detailsClass
+                        .getDeclaredConstructor(
+                                android.content.pm.Signature[].class, int.class);
+                ctor.setAccessible(true);
+                details = ctor.newInstance(signatures, 2);
+            } catch (Throwable ignored) {
+            }
+            if (details == null) {
+                // (Signature[], Signature[] past, int, ArraySet) variants:
+                // allocate without a constructor and inject the fields.
+                Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+                java.lang.reflect.Field unsafeField =
+                        unsafeClass.getDeclaredField("theUnsafe");
+                unsafeField.setAccessible(true);
+                Object unsafe = unsafeField.get(null);
+                details = unsafeClass.getMethod("allocateInstance", Class.class)
+                        .invoke(unsafe, detailsClass);
+                setField(detailsClass, details, "signatures", signatures);
+                setField(detailsClass, details, "pastSigningCertificates",
+                        signatures);
+                setField(detailsClass, details, "signatureSchemeVersion", 2);
+            } else {
+                // hasPastSigningCertificates() must not see a null history.
+                try {
+                    java.lang.reflect.Field past = detailsClass
+                            .getDeclaredField("pastSigningCertificates");
+                    past.setAccessible(true);
+                    if (past.get(details) == null) {
+                        past.set(details, signatures);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            return BRSigningInfo.get()._new(
+                    (PackageParser.SigningDetails) details);
+        } catch (Throwable failure) {
+            top.niunaijun.blackbox.EngineDiag.log("compat",
+                    "stage=signing_info_build_failed pkg=" + p.packageName
+                            + " cause=" + failure);
+            return null;
+        }
+    }
+
+    private static void setField(Class<?> type, Object target, String name,
+            Object value) {
+        try {
+            java.lang.reflect.Field field = type.getDeclaredField(name);
+            field.setAccessible(true);
+            field.set(target, value);
+        } catch (Throwable ignored) {
+        }
     }
 
     public static ActivityInfo generateActivityInfo(BPackage.Activity a, int flags, BPackageUserState state, int userId) {
