@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Set;
 
 import top.niunaijun.blackbox.BlackBoxCore;
+import top.niunaijun.blackbox.ColdStartProbe;
 import top.niunaijun.blackbox.EngineDiag;
 import top.niunaijun.blackbox.core.IBActivityThread;
 import top.niunaijun.blackbox.core.env.BEnvironment;
@@ -68,6 +69,7 @@ public class BProcessManagerService implements ISystemService {
 
     public ProcessRecord startProcessLocked(String packageName, String processName, int userId,
             int bpid, int callingPid, java.util.function.Consumer<ProcessRecord> onCreated) {
+        long probeStart = ColdStartProbe.now();
         CrashFuse.Key fuseKey = new CrashFuse.Key(packageName, processName, userId);
         // restartAppProcess is an explicit automatic callback. Direct AMS
         // starts have no origin bit, so they receive the manual one-shot probe
@@ -94,6 +96,9 @@ public class BProcessManagerService implements ISystemService {
                 // Reuse the running guest whenever it is actually alive: a repeat
                 // tap / repeat launch must never fork a replacement process.
                 if (initialized && binderAlive && (bpid == -1 || existing.bpid == bpid)) {
+                    ColdStartProbe.span(packageName, "process_reuse", probeStart,
+                            "process=" + processName + " pid=" + existing.pid
+                                    + " bpid=" + existing.bpid);
                     EngineDiag.log("process", "stage=reuse pkg=" + packageName
                             + " process=" + processName + " pid=" + existing.pid
                             + " bpid=" + existing.bpid + " uptimeMs="
@@ -164,8 +169,14 @@ public class BProcessManagerService implements ISystemService {
 
             mProcessMap.put(buid, bProcess);
             boolean attached = false;
+            long pullupStart = ColdStartProbe.now();
             try {
                 attached = initAppProcessL(app);
+                ColdStartProbe.span(packageName, "process_pullup", pullupStart,
+                        "process=" + processName + " pid=" + app.pid + " bpid=" + bpid
+                                + " attached=" + attached + " orphan=" + orphanReattach);
+                ColdStartProbe.span(packageName, "process_start", probeStart,
+                        "process=" + processName + " pid=" + app.pid + " bpid=" + bpid);
                 if (!attached) return null;
                 if (orphanReattach) {
                     EngineDiag.log("process", "stage=orphan_reattached pkg=" + packageName

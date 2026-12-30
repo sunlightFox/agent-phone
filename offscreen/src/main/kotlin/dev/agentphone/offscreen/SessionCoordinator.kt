@@ -1,5 +1,6 @@
 package dev.agentphone.offscreen
 
+import android.os.SystemClock
 import dev.agentphone.bridge.*
 import dev.agentphone.contracts.AppId
 import java.util.concurrent.atomic.AtomicLong
@@ -375,6 +376,9 @@ class AndroidOffscreenSessionManager(
             val framesBefore = backend?.statistics()?.consumed ?: 0
             OffscreenDiag.log("offscreen", "stage=launch app=${request.appId} display=$target epoch=${lease.epoch} framesBefore=$framesBefore")
             val launchTime = System.nanoTime()
+            // AK-1 S0 segment stamps (elapsedRealtime, comparable with
+            // bridge/guest coldstart.log segments for the same launch).
+            val probeLaunchT = SystemClock.elapsedRealtime()
             val launch = launcher.launch(request.appId, lease, target)
             if (!launch.isSuccess) return failed(launch.code ?: ErrorCode.NOT_READY, launch.message)
             // Crash watch starts at launch: deaths of a previous
@@ -383,6 +387,7 @@ class AndroidOffscreenSessionManager(
             val budget = remaining()
             if (budget <= 0) return failed(ErrorCode.TIMEOUT, "Guest launch timed out")
             val observed = windowProbe.awaitTargetWindow(request.appId, lease, target, budget)
+            val probeWindowT = SystemClock.elapsedRealtime()
             if (machine.matches(lease, SessionState.STARTING) && windowProbe.userTouched(lease)) {
                 pauseForTakeover(lease, "guest_touch")
             }
@@ -422,7 +427,11 @@ class AndroidOffscreenSessionManager(
                     TimeUnit.NANOSECONDS.toMillis(frameDeadline - System.nanoTime()), initialMs = 50, maxMs = 250))
                 frames = backend?.statistics()?.consumed ?: frames
             }
+            val probeFirstFrameT = SystemClock.elapsedRealtime()
             OffscreenDiag.log("offscreen", "stage=frame_check app=${request.appId}" +
+                " t=$probeFirstFrameT launchToWindowMs=${probeWindowT - probeLaunchT}" +
+                " launchToFirstFrameMs=" +
+                (if (frames > framesBefore) "${probeFirstFrameT - probeLaunchT}" else "none") +
                 " framesBefore=$framesBefore framesNow=$frames" +
                 if (frames > framesBefore) " ok=true" else " ok=false (window proof only)")
             // Background only after the probe's content-ready gate, then
@@ -432,6 +441,9 @@ class AndroidOffscreenSessionManager(
             val backgrounded = if (shouldBackground)
                 runCatching { windowProbe.backgroundGuest(lease) }.getOrDefault(false)
             else false
+            // Content-ready gate passed inside backgroundGuest; this is
+            // the earliest host-side content-ready stamp.
+            val probeContentReadyT = SystemClock.elapsedRealtime()
             if (machine.matches(lease, SessionState.STARTING) && windowProbe.userTouched(lease)) {
                 pauseForTakeover(lease, "guest_touch")
             }
@@ -467,7 +479,9 @@ class AndroidOffscreenSessionManager(
             }
             startTakeoverMonitor(lease)
             OffscreenDiag.log("offscreen", "stage=session_ready app=${request.appId}" +
-                " display=$target window=${observed.windowId} backgrounded=$backgrounded" +
+                " t=${SystemClock.elapsedRealtime()} display=$target window=${observed.windowId} backgrounded=$backgrounded" +
+                " launchToWindowMs=${probeWindowT - probeLaunchT}" +
+                " launchToContentReadyMs=${probeContentReadyT - probeLaunchT}" +
                 " launchToReadyMs=${last.launchToWindowReadyMillis} leaseTtlMs=600000 graceMs=60000")
             return PortResult(machine.current ?: current)
         } catch (e: Exception) {

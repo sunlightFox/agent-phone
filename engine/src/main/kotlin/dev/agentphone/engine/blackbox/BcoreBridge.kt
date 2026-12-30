@@ -16,6 +16,7 @@ import dev.agentphone.engine.api.OpenResult
 import dev.agentphone.engine.api.PackageSource
 import top.niunaijun.blackbox.BcoreRuntime
 import top.niunaijun.blackbox.BcoreDiagnostics
+import top.niunaijun.blackbox.ColdStartProbe
 import top.niunaijun.blackbox.EngineDiag
 import top.niunaijun.blackbox.BlackBoxCore
 import top.niunaijun.blackbox.proxy.ProxyManifest
@@ -191,13 +192,22 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
         }
         val pkg = installed.identity.packageName
         val displayId = displayLease?.displayId
+        // AK-1 S0: bridge entry is the earliest launch segment we own;
+        // desktop click -> here is outside the engine. All stamps are
+        // elapsedRealtime, comparable with guest-process segments.
+        val probeLaunchStart = ColdStartProbe.now()
+        ColdStartProbe.mark(pkg, "bridge_launch_entry", "mode=$mode display=$displayId")
         val core = ready.join()
             ?: return OpenResult.Failed(appId, InstallErrorCode.ENGINE_UNAVAILABLE, failure)
+        ColdStartProbe.span(pkg, "bridge_ready_join", probeLaunchStart, "mode=$mode")
         // Offscreen route (old container): write the redirect config
         // BEFORE launch, launch on the default display, and let the
         // guest-process window proxy move the window to the VD. Never
         // launchDisplayId (SecurityException on real devices).
+        val probeEvidenceStart = ColdStartProbe.now()
         val evidenceBefore = guestActivity(appId)
+        ColdStartProbe.span(pkg, "bridge_evidence_query", probeEvidenceStart,
+                "hadGuest=${evidenceBefore != null}")
         val appliedBefore = evidenceBefore?.getInt("appliedDisplayId", -1) ?: -1
         val hadConfig = OffscreenDisplay.entryFor(pkg) != null
         if (mode == OpenMode.AGENT_OFFSCREEN) {
@@ -212,8 +222,13 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
             // the recreated window lands back on the physical screen.
             OffscreenDisplay.clearConfig(app, pkg)
         }
+        ColdStartProbe.span(pkg, "bridge_pre_launch", probeLaunchStart, "mode=$mode")
         val start = SystemClock.elapsedRealtime()
         val stage = core.launchApkStage(pkg, USER, displayId)
+        ColdStartProbe.span(pkg, "bridge_launch_stage", start,
+                "mode=$mode display=$displayId stage=$stage")
+        ColdStartProbe.span(pkg, "bridge_total", probeLaunchStart,
+                "mode=$mode display=$displayId stage=$stage")
         Log.i(TAG, "launchMs=${SystemClock.elapsedRealtime() - start} mode=$mode display=$displayId stage=$stage")
         EngineDiag.log("bridge", "launch pkg=$pkg mode=$mode display=$displayId stage=$stage")
         if (!stage.startsWith("ok")) {

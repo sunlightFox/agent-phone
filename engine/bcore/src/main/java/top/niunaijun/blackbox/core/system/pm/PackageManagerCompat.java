@@ -14,9 +14,14 @@ import android.content.pm.PackageParser;
 import android.content.pm.PermissionInfo;
 import android.content.pm.ProviderInfo;
 import android.content.pm.ServiceInfo;
+import android.content.pm.Signature;
 import android.content.res.AssetManager;
 import android.content.res.Resources;
 import android.os.Build;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
 
 import black.android.content.pm.BRApplicationInfoL;
 import black.android.content.pm.BRApplicationInfoN;
@@ -24,6 +29,7 @@ import black.android.content.pm.BRPackageParserSigningDetails;
 import black.android.content.pm.BRSigningInfo;
 import black.android.content.res.BRAssetManager;
 import top.niunaijun.blackbox.BlackBoxCore;
+import top.niunaijun.blackbox.ColdStartProbe;
 import top.niunaijun.blackbox.core.env.AppSystemEnv;
 import top.niunaijun.blackbox.core.env.BEnvironment;
 import top.niunaijun.blackbox.entity.pm.InstallOption;
@@ -52,6 +58,28 @@ public class PackageManagerCompat {
     }
 
     public static PackageInfo generatePackageInfo(BPackage p, int flags, long firstInstallTime, long lastUpdateTime, BPackageUserState state, int userId) {
+        long probeStart = ColdStartProbe.now();
+        PackageFacts facts = null;
+        String factsMode = "off";
+        if (PackageFactsStore.isEnabled()
+                && checkUseInstalledOrHidden(flags, state, p.applicationInfo)) {
+            facts = PackageFactsStore.getOrBuild(p, generation -> buildFacts(p, generation));
+            factsMode = facts != null ? "on" : "fallback";
+        }
+        PackageInfo result = generatePackageInfoInternal(p, flags, firstInstallTime,
+                lastUpdateTime, state, userId, facts);
+        long ms = ColdStartProbe.now() - probeStart;
+        if ((flags & PackageManager.GET_PROVIDERS) != 0 || ms >= 2) {
+            ColdStartProbe.span(p.packageName, "pm_generate", probeStart,
+                    "flags=" + flags + " facts=" + factsMode
+                            + " gen=" + (facts == null ? 0 : facts.generation)
+                            + " providers=" + (result == null || result.providers == null
+                            ? 0 : result.providers.length));
+        }
+        return result;
+    }
+
+    private static PackageInfo generatePackageInfoInternal(BPackage p, int flags, long firstInstallTime, long lastUpdateTime, BPackageUserState state, int userId, PackageFacts facts) {
         if (!checkUseInstalledOrHidden(flags, state, p.applicationInfo)) {
             return null;
         }
@@ -62,7 +90,13 @@ public class PackageManagerCompat {
         pi.versionName = p.mVersionName;
         pi.sharedUserId = p.mSharedUserId;
         pi.sharedUserLabel = p.mSharedUserLabel;
-        pi.applicationInfo = generateApplicationInfo(p, flags, state, userId);
+        pi.applicationInfo = facts != null
+                ? projectApplicationInfo(p, facts, flags, userId)
+                : generateApplicationInfo(p, flags, state, userId);
+        // AK-1 S1: one projected ApplicationInfo template per query;
+        // components clone it instead of regenerating (the old path ran
+        // the full host-PM/ABI/shared-library derivation per Provider).
+        ApplicationInfo template = pi.applicationInfo;
         if (pi.applicationInfo != null) {
             pi.splitNames = top.niunaijun.blackbox.utils.ChromiumPackagePolicy
                     .splitNames(pi.applicationInfo.splitSourceDirs,
@@ -100,7 +134,7 @@ public class PackageManagerCompat {
                 final ActivityInfo[] res = new ActivityInfo[N];
                 for (int i = 0; i < N; i++) {
                     final BPackage.Activity a = p.activities.get(i);
-                    res[num++] = generateActivityInfo(a, flags, state, userId);
+                    res[num++] = generateActivityInfo(a, flags, state, userId, template);
                 }
                 pi.activities = ArrayUtils.trimToSize(res, num);
             }
@@ -113,7 +147,7 @@ public class PackageManagerCompat {
                 final ActivityInfo[] res = new ActivityInfo[N];
                 for (int i = 0; i < N; i++) {
                     final BPackage.Activity a = p.receivers.get(i);
-                    res[num++] = generateActivityInfo(a, flags, state, userId);
+                    res[num++] = generateActivityInfo(a, flags, state, userId, template);
                 }
                 pi.receivers = ArrayUtils.trimToSize(res, num);
             }
@@ -127,7 +161,7 @@ public class PackageManagerCompat {
                 for (int i = 0; i < N; i++) {
                     final BPackage.Service s = p.services.get(i);
                     
-                    ServiceInfo serviceInfo = generateServiceInfo(s, flags, state, userId);
+                    ServiceInfo serviceInfo = generateServiceInfo(s, flags, state, userId, template);
                     if(serviceInfo == null) continue;
                     if ((flags & PackageManager.GET_META_DATA) != 0) {
                         if(serviceInfo.metaData != null){
@@ -148,7 +182,7 @@ public class PackageManagerCompat {
                 final ProviderInfo[] res = new ProviderInfo[N];
                 for (int i = 0; i < N; i++) {
                     final BPackage.Provider pr = p.providers.get(i);
-                    ProviderInfo providerInfo = generateProviderInfo(pr, flags, state, userId);
+                    ProviderInfo providerInfo = generateProviderInfo(pr, flags, state, userId, template);
                     if (providerInfo != null) {
                         res[num++] = providerInfo;
                     }
@@ -192,13 +226,19 @@ public class PackageManagerCompat {
                 }
             }
         }
+        // AK-1 S1: with facts, signatures come from the install-time
+        // record; the per-query host PM reverse lookup is retired.
         PackageInfo base = null;
-        try {
-            base = BlackBoxCore.getContext().getPackageManager().getPackageInfo(p.packageName, flags);
-        } catch (PackageManager.NameNotFoundException ignored) {
+        if (facts == null) {
+            try {
+                base = BlackBoxCore.getContext().getPackageManager().getPackageInfo(p.packageName, flags);
+            } catch (PackageManager.NameNotFoundException ignored) {
+            }
         }
         if ((flags & PackageManager.GET_SIGNATURES) != 0) {
-            if (base == null || base.signatures == null) {
+            if (facts != null) {
+                pi.signatures = signaturesFromFacts(facts);
+            } else if (base == null || base.signatures == null) {
                 pi.signatures = p.mSignatures != null ? p.mSignatures
                         : new android.content.pm.Signature[0];
             } else {
@@ -207,7 +247,9 @@ public class PackageManagerCompat {
         }
         if (BuildCompat.isPie()) {
             if ((flags & PackageManager.GET_SIGNING_CERTIFICATES) != 0) {
-                if (base != null && base.signingInfo != null) {
+                if (facts != null) {
+                    pi.signingInfo = buildSigningInfo(signaturesFromFacts(facts));
+                } else if (base != null && base.signingInfo != null) {
                     pi.signingInfo = base.signingInfo;
                 } else {
                     // Guest-only package (not installed on the host, e.g. an
@@ -238,6 +280,15 @@ public class PackageManagerCompat {
                 ? p.mSigningDetails.signatures
                 : (p.mSignatures != null ? p.mSignatures
                         : new android.content.pm.Signature[0]);
+        return buildSigningInfo(signatures, p.packageName);
+    }
+
+    private static android.content.pm.SigningInfo buildSigningInfo(Signature[] signatures) {
+        return buildSigningInfo(signatures, null);
+    }
+
+    private static android.content.pm.SigningInfo buildSigningInfo(
+            android.content.pm.Signature[] signatures, String packageName) {
         try {
             Class<?> detailsClass = Class.forName(
                     "android.content.pm.PackageParser$SigningDetails");
@@ -281,7 +332,7 @@ public class PackageManagerCompat {
                     (PackageParser.SigningDetails) details);
         } catch (Throwable failure) {
             top.niunaijun.blackbox.EngineDiag.log("compat",
-                    "stage=signing_info_build_failed pkg=" + p.packageName
+                    "stage=signing_info_build_failed pkg=" + packageName
                             + " cause=" + failure);
             return null;
         }
@@ -298,6 +349,10 @@ public class PackageManagerCompat {
     }
 
     public static ActivityInfo generateActivityInfo(BPackage.Activity a, int flags, BPackageUserState state, int userId) {
+        return generateActivityInfo(a, flags, state, userId, null);
+    }
+
+    static ActivityInfo generateActivityInfo(BPackage.Activity a, int flags, BPackageUserState state, int userId, ApplicationInfo template) {
         if (!checkUseInstalledOrHidden(flags, state, a.info.applicationInfo)) {
             return null;
         }
@@ -305,11 +360,16 @@ public class PackageManagerCompat {
         ActivityInfo ai = new ActivityInfo(a.info);
         ai.metaData = a.metaData;
         ai.processName = BPackageManagerService.fixProcessName(ai.packageName, ai.processName);
-        ai.applicationInfo = generateApplicationInfo(a.owner, flags, state, userId);
+        ai.applicationInfo = template != null ? new ApplicationInfo(template)
+                : generateApplicationInfo(a.owner, flags, state, userId);
         return ai;
     }
 
     public static ServiceInfo generateServiceInfo(BPackage.Service s, int flags, BPackageUserState state, int userId) {
+        return generateServiceInfo(s, flags, state, userId, null);
+    }
+
+    static ServiceInfo generateServiceInfo(BPackage.Service s, int flags, BPackageUserState state, int userId, ApplicationInfo template) {
         if (!checkUseInstalledOrHidden(flags, state, s.info.applicationInfo)) {
             return null;
         }
@@ -317,11 +377,16 @@ public class PackageManagerCompat {
         ServiceInfo si = new ServiceInfo(s.info);
         si.metaData = s.metaData;
         si.processName = BPackageManagerService.fixProcessName(si.packageName, si.processName);
-        si.applicationInfo = generateApplicationInfo(s.owner, flags, state, userId);
+        si.applicationInfo = template != null ? new ApplicationInfo(template)
+                : generateApplicationInfo(s.owner, flags, state, userId);
         return si;
     }
 
     public static ProviderInfo generateProviderInfo(BPackage.Provider p, int flags, BPackageUserState state, int userId) {
+        return generateProviderInfo(p, flags, state, userId, null);
+    }
+
+    static ProviderInfo generateProviderInfo(BPackage.Provider p, int flags, BPackageUserState state, int userId, ApplicationInfo template) {
         if (!checkUseInstalledOrHidden(flags, state, p.info.applicationInfo)) {
             return null;
         }
@@ -334,7 +399,8 @@ public class PackageManagerCompat {
         if ((flags & PackageManager.GET_URI_PERMISSION_PATTERNS) == 0) {
             pi.uriPermissionPatterns = null;
         }
-        pi.applicationInfo = generateApplicationInfo(p.owner, flags, state, userId);
+        pi.applicationInfo = template != null ? new ApplicationInfo(template)
+                : generateApplicationInfo(p.owner, flags, state, userId);
         return pi;
     }
 
@@ -360,7 +426,242 @@ public class PackageManagerCompat {
         return ii;
     }
 
+    /**
+     * AK-1 S1 hot path: project from immutable install-time facts.
+     * No host PM query, no ABI zip scan, no shared-library resolution.
+     * Falls back to the legacy generative derivation when facts are
+     * disabled (ak1_facts_off) or unavailable for this call.
+     */
     public static ApplicationInfo generateApplicationInfo(BPackage p, int flags, BPackageUserState state, int userId) {
+        if (!checkUseInstalledOrHidden(flags, state, p.applicationInfo)) {
+            return null;
+        }
+        if (PackageFactsStore.isEnabled() && p.applicationInfo != null) {
+            PackageFacts facts = PackageFactsStore.getOrBuild(p,
+                    generation -> buildFacts(p, generation));
+            if (facts != null) {
+                return projectApplicationInfo(p, facts, flags, userId);
+            }
+        }
+        return generateApplicationInfoLegacy(p, flags, state, userId);
+    }
+
+    /** Install-time facts write (publish path). Never fatal to install. */
+    public static void writeFactsForInstall(BPackage p, File previousFactsFile) {
+        if (!PackageFactsStore.isEnabled()) return;
+        PackageFactsStore.writeForInstall(p, previousFactsFile,
+                generation -> buildFacts(p, generation));
+    }
+
+    /** One-time backfill for packages installed before AK-1 (cold scan). */
+    public static void ensureFacts(BPackage p) {
+        if (!PackageFactsStore.isEnabled() || p == null) return;
+        if (PackageFactsStore.factsFileExists(p.packageName)) return;
+        long start = ColdStartProbe.now();
+        PackageFacts facts = PackageFactsStore.getOrBuild(p,
+                generation -> buildFacts(p, generation));
+        ColdStartProbe.span(p.packageName, "facts_backfill", start,
+                "ok=" + (facts != null) + " gen=" + (facts == null ? 0 : facts.generation));
+    }
+
+    private static Signature[] signaturesFromFacts(PackageFacts facts) {
+        Signature[] out = new Signature[facts.signatureBytes.length];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = new Signature(facts.signatureBytes[i]);
+        }
+        return out;
+    }
+
+    private static ApplicationInfo projectApplicationInfo(BPackage p, PackageFacts facts,
+                                                          int flags, int userId) {
+        ApplicationInfo ai = new ApplicationInfo(p.applicationInfo);
+        if ((flags & PackageManager.GET_META_DATA) != 0) {
+            ai.metaData = p.mAppMetaData;
+        }
+        ai.dataDir = BEnvironment.getDataDir(p.packageName, userId).getAbsolutePath();
+        ai.nativeLibraryDir = facts.nativeLibraryDir;
+        ai.processName = BPackageManagerService.fixProcessName(p.packageName, ai.packageName);
+        ai.publicSourceDir = facts.baseCodePath;
+        ai.sourceDir = facts.baseCodePath;
+        ai.uid = p.mExtras.appId;
+        ai.splitNames = facts.splitNames == null ? null : facts.splitNames.clone();
+        ai.splitSourceDirs = facts.splitSourceDirs == null ? null : facts.splitSourceDirs.clone();
+        ai.splitPublicSourceDirs = facts.splitPublicSourceDirs == null
+                ? null : facts.splitPublicSourceDirs.clone();
+        ai.sharedLibraryFiles = facts.sharedLibraryFiles == null
+                ? null : facts.sharedLibraryFiles.clone();
+        if (BuildCompat.isL()) {
+            BRApplicationInfoL.get(ai)._set_primaryCpuAbi(facts.primaryCpuAbi);
+            try {
+                BRApplicationInfoL.get(ai)._set_secondaryCpuAbi(facts.secondaryCpuAbi);
+            } catch (Throwable ignored) {}
+            BRApplicationInfoL.get(ai)._set_scanPublicSourceDir(facts.scanPublicSourceDir);
+            BRApplicationInfoL.get(ai)._set_scanSourceDir(facts.scanSourceDir);
+        }
+        if (BuildCompat.isN()) {
+            ai.deviceProtectedDataDir = BEnvironment.getDeDataDir(p.packageName, userId).getAbsolutePath();
+            if (BRApplicationInfoN.get(ai)._check_deviceEncryptedDataDir() != null) {
+                BRApplicationInfoN.get(ai)._set_deviceEncryptedDataDir(ai.deviceProtectedDataDir);
+            }
+            if (BRApplicationInfoN.get(ai)._check_credentialEncryptedDataDir() != null) {
+                BRApplicationInfoN.get(ai)._set_credentialEncryptedDataDir(ai.dataDir);
+            }
+            if (BRApplicationInfoN.get(ai)._check_deviceProtectedDataDir() != null) {
+                BRApplicationInfoN.get(ai)._set_deviceProtectedDataDir(ai.deviceProtectedDataDir);
+            }
+            if (BRApplicationInfoN.get(ai)._check_credentialProtectedDataDir() != null) {
+                BRApplicationInfoN.get(ai)._set_credentialProtectedDataDir(ai.dataDir);
+            }
+        }
+        return ai;
+    }
+
+    /**
+     * One-time derivation of the immutable facts. Runs the legacy
+     * generative path exactly once (host refresh, ABI scan, shared
+     * libraries) and records its outputs plus manifest/component/
+     * permission/signature facts.
+     */
+    private static PackageFacts buildFacts(BPackage p, long generation) {
+        ApplicationInfo ai = generateApplicationInfoLegacy(p, 0,
+                BPackageUserState.create(), 0);
+        if (ai == null) return null;
+        PackageFacts.Builder b = new PackageFacts.Builder();
+        b.generation = generation;
+        b.builtAtWallMs = System.currentTimeMillis();
+        b.packageName = p.packageName;
+        b.versionCode = p.mVersionCode;
+        b.versionName = p.mVersionName;
+        b.sharedUserId = p.mSharedUserId;
+        b.sharedUserLabel = p.mSharedUserLabel;
+        b.baseCodePath = p.baseCodePath;
+        long[] baseStat = statOf(p.baseCodePath);
+        b.baseLength = baseStat == null ? -1 : baseStat[0];
+        b.baseMtime = baseStat == null ? -1 : baseStat[1];
+        b.splitNames = ai.splitNames;
+        b.splitSourceDirs = ai.splitSourceDirs;
+        b.splitPublicSourceDirs = ai.splitPublicSourceDirs;
+        if (ai.splitSourceDirs != null) {
+            b.splitLengths = new long[ai.splitSourceDirs.length];
+            b.splitMtimes = new long[ai.splitSourceDirs.length];
+            for (int i = 0; i < ai.splitSourceDirs.length; i++) {
+                long[] st = statOf(ai.splitSourceDirs[i]);
+                b.splitLengths[i] = st == null ? -1 : st[0];
+                b.splitMtimes[i] = st == null ? -1 : st[1];
+            }
+        }
+        b.nativeLibraryDir = ai.nativeLibraryDir;
+        b.sharedLibraryFiles = ai.sharedLibraryFiles;
+        if (BuildCompat.isL()) {
+            try { b.primaryCpuAbi = BRApplicationInfoL.get(ai).primaryCpuAbi(); }
+            catch (Throwable ignored) {}
+            try { b.secondaryCpuAbi = BRApplicationInfoL.get(ai).secondaryCpuAbi(); }
+            catch (Throwable ignored) {}
+            String scanDir = p.baseCodePath == null ? null
+                    : new File(p.baseCodePath).getParent();
+            b.scanSourceDir = scanDir;
+            b.scanPublicSourceDir = scanDir;
+        }
+        b.usesLibraries = toArray(p.usesLibraries);
+        b.usesOptionalLibraries = toArray(p.usesOptionalLibraries);
+        b.requestedPermissions = toArray(p.requestedPermissions);
+        b.activities = componentNames(p.activities);
+        b.receivers = componentNames(p.receivers);
+        b.services = serviceNames(p.services);
+        b.providers = providerNames(p.providers);
+        b.providerAuthorities = providerAuthorities(p.providers);
+        b.providerProcessNames = providerProcessNames(p.providers);
+        b.instrumentation = instrumentationNames(p.instrumentation);
+        b.permissions = permissionNames(p.permissions);
+        // Effective signatures: host's for reference installs (matching
+        // the legacy per-query host lookup), guest's own otherwise.
+        Signature[] effective = null;
+        try {
+            PackageInfo host = BlackBoxCore.getContext().getPackageManager()
+                    .getPackageInfo(p.packageName, PackageManager.GET_SIGNATURES);
+            if (host != null && host.signatures != null) {
+                effective = host.signatures;
+                b.hostPresent = true;
+            }
+        } catch (Throwable ignored) {
+        }
+        if (effective == null) {
+            effective = p.mSigningDetails != null && p.mSigningDetails.signatures != null
+                    ? p.mSigningDetails.signatures
+                    : (p.mSignatures != null ? p.mSignatures : new Signature[0]);
+        }
+        b.signatureBytes = new byte[effective.length][];
+        for (int i = 0; i < effective.length; i++) {
+            b.signatureBytes[i] = effective[i] == null ? new byte[0] : effective[i].toByteArray();
+        }
+        return b.build();
+    }
+
+    private static long[] statOf(String path) {
+        if (path == null) return null;
+        File file = new File(path);
+        if (!file.isFile()) return null;
+        return new long[]{file.length(), file.lastModified()};
+    }
+
+    private static String[] toArray(List<String> in) {
+        return in == null ? null : in.toArray(new String[0]);
+    }
+
+    private static String[] componentNames(List<BPackage.Activity> in) {
+        if (in == null) return null;
+        List<String> out = new ArrayList<>(in.size());
+        for (BPackage.Activity a : in) out.add(a.info == null ? "" : a.info.name);
+        return out.toArray(new String[0]);
+    }
+
+    private static String[] serviceNames(List<BPackage.Service> in) {
+        if (in == null) return null;
+        List<String> out = new ArrayList<>(in.size());
+        for (BPackage.Service s : in) out.add(s.info == null ? "" : s.info.name);
+        return out.toArray(new String[0]);
+    }
+
+    private static String[] providerNames(List<BPackage.Provider> in) {
+        if (in == null) return null;
+        List<String> out = new ArrayList<>(in.size());
+        for (BPackage.Provider pr : in) out.add(pr.info == null ? "" : pr.info.name);
+        return out.toArray(new String[0]);
+    }
+
+    private static String[] providerAuthorities(List<BPackage.Provider> in) {
+        if (in == null) return null;
+        List<String> out = new ArrayList<>(in.size());
+        for (BPackage.Provider pr : in) {
+            out.add(pr.info == null || pr.info.authority == null ? "" : pr.info.authority);
+        }
+        return out.toArray(new String[0]);
+    }
+
+    private static String[] providerProcessNames(List<BPackage.Provider> in) {
+        if (in == null) return null;
+        List<String> out = new ArrayList<>(in.size());
+        for (BPackage.Provider pr : in) {
+            out.add(pr.info == null || pr.info.processName == null ? "" : pr.info.processName);
+        }
+        return out.toArray(new String[0]);
+    }
+
+    private static String[] instrumentationNames(List<BPackage.Instrumentation> in) {
+        if (in == null) return null;
+        List<String> out = new ArrayList<>(in.size());
+        for (BPackage.Instrumentation i : in) out.add(i.info == null ? "" : i.info.name);
+        return out.toArray(new String[0]);
+    }
+
+    private static String[] permissionNames(List<BPackage.Permission> in) {
+        if (in == null) return null;
+        List<String> out = new ArrayList<>(in.size());
+        for (BPackage.Permission perm : in) out.add(perm.info == null ? "" : perm.info.name);
+        return out.toArray(new String[0]);
+    }
+
+    private static ApplicationInfo generateApplicationInfoLegacy(BPackage p, int flags, BPackageUserState state, int userId) {
         if (!checkUseInstalledOrHidden(flags, state, p.applicationInfo)) {
             return null;
         }

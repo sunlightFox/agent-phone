@@ -56,6 +56,13 @@ object GuestProcessAgent {
         val files = hostFiles?.takeIf { it.isNotEmpty() }?.let(::File) ?: return
         OffscreenDiag.init(files)
         val name = guestPkg?.takeIf { it.isNotEmpty() } ?: return
+        // AK-1 S0: guest-side segment stamps (elapsedRealtime). First
+        // pre-draw of each Activity instance approximates first frame;
+        // host VD frame/content-ready stamps are in SessionCoordinator.
+        OffscreenDiag.log("offscreen", "stage=cold_resumed pkg=$name" +
+            " t=${SystemClock.elapsedRealtime()} process=$processName" +
+            " activity=${activity.javaClass.name}")
+        observeFirstDraw(activity, name)
         val entry = OffscreenConfig.entryForPkg(files, name)
         observeUserTouch(activity)
         var rebuildAttempt: Int? = null
@@ -393,6 +400,27 @@ object GuestProcessAgent {
     }
 
     /** Agent actions use semantic View operations. Only real touchscreen MotionEvents reach this hook. */
+    private val firstDrawObserved =
+        java.util.Collections.newSetFromMap(java.util.WeakHashMap<Activity, Boolean>())
+
+    private fun observeFirstDraw(activity: Activity, pkg: String) {
+        synchronized(firstDrawObserved) {
+            if (!firstDrawObserved.add(activity)) return
+        }
+        val decor = activity.window?.decorView ?: return
+        decor.viewTreeObserver.addOnPreDrawListener(
+            object : android.view.ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    decor.viewTreeObserver.removeOnPreDrawListener(this)
+                    OffscreenDiag.log("offscreen", "stage=cold_first_draw pkg=$pkg" +
+                        " t=${SystemClock.elapsedRealtime()}" +
+                        " activity=${activity.javaClass.name}" +
+                        " w=${decor.width} h=${decor.height}")
+                    return true
+                }
+            })
+    }
+
     private fun observeUserTouch(activity: Activity) {
         val window = runCatching { activity.window }.getOrNull() ?: return
         val callback = runCatching { window.callback }.getOrNull() ?: return

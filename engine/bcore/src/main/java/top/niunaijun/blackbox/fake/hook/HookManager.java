@@ -97,6 +97,7 @@ public class HookManager {
     }
 
     public void init() {
+        long probeStart = top.niunaijun.blackbox.ColdStartProbe.now();
         if (BlackBoxCore.get().isBlackProcess() || BlackBoxCore.get().isServerProcess()) {
             addInjector(new IDisplayManagerProxy());
             addInjector(new OsStub());
@@ -203,6 +204,10 @@ public class HookManager {
 
         }
         injectAll();
+        top.niunaijun.blackbox.ColdStartProbe.span(
+                BlackBoxCore.getAppPackageName(), "hook_init", probeStart,
+                "injectors=" + mInjectors.size()
+                        + " process=" + BlackBoxCore.getAppProcessName());
     }
 
     public void checkEnv(Class<?> clazz) {

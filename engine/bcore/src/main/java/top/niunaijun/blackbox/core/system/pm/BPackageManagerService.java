@@ -720,6 +720,11 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
                 return result.installError("Guest APK copy failed");
             candidate.setInstalled(true, userId);
             if (!candidate.save()) return result.installError("Guest package save failed");
+            // AK-1 S1: resolve immutable package facts once at install
+            // time (next generation over the staged-aside previous dir).
+            // Failure only logs; first query backfills lazily.
+            PackageManagerCompat.writeFactsForInstall(candidate.pkg,
+                    new File(backup, PackageFactsStore.FACTS_FILE_NAME));
             synchronized (mPackages) {
                 if (previous != null) mComponentResolver.removeAllComponents(previous.pkg);
                 mComponentResolver.addAllComponents(candidate.pkg);

@@ -217,7 +217,10 @@ import top.niunaijun.blackbox.utils.compat.PackageParserCompat;
             } else {
                 bPackageSettings.pkg.applicationInfo = PackageManagerCompat.generateApplicationInfo(bPackageSettings.pkg, 0, BPackageUserState.create(), 0);
             }
-            bPackageSettings.save();
+            // AK-1 S1: cold scan no longer writes every package back
+            // (the N-package save() tax). Refreshed facts live in
+            // package.facts; package.conf is only rewritten on install.
+            PackageManagerCompat.ensureFacts(bPackageSettings.pkg);
             mPackages.put(bPackageSettings.pkg.packageName, bPackageSettings);
             Slog.d(TAG, "loaded Package: " + packageName);
         } catch (Throwable e) {
@@ -245,6 +248,7 @@ import top.niunaijun.blackbox.utils.compat.PackageParserCompat;
 
     public void removePackage(String packageName) {
         mPackages.remove(packageName);
+        PackageFactsStore.evict(packageName);
     }
 
     private PackageParser.Package parserApk(String file) {

@@ -63,6 +63,7 @@ import black.android.security.net.config.BRNetworkSecurityConfigProvider;
 import black.com.android.internal.content.BRReferrerIntent;
 import black.dalvik.system.BRVMRuntime;
 import top.niunaijun.blackbox.BlackBoxCore;
+import top.niunaijun.blackbox.ColdStartProbe;
 import top.niunaijun.blackbox.EngineDiag;
 import top.niunaijun.blackbox.app.configuration.AppLifecycleCallback;
 import top.niunaijun.blackbox.app.dispatcher.AppServiceDispatcher;
@@ -695,6 +696,8 @@ public class BActivityThread extends IBActivityThread.Stub {
         if (isInit())
             return;
         final long perfBindStartMs = System.currentTimeMillis();
+        final long probeBindStart = ColdStartProbe.now();
+        ColdStartProbe.mark(packageName, "bind_start", "process=" + processName);
         PackageInfo packageInfo = BlackBoxCore.getBPackageManager().getPackageInfo(packageName, PackageManager.GET_PROVIDERS, BActivityThread.getUserId());
         ApplicationInfo applicationInfo = packageInfo.applicationInfo;
         if (packageInfo.providers == null) {
@@ -704,6 +707,9 @@ public class BActivityThread extends IBActivityThread.Stub {
         top.niunaijun.blackbox.EngineDiag.log("perf", "stage=perf_bind_query pkg=" + packageName
                 + " providers=" + packageInfo.providers.length
                 + " ms=" + (System.currentTimeMillis() - perfBindStartMs));
+        ColdStartProbe.span(packageName, "bind_pm_query", probeBindStart,
+                "providers=" + packageInfo.providers.length + " process=" + processName);
+        long probeContextStart = ColdStartProbe.now();
 
         Object boundApplication = BRActivityThread.get(BlackBoxCore.mainThread()).mBoundApplication();
 
@@ -732,6 +738,9 @@ public class BActivityThread extends IBActivityThread.Stub {
             }
         }
 
+        ColdStartProbe.span(packageName, "bind_context", probeContextStart,
+                "process=" + processName);
+        long probeNativeStart = ColdStartProbe.now();
         // Establish both dex and native shared-library paths before native
         // initialization and before the guest Application can load Chrome.
         ensureSharedLibraryDexPaths(loadedApk, applicationInfo,
@@ -752,6 +761,9 @@ public class BActivityThread extends IBActivityThread.Stub {
         NativeCore.init(Build.VERSION.SDK_INT);
         assert packageContext != null;
         IOCore.get().enableRedirect(packageContext);
+        ColdStartProbe.span(packageName, "bind_native_io", probeNativeStart,
+                "process=" + processName);
+        long probeMakeAppStart = ColdStartProbe.now();
 
         AppBindData bindData = new AppBindData();
         bindData.appInfo = applicationInfo;
@@ -822,11 +834,19 @@ public class BActivityThread extends IBActivityThread.Stub {
             BRActivityThread.get(BlackBoxCore.mainThread())._set_mInitialApplication(mInitialApplication);
             ContextCompat.fix((Context) BRActivityThread.get(BlackBoxCore.mainThread()).getSystemContext());
             ContextCompat.fix(mInitialApplication);
+            ColdStartProbe.span(packageName, "bind_make_app", probeMakeAppStart,
+                    "process=" + processName);
+            long probeProvidersStart = ColdStartProbe.now();
             installProviders(mInitialApplication, bindData.processName, bindData.providers);
+            ColdStartProbe.span(packageName, "bind_providers", probeProvidersStart,
+                    "providers=" + bindData.providers.size() + " process=" + processName);
 
+            long probeOnCreateStart = ColdStartProbe.now();
             onBeforeApplicationOnCreate(packageName, processName, application);
             AppInstrumentation.get().callApplicationOnCreate(application);
             onAfterApplicationOnCreate(packageName, processName, application);
+            ColdStartProbe.span(packageName, "bind_app_oncreate", probeOnCreateStart,
+                    "process=" + processName);
 
             // A Chromium sandbox/privileged child installs seccomp itself.
             // Do not re-install the callback proxy after the child identity is
@@ -834,6 +854,9 @@ public class BActivityThread extends IBActivityThread.Stub {
             if (!isChromiumChildProcess(processName)) {
                 HookManager.get().checkEnv(HCallbackProxy.class);
             }
+            ColdStartProbe.span(packageName, "bind_total", probeBindStart,
+                    "providers=" + packageInfo.providers.length
+                            + " process=" + processName);
         } catch (Exception e) {
             Slog.e(TAG, "Critical error in handleBindApplication", e);
             throw new RuntimeException("Unable to makeApplication", e);
