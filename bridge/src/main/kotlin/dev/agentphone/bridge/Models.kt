@@ -141,7 +141,8 @@ enum class ExecutionTier(val wire: String) {
     TIER4_CONTAINER("tier4_container"),
 }
 enum class ExecutionMode(val wire: String) {
-    FOREGROUND("foreground"), SPLIT("split"), BACKGROUND_VD("background_vd"), CONTAINER("container"),
+    FOREGROUND("foreground"), SPLIT("split"), MINI_WINDOW("mini_window"),
+    BACKGROUND_VD("background_vd"), CONTAINER("container"),
 }
 
 data class SessionInfo(

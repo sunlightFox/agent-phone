@@ -1,5 +1,8 @@
 package dev.agentphone.app.tier
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -8,6 +11,31 @@ import android.os.Process
 import android.os.UserManager
 import android.provider.Settings
 import dev.agentphone.bridge.*
+
+/** 小窗任务完成结果通知。未授权通知权限时返回 false，如实上报不假报。 */
+internal fun postResultNotification(context: Context, packageName: String, summary: String?): Boolean {
+    val manager = context.getSystemService(NotificationManager::class.java) ?: return false
+    if (!manager.areNotificationsEnabled()) return false
+    val channelId = "agent_task_result"
+    manager.createNotificationChannel(
+        NotificationChannel(channelId, "Agent 任务结果", NotificationManager.IMPORTANCE_DEFAULT),
+    )
+    val label = runCatching {
+        val info = context.packageManager.getApplicationInfo(packageName, 0)
+        context.packageManager.getApplicationLabel(info).toString()
+    }.getOrDefault(packageName)
+    val notification = Notification.Builder(context, channelId)
+        .setSmallIcon(android.R.drawable.ic_dialog_info)
+        .setContentTitle("$label 任务完成")
+        .setContentText(summary ?: "Agent 已完成操作")
+        .setStyle(Notification.BigTextStyle().bigText(summary ?: "Agent 已完成操作"))
+        .setAutoCancel(true)
+        .build()
+    return runCatching {
+        manager.notify(packageName.hashCode(), notification)
+        true
+    }.getOrDefault(false)
+}
 
 /**
  * Hybrid-tier MCP tools (route G prototype, vc13).
@@ -125,6 +153,12 @@ internal fun ToolRegistry.registerTierTools(context: Context) {
                     "tier" to ExecutionTier.TIER4_CONTAINER.wire,
                     "note" to "Bcore 容器回退：宿主未装应用/强隔离时用 app_open+ui_*，性能与网络信号与宿主有差异，明示不承诺对等",
                 ),
+                "miniWindow" to mapOf(
+                    "mode" to ExecutionMode.MINI_WINDOW.wire,
+                    "note" to "小窗超小化并行（final16 原型）：host_app_open mode=mini_window 以系统允许最小小窗运行宿主应用，" +
+                        "控件树操作不识图；系统忽略 bounds 时回读报 fullscreen_fallback 不假报。接管 host_mini_expand，完成 host_mini_close。",
+                    "sessions" to MiniWindow.allSessions().map { MiniWindow.sessionMap(it) },
+                ),
             ),
         )
     }
@@ -132,12 +166,18 @@ internal fun ToolRegistry.registerTierTools(context: Context) {
     add(
         "host_app_open",
         "宿主原生打开已安装应用。mode=foreground（Tier1 默认，前台打开，用户可见可接管）；" +
+            "mode=mini_window（小窗超小化并行：系统允许最小小窗运行，控件树操作，用户主屏继续用；" +
+            "系统忽略 bounds 时 host_mini_status 回读报 fullscreen_fallback）；" +
             "mode=background_vd（Tier2，需 Shizuku 已授权，shell 启动到虚拟屏后台运行不切用户屏）。" +
             "返回 tier/mode/displayId。打开后用 host_ui_snapshot 读控件树（background_vd 传 displayId）。",
         SideEffect.SESSION_CONTROL,
         mapOf(
             "packageName" to str("宿主已安装应用包名"),
-            "mode" to str("默认 foreground", listOf("foreground", "background_vd")),
+            "mode" to str("默认 foreground", listOf("foreground", "mini_window", "background_vd")),
+            "widthFraction" to num("mini_window 窗宽占屏比，默认 0.34，下限 0.28"),
+            "heightFraction" to num("mini_window 窗高占屏比，默认 0.44，下限 0.30"),
+            "edge" to str("mini_window 停靠边，默认 right；right_half/left_half 一半探出边缘（系统可能回拉）",
+                listOf("right", "right_half", "left", "left_half")),
         ),
         setOf("packageName"),
     ) { call ->
@@ -165,6 +205,47 @@ internal fun ToolRegistry.registerTierTools(context: Context) {
                         "mode" to ExecutionMode.FOREGROUND.wire,
                         "displayId" to 0,
                         "nextStep" to "等页面稳定后 host_ui_snapshot（packageName=$pkg）读控件树",
+                    ),
+                )
+            }
+            "mini_window" -> {
+                val edge = when (call.arguments["edge"] as? String) {
+                    "right_half" -> MiniWindow.Edge.RIGHT_HALF
+                    "left" -> MiniWindow.Edge.LEFT
+                    "left_half" -> MiniWindow.Edge.LEFT_HALF
+                    else -> MiniWindow.Edge.RIGHT
+                }
+                val session = runCatching {
+                    MiniWindow.launch(
+                        appContext, launch, pkg,
+                        widthFraction = (call.arguments["widthFraction"] as? Number)?.toFloat()
+                            ?: MiniWindow.DEFAULT_WIDTH_FRACTION,
+                        heightFraction = (call.arguments["heightFraction"] as? Number)?.toFloat()
+                            ?: MiniWindow.DEFAULT_HEIGHT_FRACTION,
+                        edge = edge,
+                    )
+                }.getOrElse {
+                    return@add errorResult("UNKNOWN_OUTCOME", "小窗启动失败：${it.message}",
+                        "回退 mode=foreground 前台打开")
+                }
+                // 给窗口落位一点时间后回读实际占屏；读不到如实报未知，
+                // 不把「请求了小窗」冒充「小窗已生效」。
+                Thread.sleep(1200)
+                val verified = MiniWindow.verify(appContext, pkg)
+                ToolResult(
+                    mapOf(
+                        "packageName" to pkg,
+                        "tier" to ExecutionTier.TIER1_HOST_NATIVE.wire,
+                        "mode" to ExecutionMode.MINI_WINDOW.wire,
+                        "displayId" to 0,
+                        "session" to MiniWindow.sessionMap(session),
+                        "verified" to verified,
+                        "miniEffective" to verified?.get("miniEffective"),
+                        "nextStep" to when (verified?.get("miniEffective")) {
+                            true -> "小窗已生效。host_ui_snapshot（packageName=$pkg）读控件树操作；完成 host_mini_close，接管 host_mini_expand"
+                            false -> "系统忽略小窗 bounds、已全屏打开（fullscreen_fallback）。仍可 host_ui_snapshot 操作；占屏问题记录回传"
+                            else -> "窗口尚未回读（无障碍未启用或页面未稳）。启用无障碍后 host_mini_status 复核，再 host_ui_snapshot"
+                        },
                     ),
                 )
             }
@@ -200,7 +281,7 @@ internal fun ToolRegistry.registerTierTools(context: Context) {
                     ),
                 )
             }
-            else -> errorResult("INVALID_PARAMS", "mode 只能是 foreground 或 background_vd")
+            else -> errorResult("INVALID_PARAMS", "mode 只能是 foreground、mini_window 或 background_vd")
         }
     }
 
@@ -228,6 +309,97 @@ internal fun ToolRegistry.registerTierTools(context: Context) {
                 ),
             )
         }
+    }
+
+    add(
+        "host_mini_status",
+        "回读小窗会话真实状态：无障碍窗口 bounds、占屏面积比、miniEffective（系统是否真给了小窗）。" +
+            "无会话/无窗口如实报，不猜测。",
+        SideEffect.READ_ONLY,
+        mapOf("packageName" to str("目标包名")),
+        setOf("packageName"),
+    ) { call ->
+        val pkg = call.arguments["packageName"] as String
+        val session = MiniWindow.session(pkg)
+        val verified = MiniWindow.verify(appContext, pkg)
+        ToolResult(
+            mapOf(
+                "packageName" to pkg,
+                "mode" to ExecutionMode.MINI_WINDOW.wire,
+                "session" to session?.let { MiniWindow.sessionMap(it) },
+                "verified" to verified,
+                "miniEffective" to verified?.get("miniEffective"),
+                "nextStep" to when {
+                    session == null -> "无小窗会话，先 host_app_open mode=mini_window"
+                    verified == null -> "窗口未回读：确认无障碍已启用且应用仍在运行"
+                    verified["miniEffective"] == true -> "小窗生效中，host_ui_snapshot 操作"
+                    else -> "fullscreen_fallback：系统未给小窗，占屏为全屏"
+                },
+            ),
+        )
+    }
+
+    add(
+        "host_mini_expand",
+        "小窗接管放大：目标应用前台全屏重拉供用户接管，Agent 暂停操作该应用。",
+        SideEffect.SESSION_CONTROL,
+        mapOf("packageName" to str("目标包名")),
+        setOf("packageName"),
+    ) { call ->
+        val pkg = call.arguments["packageName"] as String
+        val launch = appContext.packageManager.getLaunchIntentForPackage(pkg)
+            ?: return@add errorResult("NOT_INSTALLED", "宿主未安装或无启动入口：$pkg")
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { appContext.startActivity(launch) }
+            .getOrElse { return@add errorResult("UNKNOWN_OUTCOME", "放大接管失败：${it.message}") }
+        MiniWindow.markExpanded(pkg)
+        ToolResult(
+            mapOf(
+                "packageName" to pkg,
+                "mode" to ExecutionMode.FOREGROUND.wire,
+                "state" to "expanded",
+                "nextStep" to "用户已接管，Agent 暂停；恢复小窗重新 host_app_open mode=mini_window",
+            ),
+        )
+    }
+
+    add(
+        "host_mini_close",
+        "小窗任务完成收起：回 agent-phone 前台并弹结果通知。普通权限无权杀/移走其他应用任务，" +
+            "收起后回读窗口是否仍在，如实上报 windowStillPresent，不假报已关闭。",
+        SideEffect.SESSION_CONTROL,
+        mapOf(
+            "packageName" to str("目标包名"),
+            "summary" to str("任务结果摘要，写入通知"),
+        ),
+        setOf("packageName"),
+    ) { call ->
+        val pkg = call.arguments["packageName"] as String
+        val summary = call.arguments["summary"] as? String
+        MiniWindow.markCompleted(pkg, summary)
+        val notified = postResultNotification(appContext, pkg, summary)
+        // 回 agent-phone 前台：小窗若为 freeform 可能仍悬浮，回读如实报。
+        val self = appContext.packageManager.getLaunchIntentForPackage(appContext.packageName)
+        self?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val returned = self != null && runCatching { appContext.startActivity(self) }.isSuccess
+        Thread.sleep(600)
+        val verified = MiniWindow.verify(appContext, pkg)
+        ToolResult(
+            mapOf(
+                "packageName" to pkg,
+                "state" to "completed",
+                "summary" to summary,
+                "notificationPosted" to notified,
+                "returnedToAgentPhone" to returned,
+                "windowStillPresent" to (verified != null),
+                "verified" to verified,
+                "nextStep" to if (verified != null) {
+                    "目标窗口仍在（普通权限无法强制收起其他应用小窗），请用户手动划掉小窗；结果已通知"
+                } else {
+                    "小窗已收起，结果已通知"
+                },
+            ),
+        )
     }
 
     add(
@@ -270,6 +442,10 @@ internal fun ToolRegistry.registerTierTools(context: Context) {
                     "packageName" to snapshot.window.packageName,
                     "windowId" to snapshot.window.windowId,
                     "displayId" to snapshot.window.displayId,
+                    "windowBounds" to MiniWindow.rectMap(snapshot.window.bounds),
+                    "windowAreaFraction" to MiniWindow.screenSize(appContext).let { (sw, sh) ->
+                        MiniWindow.areaFraction(MiniWindow.IntRect.of(snapshot.window.bounds), sw, sh)
+                    },
                     "treeRevision" to snapshot.revision,
                     "nodes" to snapshot.nodes,
                     "truncated" to snapshot.truncated,

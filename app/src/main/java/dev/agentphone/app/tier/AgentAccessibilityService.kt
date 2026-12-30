@@ -208,10 +208,19 @@ class AgentAccessibilityService : AccessibilityService() {
             }
             return node to null
         }
-        val root = rootInActiveWindow ?: return null to "无前台交互窗口"
-        val found = findNode(root, text, resourceId)
-            ?: return null to "未找到匹配节点（text=$text resourceId=$resourceId），先 host_ui_snapshot 核对"
-        return found to null
+        // 小窗/分屏时目标窗口未必是活动窗口：先在最近快照包名的窗口里找，
+        // 再退回活动窗口。只认 rootInActiveWindow 会让小窗并行定位全灭。
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        windows.orEmpty()
+            .filter { lastPackage == null || it.root?.packageName?.toString() == lastPackage }
+            .mapNotNull { it.root }
+            .forEach { roots += it }
+        rootInActiveWindow?.let { if (roots.none { r -> r.windowId == it.windowId }) roots += it }
+        if (roots.isEmpty()) return null to "无前台交互窗口"
+        for (root in roots) {
+            findNode(root, text, resourceId)?.let { return it to null }
+        }
+        return null to "未找到匹配节点（text=$text resourceId=$resourceId），先 host_ui_snapshot 核对"
     }
 
     private fun findNode(root: AccessibilityNodeInfo, text: String?, resourceId: String?): AccessibilityNodeInfo? {
@@ -278,9 +287,19 @@ class AgentAccessibilityService : AccessibilityService() {
             }
             current = current.parent; hops++
         }
-        // Gesture swipe on the active window (default display).
-        val root = rootInActiveWindow ?: return false to "无可滚动节点且无前台窗口"
-        val bounds = Rect().also { root.getBoundsInScreen(it) }
+        // Gesture swipe inside the target window bounds (mini-window aware:
+        // swiping full-screen coords would hit the user's app instead).
+        val bounds = when {
+            node != null -> Rect().also { node.getBoundsInScreen(it) }
+            else -> {
+                val root = windows.orEmpty()
+                    .firstOrNull { lastPackage == null || it.root?.packageName?.toString() == lastPackage }
+                    ?.root ?: rootInActiveWindow
+                    ?: return false to "无可滚动节点且无前台窗口"
+                Rect().also { root.getBoundsInScreen(it) }
+            }
+        }
+        if (bounds.isEmpty) return false to "目标窗口无可见 bounds，无法滑动"
         val cx = bounds.exactCenterX()
         val y1 = bounds.top + bounds.height() * if (forward) 0.75f else 0.25f
         val y2 = bounds.top + bounds.height() * if (forward) 0.25f else 0.75f
