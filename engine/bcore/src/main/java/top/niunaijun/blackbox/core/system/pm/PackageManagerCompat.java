@@ -30,6 +30,7 @@ import black.android.content.pm.BRSigningInfo;
 import black.android.content.res.BRAssetManager;
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.ColdStartProbe;
+import top.niunaijun.blackbox.core.PathMappingNamespace;
 import top.niunaijun.blackbox.core.env.AppSystemEnv;
 import top.niunaijun.blackbox.core.env.BEnvironment;
 import top.niunaijun.blackbox.entity.pm.InstallOption;
@@ -64,6 +65,15 @@ public class PackageManagerCompat {
         if (PackageFactsStore.isEnabled()
                 && checkUseInstalledOrHidden(flags, state, p.applicationInfo)) {
             facts = PackageFactsStore.getOrBuild(p, generation -> buildFacts(p, generation));
+            if (facts != null && !factsNamespace(facts).isValid()) {
+                // Split/native namespace of mixed generation must never
+                // be projected; serve the legacy derivation instead.
+                top.niunaijun.blackbox.EngineDiag.log("compat",
+                        "stage=facts_namespace_invalid pkg=" + p.packageName
+                                + " gen=" + facts.generation + " problems="
+                                + factsNamespace(facts).validate());
+                facts = null;
+            }
             factsMode = facts != null ? "on" : "fallback";
         }
         PackageInfo result = generatePackageInfoInternal(p, flags, firstInstallTime,
@@ -98,9 +108,19 @@ public class PackageManagerCompat {
         // the full host-PM/ABI/shared-library derivation per Provider).
         ApplicationInfo template = pi.applicationInfo;
         if (pi.applicationInfo != null) {
-            pi.splitNames = top.niunaijun.blackbox.utils.ChromiumPackagePolicy
-                    .splitNames(pi.applicationInfo.splitSourceDirs,
-                            pi.applicationInfo.splitNames);
+            PathMappingNamespace ns = namespaceOf(pi.applicationInfo,
+                    facts == null ? 0L : facts.generation,
+                    facts == null ? PathMappingNamespace.SourceKind.LEGACY
+                            : PathMappingNamespace.SourceKind.FACTS);
+            // Derive names only inside one consistent generation;
+            // deriving across a length mismatch would mask a mixed
+            // namespace instead of surfacing it.
+            pi.splitNames = ns.isValid()
+                    ? top.niunaijun.blackbox.utils.ChromiumPackagePolicy
+                            .splitNames(pi.applicationInfo.splitSourceDirs,
+                                    pi.applicationInfo.splitNames)
+                    : (pi.applicationInfo.splitNames == null ? null
+                            : pi.applicationInfo.splitNames.clone());
         }
 
         pi.firstInstallTime = firstInstallTime;
@@ -439,7 +459,7 @@ public class PackageManagerCompat {
         if (PackageFactsStore.isEnabled() && p.applicationInfo != null) {
             PackageFacts facts = PackageFactsStore.getOrBuild(p,
                     generation -> buildFacts(p, generation));
-            if (facts != null) {
+            if (facts != null && factsNamespace(facts).isValid()) {
                 return projectApplicationInfo(p, facts, flags, userId);
             }
         }
@@ -472,22 +492,53 @@ public class PackageManagerCompat {
         return out;
     }
 
+    /** Split/native namespace of install-time facts, one generation. */
+    private static PathMappingNamespace factsNamespace(PackageFacts facts) {
+        return new PathMappingNamespace(facts.generation,
+                PathMappingNamespace.SourceKind.FACTS,
+                facts.baseCodePath, facts.baseCodePath,
+                facts.splitNames, facts.splitSourceDirs,
+                facts.splitPublicSourceDirs, facts.nativeLibraryDir);
+    }
+
+    private static PathMappingNamespace namespaceOf(ApplicationInfo ai,
+            long generation, PathMappingNamespace.SourceKind kind) {
+        return new PathMappingNamespace(generation, kind,
+                ai.sourceDir, ai.publicSourceDir,
+                ai.splitNames, ai.splitSourceDirs, ai.splitPublicSourceDirs,
+                ai.nativeLibraryDir);
+    }
+
+    /** Applies a whole namespace unit; never field-wise from two sources. */
+    private static void applyNamespace(ApplicationInfo ai,
+                                       PathMappingNamespace ns) {
+        if (ns.baseSourceDir != null) ai.sourceDir = ns.baseSourceDir;
+        if (ns.basePublicSourceDir != null) {
+            ai.publicSourceDir = ns.basePublicSourceDir;
+        }
+        ai.splitNames = ns.splitNames == null ? null : ns.splitNames.clone();
+        ai.splitSourceDirs = ns.splitSourceDirs == null
+                ? null : ns.splitSourceDirs.clone();
+        ai.splitPublicSourceDirs = ns.splitPublicSourceDirs == null
+                ? null : ns.splitPublicSourceDirs.clone();
+        ai.nativeLibraryDir = ns.nativeLibraryDir;
+    }
+
     private static ApplicationInfo projectApplicationInfo(BPackage p, PackageFacts facts,
                                                           int flags, int userId) {
         ApplicationInfo ai = new ApplicationInfo(p.applicationInfo);
         if ((flags & PackageManager.GET_META_DATA) != 0) {
             ai.metaData = p.mAppMetaData;
         }
+        // Data aliases: credential dir == dataDir, device dir == user_de
+        // target; both canonical BEnvironment spellings, matching the
+        // IOCore alias groups of the same names.
         ai.dataDir = BEnvironment.getDataDir(p.packageName, userId).getAbsolutePath();
-        ai.nativeLibraryDir = facts.nativeLibraryDir;
         ai.processName = BPackageManagerService.fixProcessName(p.packageName, ai.packageName);
-        ai.publicSourceDir = facts.baseCodePath;
-        ai.sourceDir = facts.baseCodePath;
         ai.uid = p.mExtras.appId;
-        ai.splitNames = facts.splitNames == null ? null : facts.splitNames.clone();
-        ai.splitSourceDirs = facts.splitSourceDirs == null ? null : facts.splitSourceDirs.clone();
-        ai.splitPublicSourceDirs = facts.splitPublicSourceDirs == null
-                ? null : facts.splitPublicSourceDirs.clone();
+        // splitNames/sourceDirs/public/nativeLibraryDir projected as one
+        // facts-generation unit (validated by the caller).
+        applyNamespace(ai, factsNamespace(facts));
         ai.sharedLibraryFiles = facts.sharedLibraryFiles == null
                 ? null : facts.sharedLibraryFiles.clone();
         if (BuildCompat.isL()) {
@@ -538,19 +589,30 @@ public class PackageManagerCompat {
         long[] baseStat = statOf(p.baseCodePath);
         b.baseLength = baseStat == null ? -1 : baseStat[0];
         b.baseMtime = baseStat == null ? -1 : baseStat[1];
-        b.splitNames = ai.splitNames;
-        b.splitSourceDirs = ai.splitSourceDirs;
-        b.splitPublicSourceDirs = ai.splitPublicSourceDirs;
-        if (ai.splitSourceDirs != null) {
-            b.splitLengths = new long[ai.splitSourceDirs.length];
-            b.splitMtimes = new long[ai.splitSourceDirs.length];
-            for (int i = 0; i < ai.splitSourceDirs.length; i++) {
-                long[] st = statOf(ai.splitSourceDirs[i]);
+        // Stamp split/native as one namespace of this facts generation;
+        // a mixed-generation namespace is never persisted.
+        PathMappingNamespace ns = namespaceOf(ai, generation,
+                PathMappingNamespace.SourceKind.FACTS).repaired();
+        if (!ns.isValid()) {
+            top.niunaijun.blackbox.EngineDiag.log("compat",
+                    "stage=facts_namespace_unbuildable pkg=" + p.packageName
+                            + " gen=" + generation + " problems="
+                            + ns.validate());
+            return null;
+        }
+        b.splitNames = ns.splitNames;
+        b.splitSourceDirs = ns.splitSourceDirs;
+        b.splitPublicSourceDirs = ns.splitPublicSourceDirs;
+        if (ns.splitSourceDirs != null) {
+            b.splitLengths = new long[ns.splitSourceDirs.length];
+            b.splitMtimes = new long[ns.splitSourceDirs.length];
+            for (int i = 0; i < ns.splitSourceDirs.length; i++) {
+                long[] st = statOf(ns.splitSourceDirs[i]);
                 b.splitLengths[i] = st == null ? -1 : st[0];
                 b.splitMtimes[i] = st == null ? -1 : st[1];
             }
         }
-        b.nativeLibraryDir = ai.nativeLibraryDir;
+        b.nativeLibraryDir = ns.nativeLibraryDir;
         b.sharedLibraryFiles = ai.sharedLibraryFiles;
         if (BuildCompat.isL()) {
             try { b.primaryCpuAbi = BRApplicationInfoL.get(ai).primaryCpuAbi(); }
@@ -688,17 +750,39 @@ public class PackageManagerCompat {
                     if (hostAi.sharedLibraryFiles != null) {
                         p.applicationInfo.sharedLibraryFiles = hostAi.sharedLibraryFiles.clone();
                     }
-                    if (hostAi.splitSourceDirs != null) {
-                        p.applicationInfo.splitSourceDirs = hostAi.splitSourceDirs.clone();
-                    }
-                    if (hostAi.splitNames != null) {
-                        p.applicationInfo.splitNames = hostAi.splitNames.clone();
-                    }
-                    if (hostAi.splitPublicSourceDirs != null) {
-                        p.applicationInfo.splitPublicSourceDirs = hostAi.splitPublicSourceDirs.clone();
-                    }
-                    if (hostAi.nativeLibraryDir != null) {
-                        p.applicationInfo.nativeLibraryDir = hostAi.nativeLibraryDir;
+                    // Split/native refresh is all-or-nothing: the old
+                    // per-field overwrite could pair splitNames of the
+                    // host generation with sourceDirs/nativeLibraryDir
+                    // of the previous guest generation. Adopt the host
+                    // namespace whole, or keep the current one whole.
+                    PathMappingNamespace current = namespaceOf(
+                            p.applicationInfo, 0L,
+                            PathMappingNamespace.SourceKind.GUEST_INSTALL);
+                    PathMappingNamespace candidate = new PathMappingNamespace(
+                            0L, PathMappingNamespace.SourceKind.HOST_REFERENCE,
+                            p.baseCodePath, p.baseCodePath,
+                            hostAi.splitNames, hostAi.splitSourceDirs,
+                            hostAi.splitPublicSourceDirs,
+                            hostAi.nativeLibraryDir).repaired();
+                    PathMappingNamespace adopted =
+                            PathMappingNamespace.adopt(current, candidate);
+                    if (adopted == candidate) {
+                        p.applicationInfo.splitNames = candidate.splitNames == null
+                                ? null : candidate.splitNames.clone();
+                        p.applicationInfo.splitSourceDirs =
+                                candidate.splitSourceDirs == null ? null
+                                        : candidate.splitSourceDirs.clone();
+                        p.applicationInfo.splitPublicSourceDirs =
+                                candidate.splitPublicSourceDirs == null ? null
+                                        : candidate.splitPublicSourceDirs.clone();
+                        p.applicationInfo.nativeLibraryDir =
+                                candidate.nativeLibraryDir;
+                    } else {
+                        top.niunaijun.blackbox.EngineDiag.log("compat",
+                                "stage=host_namespace_not_adopted pkg="
+                                        + p.packageName + " current=" + current
+                                        + " candidate=" + candidate
+                                        + " problems=" + candidate.validate());
                     }
                 }
             } catch (Throwable ignored) {}
@@ -780,6 +864,21 @@ public class PackageManagerCompat {
             if (BRApplicationInfoN.get(ai)._check_credentialProtectedDataDir() != null) {
                 BRApplicationInfoN.get(ai)._set_credentialProtectedDataDir(ai.dataDir);
             }
+        }
+        // Final namespace consistency for the legacy derivation:
+        // parallel split arrays repaired as one unit (sourceDirs are
+        // ground truth), so LoadedApk never sees a mixed generation.
+        PathMappingNamespace outNs = namespaceOf(ai, 0L,
+                p.installOption.isFlag(InstallOption.FLAG_SYSTEM)
+                        ? PathMappingNamespace.SourceKind.HOST_REFERENCE
+                        : PathMappingNamespace.SourceKind.GUEST_INSTALL)
+                .repaired();
+        if (outNs.isValid()) {
+            applyNamespace(ai, outNs);
+        } else {
+            top.niunaijun.blackbox.EngineDiag.log("compat",
+                    "stage=legacy_namespace_invalid pkg=" + p.packageName
+                            + " problems=" + outNs.validate());
         }
         fixJar(ai, p);
         return ai;

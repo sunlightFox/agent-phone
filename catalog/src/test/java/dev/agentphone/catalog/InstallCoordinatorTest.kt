@@ -90,7 +90,7 @@ class InstallCoordinatorTest {
         val c = coordinator()
         for ((candidate, code) in listOf(
             info.copy(packageName = "another.package") to "PACKAGE_MISMATCH",
-            info.copy(abis = setOf("x86")) to "ABI_MISMATCH",
+            info.copy(abis = setOf("x86")) to "ONLY_32BIT",
             info.copy(signerSha256 = null) to "SIGNATURE_MISSING",
         )) {
             archive = candidate

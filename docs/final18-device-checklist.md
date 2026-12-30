@@ -3,6 +3,11 @@
 本版：冷启动分段探针补全 + 不可变包事实退役生成式 PM（方案 docs/KERNEL-AK1.md）。
 未真机验证前不宣称达标；失败样本保留，不删异常值。
 
+追加（P0 切片1 证据契约 + 切片5 split/ABI/linker 通用兼容）：信号双跑 diff
+五分类与 aligned_rate（§6）、五 App 矩阵与启动前校验失败码（§2、§6）、
+虚拟屏闸门实验结论（§7）。Chrome 只是 split/共享库验收样本，校验为通用
+机制、零包名特判。
+
 ## 0. 覆盖装与首次打开（事实回填）
 - 覆盖装 final18（vc18/0.1.17，固定签名），数据保留，桌面 App 不丢。
 - 首次打开每个已装 guest 时允许比平时多一次事实回填开销；看
@@ -42,12 +47,30 @@ launchToWindowMs+launchToContentReadyMs+launchToReadyMs`（Agent 后台）。
 - 指出 eliminable 里最大一段（决定 S2/S3/S4 先后）；structural 与
   guest_own 如实列账，不承诺清零。
 
-## 2. 常用 App 打开回归（事实投影正确性）
-逐个手动前台打开：小红书 / 知乎 / 应用宝 / Chrome / 抖音 / 淘宝类，
-记：能进首屏、无黑屏、无闪退、登录态保留、split/共享库类 App
-（Chrome trichrome、应用宝 TBS）无 native 崩。
-任一 App 打不开时：先看 engine.log 是否 `facts_*` 异常，再用回退开关
-复测区分（见 §4）。
+## 2. 五 App 矩阵打开回归（事实投影 + split/ABI/linker 启动前校验）
+五 App 矩阵逐个手动前台打开并各记一行（不混报）：
+
+| App | 样本角色 | 必记 |
+|---|---|---|
+| 小红书 | 网络风控/信号 diff 主样本 | 首屏、登录页结果（不保证风控必过）、§6 diff |
+| 知乎 | Cronet/特权网络 setter 样本 | 存活 ≥60s、内容加载、无连环重启 |
+| 应用宝 | TBS/共享库样本 | 首屏、搜一个 App 名有结果 |
+| Chrome | split + trichrome 共享库样本 | 首屏、查询并点击结果、无 native 崩 |
+| 淘宝类（或抖音） | 重应用/多 split 样本 | 首屏、滑动无新增卡顿 |
+
+每行记：能进首屏、无黑屏、无闪退、登录态保留、无 native 崩；
+打不开时先看失败码是否来自启动前校验（明确原因、guest 未被拉起）：
+`SPLIT_GENERATION_STALE`（同版本 split 集合变了但代次未递增，需重新装入）、
+`MISSING_REQUIRED_SPLIT` / `DUPLICATE_SPLIT` / `SPLIT_APK_MISSING` /
+`SPLIT_NAME_PATH_MISMATCH`、`ONLY_32BIT` / `ABI_MISMATCH` /
+`ABI_SPLIT_MISSING` / `PRIMARY_ABI_MISMATCH`、
+`NATIVE_LIBRARY_DIR_MISSING` / `NATIVE_LIBRARY_DIR_ABI_MISMATCH`、
+`LINKER_NAMESPACE_BITNESS_MISMATCH` /
+`LINKER_NAMESPACE_PATH_NOT_PERMITTED`、`SHARED_LIBRARY_MISSING`。
+出现上述码时抄下 code + message + details（split 名/ABI/路径），
+不要靠反复重试绕过；无校验码却 native 崩的，抄 logcat 首个
+UnsatisfiedLinkError/dlopen 失败行。再看 engine.log 是否 `facts_*`
+异常，用回退开关复测区分（见 §4）。
 
 ## 3. 后台读树点击回归
 - dsh 发消息让 Agent 后台打开小红书：不自动切屏，snapshot 节点可见，
@@ -66,7 +89,52 @@ launchToWindowMs+launchToContentReadyMs+launchToReadyMs`（Agent 后台）。
 - coldstart.log 无 `seg=probe_dropped`（有则记录 count）。
 - 滑动常用 App 列表无新增卡顿感；探针只在启动段打点，帧路径无打点。
 
+## 6. 信号双跑 diff 验收（证据契约，P0 切片1）
+对五 App 矩阵逐个双跑：同一 pair_id、同一 generation 下，宿主原生与
+容器 guest 各采一份信号快照（SignalCollector），用 SignalDiff 出报告。
+双跑之间不切网络、不改 VPN/代理/权限；两次采集间隔尽量短。
+
+契约字段必齐：`schema_version`、`pair_id`、`generation`、
+`native_generation` / `guest_generation`、`native_source_generation` /
+`guest_source_generation`（装入代次，未知填 null 不许编）、
+`generation_aligned`。generation/pair_id/source_generation 任一不一致
+即 `contract_failure`（如 `generation_mismatch`），该对证据作废重采，
+不许拼凑不同轮次的快照算 diff。
+
+五分类逐字段判定，报告必带 counts 与 unexpected_fields 清单：
+- `exact`：两侧同值；
+- `mapped`：仅差在已声明的确定性映射（如 guest 数据目录前缀）；
+- `expected_residual`：结构性残差（包可见性、installer、容器路径等），
+  逐项带 reason，不许静默丢弃；
+- `unexpected`：应一致却不一致，逐字段抄 native/guest 两侧值；
+- `unavailable`：任一侧采不到（api_unavailable 或字段缺失），
+  不计入对齐、也不算不一致。
+
+`aligned_rate = (exact + mapped) / (exact + mapped + unexpected)`，
+分母（aligned_rate_denominator）随报告一起报；分母为 0 或契约失败时
+aligned_rate 必须为 null，不许报 1.0。判定口径：先报五 App 各自的
+counts + aligned_rate + unexpected 清单，再谈收敛；unexpected 里出现
+网络字段（transports/validated/dns_servers/proxy/vpn_active）或身份
+字段（android_id_hash/oaid_hash）即为未收敛，如实记录，不伪造信号、
+不承诺第三方风控必过。
+
+## 7. 虚拟屏闸门实验结论（AK-1 §7，先于后台路线判定）
+结论：HyperOS 普通权限下 VirtualDisplay resumed 后台**未经证明**——
+无特权默认路径不成立（docs/KERNEL-AK1.md §7 评审修订 1），不得把
+「VD 上保持 resumed」当作已可用前提排期或验收。
+闸门实验（无/有 Shizuku 两档分别跑，逐项记 pass/fail + 异常原文）：
+可聚焦虚拟显示创建、任意 Activity 启动到该显示、持续输入注入、
+resumed 保活（切走/锁屏/后台 15 分钟后仍 resumed 且读树可见可点）。
+判定：任一档全过才允许该档走 VD resumed 后台；普通权限档不过即
+**失败降原生层**（L0 原生层：宿主真身 + 最小小窗/无障碍，性能与网络
+构造上对等），或明确拒绝并说明，不堆 moveTaskToBack/visibility
+恢复补丁。Shizuku 档只作可选增强、不作首装前提，重启重配对摩擦明示。
+本节结果与 §3 后台读树结果分开报：§3 过不等于 VD 闸门过。
+
 ## 回报格式
 逐 App：原生冷开 p50/p95（噪声基线）/ guest 冷开 p50/p95 / 差值 /
 税账本表（seg、tax 类、p50、p95、样本数、设备、版本）/
 facts 段出现情况 / 后台读树点击结果 / 异常日志片段。
+另附：五 App 矩阵表（§2，每行含启动前校验失败码或「无」）、
+双跑 diff 报告（§6，counts + aligned_rate + 分母 + unexpected 清单 +
+generation 契约字段）、虚拟屏闸门两档逐项结果（§7）。

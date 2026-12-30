@@ -8,6 +8,13 @@ import top.niunaijun.blackbox.app.BActivityThread;
 import top.niunaijun.blackbox.utils.FileUtils;
 
 
+/**
+ * Canonical virtual directory layout. Every getter here is the single
+ * target spelling for its alias group in the path-mapping table
+ * (data / user-de / external-data / external-obb / profiles), so the
+ * ApplicationInfo projection, the installer and IOCore redirection can
+ * never disagree about where a guest directory lives.
+ */
 public class BEnvironment {
     private static final File sVirtualRoot = new File(BlackBoxCore.getContext().getCacheDir().getParent(), "blackbox");
     private static final File sExternalVirtualRoot = BlackBoxCore.getContext().getExternalFilesDir("blackbox");
@@ -72,7 +79,38 @@ public class BEnvironment {
     }
 
     public static File getExternalUserDir(int userId) {
-        return new File(sExternalVirtualRoot, String.format(Locale.CHINA, "storage/emulated/%d/", userId));
+        // No trailing slash: this path is a mapping-rule target prefix and
+        // must compare equal to the canonical (normalised) spelling.
+        return new File(sExternalVirtualRoot, String.format(Locale.CHINA, "storage/emulated/%d", userId));
+    }
+
+    /** ART profile root; cur/ref per-package dirs live under it. */
+    public static File getProfilesDir() {
+        return new File(sVirtualRoot, "profiles");
+    }
+
+    public static File getProfilesCurDir(String packageName, int userId) {
+        requirePackageName(packageName);
+        return new File(getProfilesDir(),
+                String.format(Locale.CHINA, "cur/%d/%s", userId, packageName));
+    }
+
+    public static File getProfilesRefDir(String packageName, int userId) {
+        requirePackageName(packageName);
+        return new File(getProfilesDir(),
+                String.format(Locale.CHINA, "ref/%d/%s", userId, packageName));
+    }
+
+    /**
+     * Generic guard for per-package directory getters: a package name is
+     * one path segment. Anything else would let a crafted name escape
+     * its alias-group target tree (and break boundary matching).
+     */
+    private static void requirePackageName(String packageName) {
+        if (packageName == null || packageName.isEmpty()
+                || packageName.contains("/") || packageName.contains("..")) {
+            throw new IllegalArgumentException("invalid packageName: " + packageName);
+        }
     }
 
     public static File getUserDir(int userId) {
@@ -80,20 +118,24 @@ public class BEnvironment {
     }
 
     public static File getExternalObbDir(String packageName, int userId) {
+        requirePackageName(packageName);
         return new File(getExternalUserDir(userId), String.format(Locale.CHINA, "Android/obb/%s", packageName));
     }
 
 
     public static File getDeDataDir(String packageName, int userId) {
+        requirePackageName(packageName);
         return new File(sVirtualRoot, String.format(Locale.CHINA, "data/user_de/%d/%s", userId, packageName));
     }
 
     public static File getExternalDataDir(String packageName, int userId) {
+        requirePackageName(packageName);
         return new File(getExternalUserDir(userId), String.format(Locale.CHINA, "Android/data/%s", packageName));
     }
 
 
     public static File getDataDir(String packageName, int userId) {
+        requirePackageName(packageName);
         return new File(sVirtualRoot, String.format(Locale.CHINA, "data/user/%d/%s", userId, packageName));
     }
 

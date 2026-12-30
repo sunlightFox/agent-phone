@@ -1,111 +1,133 @@
-
-
-
+// Agent Phone: adapted for isolated guest execution.
 
 #include "IO.h"
 #include "Log.h"
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
 jmethodID getAbsolutePathMethodId;
 
-list<IO::RelocateInfo> relocate_rule;
+namespace {
 
-char *replace(const char *str, const char *src, const char *dst) {
-    const char *pos = str;
-    int count = 0;
-    while ((pos = strstr(pos, src))) {
-        count++;
-        pos += strlen(src);
-    }
+struct Rule {
+    char *targetPath;
+    char *relocatePath;
+    size_t targetLen;
+};
 
-    size_t result_len = strlen(str) + (strlen(dst) - strlen(src)) * count + 1;
-    char *result = (char *) malloc(result_len);
-    memset(result, 0, strlen(result));
+std::mutex gRuleMutex;
+std::vector<Rule> gRules;
 
-    const char *left = str;
-    const char *right = nullptr;
-
-    while ((right = strstr(left, src))) {
-        strncat(result, left, right - left);
-        strcat(result, dst);
-        right += strlen(src);
-        left = right;
-    }
-    strcat(result, left);
-    return result;
+// Pre-existing blocklist, previously duplicated in FileSystemHook's
+// open/open64 replacements (which were never actually installed) and in
+// the old IO::redirectPath(const char*). Kept verbatim in effect: these
+// substrings fail with ENOENT instead of reaching the kernel. This is a
+// substring heuristic, so a legitimate guest path containing e.g.
+// "systemui" is also blocked; that false-positive risk is a documented
+// residual of this slice, not silently widened or narrowed here.
+bool isBlocked(const char *path) {
+    return strstr(path, "resource-cache") != nullptr ||
+           strstr(path, "@idmap") != nullptr ||
+           strstr(path, ".frro") != nullptr ||
+           strstr(path, "systemui") != nullptr;
 }
 
-const char *IO::redirectPath(const char *__path) {
-    
-    if (strstr(__path, "resource-cache")) {
-        ALOGD("Blocking resource-cache path: %s", __path);
-        return "/dev/null";
+// Prefix match with a path boundary: exact match, or the next character
+// after the target is '/'. A target already ending in '/' matches any
+// continuation.
+bool matchesRule(const Rule &rule, const char *path, size_t pathLen) {
+    if (pathLen < rule.targetLen) {
+        return false;
     }
-    
-    
-    if (strstr(__path, "@idmap")) {
-        ALOGD("Blocking idmap path: %s", __path);
-        return "/dev/null";
+    if (strncmp(path, rule.targetPath, rule.targetLen) != 0) {
+        return false;
     }
-    
-    
-    if (strstr(__path, "systemui") && (strstr(__path, ".frro") || strstr(__path, "-accent-") || strstr(__path, "-dynamic-") || strstr(__path, "-neutral-"))) {
-        ALOGD("Blocking systemui problematic path: %s", __path);
-        return "/dev/null";
+    if (pathLen == rule.targetLen) {
+        return true;
     }
-    
-    
-    if (strstr(__path, "data@resource-cache@")) {
-        ALOGD("Blocking data@resource-cache@ pattern: %s", __path);
-        return "/dev/null";
+    if (rule.targetLen > 0 && rule.targetPath[rule.targetLen - 1] == '/') {
+        return true;
     }
-    
-    
-    if (strstr(__path, ".frro")) {
-        ALOGD("Blocking .frro file: %s", __path);
-        return "/dev/null";
-    }
-    
-    
-    if (strstr(__path, "systemui")) {
-        ALOGD("Blocking systemui path: %s", __path);
-        return "/dev/null";
+    return path[rule.targetLen] == '/';
+}
+
+}  // namespace
+
+IO::PathResolution IO::resolvePath(const char *__path, char *buf, size_t bufLen) {
+    if (__path == nullptr || __path[0] == '\0') {
+        return {PathAction::kPassThrough, nullptr};
     }
 
-    list<IO::RelocateInfo>::iterator iterator;
-    for (iterator = relocate_rule.begin(); iterator != relocate_rule.end(); ++iterator) {
-        IO::RelocateInfo info = *iterator;
-        if (strstr(__path, info.targetPath) && !strstr(__path, "/blackbox/")) {
-            char *ret = replace(__path, info.targetPath, info.relocatePath);
-            
-            return ret;
+    if (isBlocked(__path)) {
+        return {PathAction::kBlock, nullptr};
+    }
+
+    // Already inside the virtual root: never redirect twice.
+    if (strstr(__path, "/blackbox/") != nullptr) {
+        return {PathAction::kPassThrough, nullptr};
+    }
+
+    const size_t pathLen = strlen(__path);
+    std::lock_guard<std::mutex> lock(gRuleMutex);
+    const Rule *best = nullptr;
+    for (const Rule &rule : gRules) {
+        if (matchesRule(rule, __path, pathLen) &&
+            (best == nullptr || rule.targetLen > best->targetLen)) {
+            best = &rule;
         }
     }
-    return __path;
+    if (best == nullptr) {
+        return {PathAction::kPassThrough, nullptr};
+    }
+
+    const char *suffix = __path + best->targetLen;
+    const int written = snprintf(buf, bufLen, "%s%s", best->relocatePath, suffix);
+    if (written < 0 || static_cast<size_t>(written) >= bufLen) {
+        return {PathAction::kOverflow, nullptr};
+    }
+    return {PathAction::kRedirect, buf};
 }
 
 jstring IO::redirectPath(JNIEnv *env, jstring path) {
-
-
-
-
     return BoxCore::redirectPathString(env, path);
 }
 
 jobject IO::redirectPath(JNIEnv *env, jobject path) {
-
-
-
-
-
-
     return BoxCore::redirectPathFile(env, path);
 }
 
 void IO::addRule(const char *targetPath, const char *relocatePath) {
-    IO::RelocateInfo info{};
-    info.targetPath = targetPath;
-    info.relocatePath = relocatePath;
-    relocate_rule.push_back(info);
+    if (targetPath == nullptr || relocatePath == nullptr ||
+        targetPath[0] == '\0' || relocatePath[0] == '\0') {
+        ALOGE("IO::addRule ignoring empty rule");
+        return;
+    }
+    std::lock_guard<std::mutex> lock(gRuleMutex);
+    for (const Rule &rule : gRules) {
+        if (strcmp(rule.targetPath, targetPath) == 0) {
+            return;  // first registration wins, as in IOCore's Java map
+        }
+    }
+    Rule rule;
+    rule.targetPath = strdup(targetPath);
+    rule.relocatePath = strdup(relocatePath);
+    rule.targetLen = strlen(targetPath);
+    if (rule.targetPath == nullptr || rule.relocatePath == nullptr) {
+        ALOGE("IO::addRule out of memory for %s", targetPath);
+        free(rule.targetPath);
+        free(rule.relocatePath);
+        return;
+    }
+    gRules.push_back(rule);
+}
+
+size_t IO::ruleCount() {
+    std::lock_guard<std::mutex> lock(gRuleMutex);
+    return gRules.size();
 }
 
 void IO::init(JNIEnv *env) {

@@ -246,6 +246,7 @@ internal class NetworkRiskDiagnostics(
             "permission_states", "appop_states", "network_operator", "sim_operator", "network_country_iso", "sim_country_iso", "phone_type", "imei_state", "imsi_state",
             "transports", "validated", "metered", "roaming", "vpn_active", "capability_internet", "capability_not_restricted", "capability_not_suspended", "capability_not_vpn",
             "dns_servers", "private_dns_mode", "private_dns_hostname_hash", "proxy", "cleartext_permitted", "cleartext_policy_source",
+            "cleartext_permitted_default", "uid_cleartext_network_policy", "uid_network_policy",
         )
         val SENSITIVE = Regex("(?i)(account|token|password|passwd|cookie|secret|credential|auth|session|key)")
         const val MAX_DEPTH = 5

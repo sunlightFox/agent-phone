@@ -277,8 +277,36 @@ class InstallCoordinator(
             if (prior?.signerSha256 != null && !info.signerSha256.equals(prior.signerSha256, ignoreCase = true)) {
                 throw InstallFailure("SIGNATURE_MISMATCH", "应用更新签名不连续")
             }
-            if (info.abis.none(host::supportsAbi)) throw InstallFailure("ABI_MISMATCH", "应用 ABI 与设备不符")
             if (info.versionCode < (prior?.versionCode ?: 0)) throw InstallFailure("VERSION_DOWNGRADE", "拒绝降级")
+            // Generic split/ABI/native-lib pre-launch gate (no package-name
+            // branching). The probe just read these paths via PackageManager
+            // or archive inspection, so existence is probe-trusted here; a
+            // launch-side caller re-runs the same validator with real
+            // filesystem checks before starting the guest process.
+            val recordedGeneration = prior?.binding?.generation
+            val splitSetChanged = prior != null &&
+                (prior.splitApkPaths != info.splitSourceDirs || prior.versionCode != info.versionCode)
+            val verdict = SplitAbiLaunchValidator.validate(SplitAbiLaunchFacts(
+                baseApkPath = info.sourceDir,
+                splitApkPaths = info.splitSourceDirs,
+                splitNames = info.splitNames,
+                nativeAbis = info.abis,
+                deviceAbis = listOf("arm64-v8a", "x86_64", "armeabi-v7a", "x86")
+                    .filter(host::supportsAbi),
+                primaryCpuAbi = info.primaryCpuAbi,
+                nativeLibraryDir = info.nativeLibraryDir,
+                sharedLibraryPaths = info.sharedLibraryPaths,
+                recordedGeneration = recordedGeneration,
+                currentGeneration = recordedGeneration?.plus(if (splitSetChanged) 1 else 0),
+                recordedSplitApkPaths = prior?.splitApkPaths,
+                recordedVersionCode = prior?.versionCode,
+                currentVersionCode = info.versionCode,
+                pathExists = { true },
+                dirExists = { true },
+            ))
+            if (verdict is SplitAbiVerdict.Rejected) {
+                throw InstallFailure(verdict.failure.code, verdict.failure.message)
+            }
         }
     }
 }

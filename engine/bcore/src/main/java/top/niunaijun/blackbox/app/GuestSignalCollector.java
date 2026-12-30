@@ -275,12 +275,74 @@ public final class GuestSignalCollector {
         if (caps.hasTransport(id)) out.add(name);
     }
 
+    /**
+     * Cleartext/network-policy fields, named so the identical fields read
+     * on the host can be diffed one-to-one. Every value is read in the
+     * guest process through the guest-visible service path (the same
+     * Binder proxy Cronet hits); no host value is copied in. A denied or
+     * missing getter is recorded as a {@code *_state} token plus an
+     * {@code api_unavailable} entry instead of a fabricated default.
+     */
     private static void cleartext(Context context, Bundle out, ArrayList<String> unavailable) {
         try {
             out.putBoolean("cleartext_permitted", NetworkSecurityPolicy.getInstance()
                     .isCleartextTrafficPermitted(context.getPackageName()));
             out.putString("cleartext_policy_source", "NetworkSecurityPolicy.isCleartextTrafficPermitted(packageName)");
         } catch (Throwable error) { unavailable.add("cleartext_permitted"); }
+        try {
+            out.putBoolean("cleartext_permitted_default", NetworkSecurityPolicy.getInstance()
+                    .isCleartextTrafficPermitted());
+        } catch (Throwable error) { unavailable.add("cleartext_permitted_default"); }
+        // The per-UID cleartext policy getter Cronet reads at network init,
+        // plus the sibling netpolicy UID policy, both for the guest's own
+        // (host) uid exactly as guest code would query them.
+        readIntPolicyGetter(out, unavailable, "uid_cleartext_network_policy",
+                "network_management", "getUidCleartextNetworkPolicy");
+        readIntPolicyGetter(out, unavailable, "uid_network_policy",
+                "netpolicy", "getUidPolicy");
+    }
+
+    private static void readIntPolicyGetter(Bundle out, ArrayList<String> unavailable,
+                                            String field, String serviceName,
+                                            String methodName) {
+        out.putString(field + "_source", serviceName + "." + methodName + "(myUid)");
+        try {
+            android.os.IBinder binder = black.android.os.BRServiceManager.get().getService(serviceName);
+            if (binder == null) {
+                out.putString(field + "_state", "service_unavailable");
+                unavailable.add(field);
+                return;
+            }
+            // asInterface on the guest-visible binder returns the guest
+            // proxy when one is installed, so this reads exactly what
+            // guest network code (e.g. Cronet) would observe.
+            Object service = "network_management".equals(serviceName)
+                    ? black.android.os.BRINetworkManagementServiceStub.get().asInterface(binder)
+                    : black.android.net.BRINetworkPolicyManagerStub.get().asInterface(binder);
+            if (service == null) {
+                out.putString(field + "_state", "service_unavailable");
+                unavailable.add(field);
+                return;
+            }
+            Object value = service.getClass()
+                    .getMethod(methodName, int.class)
+                    .invoke(service, Process.myUid());
+            if (value instanceof Number) {
+                out.putInt(field, ((Number) value).intValue());
+                out.putString(field + "_state", "value");
+            } else {
+                out.putString(field + "_state", "unexpected_type");
+                unavailable.add(field);
+            }
+        } catch (Throwable error) {
+            Throwable cause = error instanceof java.lang.reflect.InvocationTargetException
+                    && ((java.lang.reflect.InvocationTargetException) error).getCause() != null
+                    ? ((java.lang.reflect.InvocationTargetException) error).getCause() : error;
+            out.putString(field + "_state", cause instanceof SecurityException
+                    ? "security_exception"
+                    : "error_" + cause.getClass().getSimpleName());
+            unavailable.add(field);
+        }
     }
 
     private static void traces(Context context, Bundle out, ArrayList<String> unavailable) {

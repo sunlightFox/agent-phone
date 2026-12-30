@@ -50,16 +50,71 @@ public final class NetworkPolicyMethodPolicy {
             "setNetworkPolicies", "setNetworkTemplateEnabled", "setUidRules"
     )));
 
+    /**
+     * Binder/Object identity methods. Several match a getter prefix
+     * ({@code getInterfaceDescriptor}, {@code isBinderAlive}) but they are
+     * not policy fields: they must keep plain pass-through semantics and
+     * stay out of getter diff evidence.
+     */
+    private static final Set<String> IDENTITY_METHODS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "toString", "hashCode", "equals", "asBinder", "getInterfaceDescriptor",
+            "pingBinder", "isBinderAlive", "transact", "dump", "dumpAsync",
+            "queryLocalInterface", "linkToDeath", "unlinkToDeath"
+    )));
+
+    /**
+     * Known AIDL getters of the two services, enumerated field by field so
+     * every policy field a guest can read (Cronet's cleartext policy
+     * included) is explicitly read-through with the real host value. The
+     * prefix rule in {@link #classify} remains as the fallback for newer
+     * or OEM-added getters; this set is the auditable baseline and must
+     * never intersect {@link #PRIVILEGED_SETTERS}.
+     */
+    private static final Set<String> KNOWN_GETTERS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            // INetworkManagementService (network_management).
+            "getUidCleartextNetworkPolicy", "getInterfaceConfig", "listInterfaces",
+            "getInterfaceList", "isBandwidthControlEnabled", "getFirewallUidRule",
+            "getFirewallChainEnabled", "isFirewallEnabled", "getDnsForwarders",
+            // INetworkPolicyManager (netpolicy).
+            "getRestrictBackground", "getRestrictBackgroundByCaller", "getUidPolicy",
+            "getUidMeteredNetworkBlacklist", "getUidMeteredNetworkWhitelist",
+            "getMeteredNetworkAllowlist", "getMeteredNetworkDenylist",
+            "getNetworkPolicies", "getWifiMeteredOverride", "getMeteredIfaces",
+            "getAppIdleWhitelist", "isUidNetworkingBlocked", "isUidMeteredNetworkAllowed",
+            "isNetworkRestricted", "isDataSaverEnabled", "getDataSaverModeEnabled"
+    )));
+
     private NetworkPolicyMethodPolicy() {}
 
     public static Action classify(String methodName) {
         if (methodName == null) return Action.PASS_THROUGH;
+        if (IDENTITY_METHODS.contains(methodName)) return Action.PASS_THROUGH;
         if (PRIVILEGED_SETTERS.contains(methodName)) return Action.ABSORB_SETTER;
-        if (methodName.startsWith("get") || methodName.startsWith("is")
-                || methodName.startsWith("has") || methodName.startsWith("list")) {
+        if (KNOWN_GETTERS.contains(methodName)) return Action.READ_THROUGH;
+        if (hasGetterPrefix(methodName, "get") || hasGetterPrefix(methodName, "is")
+                || hasGetterPrefix(methodName, "has") || hasGetterPrefix(methodName, "list")
+                || hasGetterPrefix(methodName, "check") || hasGetterPrefix(methodName, "can")
+                || hasGetterPrefix(methodName, "should")) {
             return Action.READ_THROUGH;
         }
         return Action.PASS_THROUGH;
+    }
+
+    /** Camel-case getter prefix: {@code getUidPolicy} yes, {@code getaway}/{@code cancelX} no. */
+    private static boolean hasGetterPrefix(String methodName, String prefix) {
+        return methodName.length() > prefix.length()
+                && methodName.startsWith(prefix)
+                && Character.isUpperCase(methodName.charAt(prefix.length()));
+    }
+
+    /** Whether the name is an enumerated AIDL getter (see {@link #KNOWN_GETTERS}). */
+    public static boolean isKnownGetter(String methodName) {
+        return methodName != null && KNOWN_GETTERS.contains(methodName);
+    }
+
+    /** The per-UID cleartext policy getter Cronet reads during network init. */
+    public static boolean isCleartextPolicyGetter(String methodName) {
+        return "getUidCleartextNetworkPolicy".equals(methodName);
     }
 
     /**
@@ -68,19 +123,7 @@ public final class NetworkPolicyMethodPolicy {
      */
     public static boolean shouldAbsorbPassThroughSecurityException(String methodName) {
         if (methodName == null || classify(methodName) != Action.PASS_THROUGH) return false;
-        return !"toString".equals(methodName)
-                && !"hashCode".equals(methodName)
-                && !"equals".equals(methodName)
-                && !"asBinder".equals(methodName)
-                && !"getInterfaceDescriptor".equals(methodName)
-                && !"pingBinder".equals(methodName)
-                && !"isBinderAlive".equals(methodName)
-                && !"transact".equals(methodName)
-                && !"dump".equals(methodName)
-                && !"dumpAsync".equals(methodName)
-                && !"queryLocalInterface".equals(methodName)
-                && !"linkToDeath".equals(methodName)
-                && !"unlinkToDeath".equals(methodName);
+        return !IDENTITY_METHODS.contains(methodName);
     }
 
     /** Returns a no-change result compatible with the reflected method's declared return type. */

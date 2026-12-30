@@ -8,7 +8,13 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.concurrent.Executor
 
-data class HostPackageInfo(val packageName: String, val label: String, val versionName: String?, val versionCode: Long, val sourceDir: String, val splitSourceDirs: List<String>, val signerSha256: String?, val abis: Set<String>)
+data class HostPackageInfo(val packageName: String, val label: String, val versionName: String?, val versionCode: Long, val sourceDir: String, val splitSourceDirs: List<String>, val signerSha256: String?, val abis: Set<String>,
+    /** Split names aligned with [splitSourceDirs]; empty when unknown. */
+    val splitNames: List<String> = emptyList(),
+    /** ApplicationInfo.primaryCpuAbi / nativeLibraryDir, when known. */
+    val primaryCpuAbi: String? = null, val nativeLibraryDir: String? = null,
+    /** uses-library shared library APK paths, when known. */
+    val sharedLibraryPaths: List<String> = emptyList())
 interface HostPackageProbe {
     fun find(packageName: String): HostPackageInfo?
     fun supportsAbi(abi: String): Boolean

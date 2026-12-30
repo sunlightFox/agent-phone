@@ -97,8 +97,20 @@ void init(JNIEnv *env, jobject clazz, jint api_level) {
 void addIORule(JNIEnv *env, jclass clazz, jstring target_path,
                jstring relocate_path) {
     ALOGD("set addIORule");
-    IO::addRule(env->GetStringUTFChars(target_path, JNI_FALSE),
-                env->GetStringUTFChars(relocate_path, JNI_FALSE));
+    // IO::addRule copies both strings, so release the JNI chars instead of
+    // leaking them to keep the rule table's pointers alive (previous code
+    // never released them).
+    const char *target = env->GetStringUTFChars(target_path, JNI_FALSE);
+    const char *relocate = env->GetStringUTFChars(relocate_path, JNI_FALSE);
+    if (target != nullptr && relocate != nullptr) {
+        IO::addRule(target, relocate);
+    }
+    if (target != nullptr) {
+        env->ReleaseStringUTFChars(target_path, target);
+    }
+    if (relocate != nullptr) {
+        env->ReleaseStringUTFChars(relocate_path, relocate);
+    }
 }
 
 void enableIO(JNIEnv *env, jclass clazz) {

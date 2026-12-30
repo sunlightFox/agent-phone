@@ -228,6 +228,33 @@ object SignalCollector {
             NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(context.packageName)
         }.getOrNull()
         out["cleartext_policy_source"] = "NetworkSecurityPolicy.isCleartextTrafficPermitted(packageName)"
+        out["cleartext_permitted_default"] = runCatching {
+            NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted()
+        }.getOrNull()
+        // Same per-UID netpolicy getters the guest collector reads, so the
+        // host/guest diff compares like with like. Privileged getters are
+        // expected to be denied for a normal app; record state, never a value.
+        for ((field, method) in listOf(
+            "uid_cleartext_network_policy" to "getUidCleartextNetworkPolicy",
+            "uid_network_policy" to "getUidPolicy")) {
+            try {
+                val sm = Class.forName("android.os.ServiceManager")
+                val binder = sm.getMethod("getService", String::class.java).invoke(null, "netpolicy")
+                    as? android.os.IBinder ?: throw IllegalStateException("service_unavailable")
+                val stub = Class.forName("android.net.INetworkPolicyManager\$Stub")
+                val svc = stub.getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder)
+                val v = svc.javaClass.getMethod(method, Int::class.javaPrimitiveType)
+                    .invoke(svc, android.os.Process.myUid())
+                out[field] = (v as? Number)?.toInt()
+                out[field + "_state"] = "value"
+            } catch (e: Exception) {
+                val cause = generateSequence(e as Throwable) { it.cause }.last()
+                out[field] = null
+                out[field + "_state"] = if (cause is SecurityException) "security_exception" else "error_" + cause.javaClass.simpleName
+                unavailable += field
+            }
+            out[field + "_source"] = "INetworkPolicyManager.$method(myUid)"
+        }
     }
 
     private fun containerTrace(context: Context, out: MutableMap<String, Any?>, unavailable: MutableSet<String>) {

@@ -54,7 +54,24 @@ class AndroidHostPackageProbe(private val context: Context) : HostPackageProbe, 
         val apkAbis = apkPaths.flatMapTo(mutableSetOf()) { apkAbisIn(it) }
         apkAbis += abisFromSplitNames(splitNames)
         val label = try { app?.loadLabel(pm)?.toString() ?: pkg } catch (_: Exception) { pkg }
-        return HostPackageInfo(pkg, label, p.versionName, code, app?.sourceDir ?: "", splits, signer, apkAbis)
+        // Generic split/ABI facts for the pre-launch gate: aligned split
+        // names, primary ABI, native lib dir and uses-library APKs. No
+        // package-name branching; unknown values stay null/empty.
+        val alignedSplitNames = p.splitNames?.toList().orEmpty()
+            .takeIf { it.size == splits.size } ?: emptyList()
+        @Suppress("DEPRECATION")
+        val sharedLibraryPaths = app?.sharedLibraryFiles?.toList().orEmpty()
+        return HostPackageInfo(pkg, label, p.versionName, code, app?.sourceDir ?: "", splits, signer, apkAbis,
+            splitNames = alignedSplitNames,
+            // primaryCpuAbi is a hidden ApplicationInfo field; read it
+            // reflectively and report null (unknown) when unavailable.
+            primaryCpuAbi = app?.let {
+                runCatching {
+                    it.javaClass.getField("primaryCpuAbi").get(it) as? String
+                }.getOrNull()
+            },
+            nativeLibraryDir = app?.nativeLibraryDir,
+            sharedLibraryPaths = sharedLibraryPaths)
     }
     private fun apkAbisIn(path: String): Set<String> = try {
         ZipFile(path).use { zip -> zip.entries().asSequence().mapNotNull { entry ->
