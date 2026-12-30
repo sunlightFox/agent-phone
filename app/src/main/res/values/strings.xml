@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_label">agent-phone 操控服务</string>
+    <string name="accessibility_service_description">让 Agent 读取当前窗口的控件树并按指令点击、输入、滑动（宿主原生 Tier1 与虚拟屏后台 Tier2）。仅在本机处理，不外发屏幕内容。</string>
+</resources>

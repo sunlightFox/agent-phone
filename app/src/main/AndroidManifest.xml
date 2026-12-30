@@ -34,6 +34,8 @@
         <package android:name="com.sina.weibo" />
         <package android:name="com.zhihu.android" />
         <package android:name="com.autonavi.minimap" />
+        <!-- Tier2 Shizuku 检测 -->
+        <package android:name="moe.shizuku.privileged.api" />
     </queries>
 
     <!-- S1 不注册动态接收器，从合并清单移除 AndroidX Core 附带的权限。 -->
@@ -85,6 +87,29 @@
             android:name=".DshWebActivity"
             android:exported="false"
             android:launchMode="singleTop" />
+
+        <!-- Tier1/Tier2 无障碍操控服务：用户在系统设置手动启用 -->
+        <service
+            android:name=".tier.AgentAccessibilityService"
+            android:exported="true"
+            android:label="@string/accessibility_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <!-- Tier2 Shizuku provider（shell 权限桥，用户配对授权后可用） -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
         <activity
             android:name=".MainActivity"

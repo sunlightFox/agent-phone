@@ -3,6 +3,7 @@ package dev.agentphone.bridge
 internal fun sessionMap(info: SessionInfo) = mapOf(
     "sessionId" to info.lease.sessionId.value, "epoch" to info.lease.epoch, "appId" to info.appId.value,
     "state" to info.state.name, "windowId" to info.windowId, "displayId" to info.displayId,
+    "tier" to info.tier.wire, "mode" to info.mode.wire,
     "processAlive" to when (info.state) {
         SessionState.READY -> true
         SessionState.CLOSED, SessionState.FAILED -> false
@@ -34,6 +35,8 @@ internal fun appMap(app: ContainerApp) = mapOf(
     "sessionProcessAlive" to app.sessionProcessAlive, "source" to app.source, "versionName" to app.versionName,
     "versionCode" to app.versionCode, "state" to app.state, "isSelf" to app.isSelf,
     "errorCode" to app.errorCode, "errorMessage" to app.errorMessage,
+    "tier" to app.tier.wire, "availableTiers" to app.availableTiers.map { it.wire },
+    "hostInstalled" to app.hostInstalled,
 )
 internal fun installMap(outcome: InstallOutcome) = buildMap<String, Any?> {
     put("installId", outcome.installId); put("status", outcome.status.name.lowercase()); put("appId", outcome.appId?.value)

@@ -12,6 +12,7 @@ import dev.agentphone.dsh.runtime.DshSessionManager
 import dev.agentphone.dsh.runtime.NodeProcessLauncher
 import dev.agentphone.mcp.Redaction
 import dev.agentphone.mcp.VerifiedLoopbackMcp
+import dev.agentphone.app.tier.registerTierTools
 import dev.agentphone.mcp.registerFsTools
 import dev.agentphone.offscreen.ActivityWindowRegistry
 import dev.agentphone.offscreen.AndroidOffscreenSessionManager
@@ -65,6 +66,7 @@ internal object AndroidDshSessions {
                 },
             )::collect,
         )
+        registry.registerTierTools(context)
         registry.registerFsTools(context.filesDir)
         return DshSessionManager(
             prepare = catalog.dshRuntime::prepare,

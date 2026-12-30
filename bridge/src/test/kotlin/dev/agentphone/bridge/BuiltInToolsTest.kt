@@ -71,6 +71,7 @@ class BuiltInToolsTest {
         assertEquals(null, app["sessionProcessAlive"])
         val opened = call("app_open", mapOf("packageName" to "example.app"))
         assertEquals(ref + mapOf("appId" to id.value, "state" to "READY", "windowId" to "w", "displayId" to 42,
+            "tier" to "tier4_container", "mode" to "container",
             "processAlive" to true, "processEvidence" to "guest_window_status"),
             opened.content["session"])
         assertEquals(opened, call("session_status", ref))

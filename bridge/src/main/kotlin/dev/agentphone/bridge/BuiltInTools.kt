@@ -70,7 +70,7 @@ internal fun ToolRegistry.registerLegacyCatalog(catalog: AppCatalogPort) {
 }
 
 internal fun ToolRegistry.registerApps(apps: AppManagerPort) {
-    add("apps_list", "先查容器应用。ready/installReady 表示装入与目录已就绪，不表示 guest 进程存活。sessionState 和 sessionProcessAlive 描述当前离屏会话的状态与可验证进程证据，NOT_OPEN 表示没有活动离屏会话，null 表示无可验证证据。跳过 isSelf 的 dsh。缺应用先 app_install，装入就绪后再 app_open。",
+    add("apps_list", "先查应用与可用层级。tier/availableTiers/hostInstalled：宿主已装应用默认 tier1_host_native（host_app_open+host_ui_* 操作，性能网络与宿主一致），容器登记为 tier4_container 回退（app_open+ui_*）。ready/installReady 表示装入与目录已就绪，不表示 guest 进程存活。sessionState 和 sessionProcessAlive 描述当前离屏会话状态，NOT_OPEN 表示没有活动离屏会话，null 表示无可验证证据。跳过 isSelf 的 dsh。选层前可调 tier_status。",
         SideEffect.READ_ONLY) {
         apps.list(10_000).encode { mapOf("apps" to it.map(::appMap)) }
     }

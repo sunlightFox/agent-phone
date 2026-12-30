@@ -78,7 +78,21 @@ internal class ContainerApps(
     private val installs = ConcurrentHashMap<String, InstallRecord>()
 
     override fun list(timeoutMillis: Long): PortResult<List<ContainerApp>> {
-        val rows = store.containerApps()
+        // Tier annotation (hybrid route G): a package also installed on the
+        // host can run Tier1 host-native (default, performance/network equal
+        // by construction); the container registration stays Tier4 fallback.
+        // hostInstalled=null means the probe could not verify, never guessed.
+        val rows = store.containerApps().map { row ->
+            val pkg = row.packageName
+            if (pkg == null || row.isSelf) row else {
+                val host = runCatching { findHost(pkg) }.getOrNull()
+                if (host != null) row.copy(
+                    tier = ExecutionTier.TIER1_HOST_NATIVE,
+                    availableTiers = listOf(ExecutionTier.TIER1_HOST_NATIVE, ExecutionTier.TIER4_CONTAINER),
+                    hostInstalled = true,
+                ) else row.copy(hostInstalled = false)
+            }
+        }
         val active = active()
         if (active == null) return PortResult(rows.map { it.copy(sessionState = "NOT_OPEN", sessionProcessAlive = null) })
         val checked = runCatching { sessions.status(active.lease, timeoutMillis.coerceIn(100, 200)) }.getOrNull()

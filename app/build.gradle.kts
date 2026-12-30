@@ -33,8 +33,8 @@ android {
         applicationId = "dev.agentphone"
         minSdk = 28
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.1.11"
+        versionCode = 13
+        versionName = "0.1.12"
     }
 
     packaging {
@@ -65,6 +65,8 @@ android {
 
     buildFeatures {
         compose = true
+        // Tier2 Shizuku UserService AIDL
+        aidl = true
     }
 
     compileOptions {
@@ -88,6 +90,9 @@ dependencies {
     implementation(project(":bridge"))
     implementation(project(":offscreen"))
     implementation(project(":probe-collector"))
+    // Tier2 Shizuku shell 权限桥（用户配对授权后启用，未授权时仅检测状态）
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.material3)

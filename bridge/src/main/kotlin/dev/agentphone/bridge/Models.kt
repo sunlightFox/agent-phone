@@ -129,7 +129,26 @@ data class PortResult<out T>(
     val isSuccess get() = code == null && sourceCode == null && value != null
 }
 data class OpenSessionRequest(val appId: AppId, val timeoutMillis: Long) { init { require(timeoutMillis > 0) } }
-data class SessionInfo(val lease: SessionLease, val appId: AppId, val state: SessionState, val windowId: String?, val displayId: Int?)
+
+/** Hybrid-tier execution layer (arch review 2026-12-30, route G).
+ *  Tier1 host-native+accessibility (default), Tier2 shell/Shizuku+VirtualDisplay
+ *  true background, Tier3 work-profile isolation, Tier4 Bcore container fallback.
+ *  Existing container sessions report Tier4 so capability differences stay explicit. */
+enum class ExecutionTier(val wire: String) {
+    TIER1_HOST_NATIVE("tier1_host_native"),
+    TIER2_SHELL_VD("tier2_shell_vd"),
+    TIER3_WORK_PROFILE("tier3_work_profile"),
+    TIER4_CONTAINER("tier4_container"),
+}
+enum class ExecutionMode(val wire: String) {
+    FOREGROUND("foreground"), SPLIT("split"), BACKGROUND_VD("background_vd"), CONTAINER("container"),
+}
+
+data class SessionInfo(
+    val lease: SessionLease, val appId: AppId, val state: SessionState, val windowId: String?, val displayId: Int?,
+    val tier: ExecutionTier = ExecutionTier.TIER4_CONTAINER,
+    val mode: ExecutionMode = ExecutionMode.CONTAINER,
+)
 
 data class InspectRequest(val lease: SessionLease, val windowId: String? = null, val cursor: String? = null, val maxNodes: Int = 256) { init { require(maxNodes > 0) } }
 data class WaitRequest(val lease: SessionLease, val predicate: NodePredicate, val timeoutMillis: Long) { init { require(timeoutMillis > 0) } }
@@ -214,6 +233,11 @@ data class ContainerApp(
     val sessionState: String? = null,
     /** True/false only when the active session status proves a live/dead endpoint. Null means unverified. */
     val sessionProcessAlive: Boolean? = null,
+    /** Best execution tier currently available for this app, and every tier it can run on.
+     *  Host-installed packages are Tier1-capable; container-registered ones keep Tier4. */
+    val tier: ExecutionTier = ExecutionTier.TIER4_CONTAINER,
+    val availableTiers: List<ExecutionTier> = listOf(ExecutionTier.TIER4_CONTAINER),
+    val hostInstalled: Boolean? = null,
 )
 
 enum class InstallSource { AUTO, HOST_REFERENCE, YINGYONGBAO, CHROME, APK_PATH }
