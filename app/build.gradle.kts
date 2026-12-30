@@ -1,3 +1,24 @@
+import java.io.FileInputStream
+import java.util.Properties
+
+// 固定签名：keystore 在仓外持久目录（~/workspace/agent-phone-signing/，600 权限，
+// 不进 git、不外发）。缺失时直接失败，禁止回退到各构建环境自动生成的 debug 证书，
+// 否则每版签名不同、真机无法覆盖装。可用 AGENT_PHONE_SIGNING_PROPERTIES 指向同一份配置。
+val signingCandidates = listOfNotNull(
+    System.getenv("AGENT_PHONE_SIGNING_PROPERTIES")?.let { File(it) },
+    System.getenv("HOME")?.let { File(it, "workspace/agent-phone-signing/signing.properties") },
+    File("/home/hatch/workspace/agent-phone-signing/signing.properties"),
+    File(System.getProperty("user.home"), "workspace/agent-phone-signing/signing.properties")
+)
+val signingPropsFile = signingCandidates.firstOrNull { it.isFile } ?: signingCandidates.first()
+if (!signingPropsFile.isFile) {
+    throw GradleException(
+        "缺少固定签名配置: $signingPropsFile 。请恢复仓外 agent-phone-signing 目录" +
+            "（keystore+signing.properties），不要用 debug 证书打包，否则签名变化无法覆盖装。"
+    )
+}
+val signingProps = Properties().apply { FileInputStream(signingPropsFile).use { load(it) } }
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -12,8 +33,8 @@ android {
         applicationId = "dev.agentphone"
         minSdk = 28
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.1.10"
+        versionCode = 12
+        versionName = "0.1.11"
     }
 
     packaging {
@@ -21,6 +42,24 @@ android {
             // ProcessBuilder 需要安装时提取的真实文件。保留钉死的 Node PIE 与依赖库原字节。
             useLegacyPackaging = true
             keepDebugSymbols += "**/arm64-v8a/*.so"
+        }
+    }
+
+    signingConfigs {
+        create("fixed") {
+            storeFile = File(signingProps.getProperty("storeFile"))
+            storePassword = signingProps.getProperty("storePassword")
+            keyAlias = signingProps.getProperty("keyAlias")
+            keyPassword = signingProps.getProperty("keyPassword")
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("fixed")
+        }
+        release {
+            signingConfig = signingConfigs.getByName("fixed")
         }
     }
 

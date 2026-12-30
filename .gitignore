@@ -5,3 +5,9 @@
 build/
 .gradle/
 local.properties
+
+# 固定签名材料绝不进仓（仓外 ~/workspace/agent-phone-signing/）
+*.keystore
+*.jks
+signing.properties
+keystore.properties
