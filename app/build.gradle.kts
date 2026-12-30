@@ -37,11 +37,28 @@ android {
         versionName = "0.1.16"
     }
 
+    // ABI flavor：arm64 真机正式包（dsh/Chrome 预装/libblackbox 均 arm64）；
+    // x64 模拟器冒烟包（x86_64 dsh 闭包借旧容器 v0.4.81 x64，libblackbox 借旧 x64
+    // 预编译，Chrome 预装 base.apk 不随包、应用宝下载包为 arm64 均如实报 ABI_MISMATCH）。
+    flavorDimensions += "abi"
+    productFlavors {
+        create("arm64") {
+            dimension = "abi"
+            ndk { abiFilters += "arm64-v8a" }
+        }
+        create("x64") {
+            dimension = "abi"
+            ndk { abiFilters += "x86_64" }
+            versionNameSuffix = "-x64emu"
+        }
+    }
+
     packaging {
         jniLibs {
             // ProcessBuilder 需要安装时提取的真实文件。保留钉死的 Node PIE 与依赖库原字节。
             useLegacyPackaging = true
             keepDebugSymbols += "**/arm64-v8a/*.so"
+            keepDebugSymbols += "**/x86_64/*.so"
         }
     }
 

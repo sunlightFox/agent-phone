@@ -1,7 +1,10 @@
-/app/src/main/assets/preinstalled/chrome/base.apk
-/app/src/main/assets/dsh/runtime.zip
-/app/src/main/assets/dsh/manifest.json
-/app/src/main/jniLibs/arm64-v8a/*.so
+/app/src/arm64/assets/preinstalled/chrome/base.apk
+/app/src/arm64/assets/dsh/runtime.zip
+/app/src/arm64/assets/dsh/manifest.json
+/app/src/arm64/jniLibs/arm64-v8a/*.so
+/app/src/x64/assets/dsh/runtime.zip
+/app/src/x64/assets/dsh/manifest.json
+/app/src/x64/jniLibs/x86_64/*.so
 build/
 .gradle/
 local.properties

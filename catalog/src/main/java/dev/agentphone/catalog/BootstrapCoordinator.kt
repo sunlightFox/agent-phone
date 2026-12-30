@@ -17,7 +17,7 @@ interface HostPackageProbe {
     fun unchanged(record: CatalogRecord): Boolean {
         val current = find(record.packageName ?: return false) ?: return false
         return record.matchesHost(current) &&
-            (record.appId != BuiltInApps.CHROME.appId || "arm64-v8a" in current.abis)
+            (record.appId != BuiltInApps.CHROME.appId || current.abis.any(::supportsAbi))
     }
 }
 
@@ -170,7 +170,7 @@ class BootstrapCoordinator(
 
     private fun hostStillValid(record: CatalogRecord): Boolean {
         val trusted = when (record.appId) {
-            BuiltInApps.CHROME.appId -> host.supportsAbi("arm64-v8a") &&
+            BuiltInApps.CHROME.appId -> chrome.chrome()?.abi?.let(host::supportsAbi) == true &&
                 record.signerSha256 == chrome.chrome()?.signingCertificateSha256
             BuiltInApps.QQ_DOWNLOADER.appId -> downloads.config(record.appId)?.let {
                 isValidMarketConfig(it) && it.signingCertificateSha256.equals(record.signerSha256, true)
@@ -188,7 +188,7 @@ class BootstrapCoordinator(
         if (pin.appId != record.appId || pin.packageName != record.packageName ||
             pin.sha256 != savedHash || pin.signingCertificateSha256 != record.signerSha256 ||
             pin.versionCode != record.versionCode || pin.versionName != record.versionName ||
-            pin.abi != "arm64-v8a" || !host.supportsAbi(pin.abi) || pin.licenseNote.isBlank()) return false
+            !host.supportsAbi(pin.abi) || pin.licenseNote.isBlank()) return false
         val stamp = record.apkStamp
         if (stamp != null && stamp == ApkStamp.read(chromeFile)) return true
         if (stamp == null && record.baseApkBytes != null && record.verifiedSha256 != null) return true
@@ -323,8 +323,9 @@ class BootstrapCoordinator(
             if (current.signerSha256 != expected) {
                 return failed(record, attempt, "SIGNATURE_MISMATCH", "宿主 Chrome 签名与清单不符")
             }
-            if ("arm64-v8a" !in current.abis || !host.supportsAbi("arm64-v8a")) {
-                return failed(record, attempt, "ABI_MISMATCH", "宿主 Chrome 未提供设备支持的 arm64-v8a")
+            if (current.abis.none(host::supportsAbi)) {
+                return failed(record, attempt, "ABI_MISMATCH",
+                    "宿主 Chrome 未提供设备支持的 ABI（包内 ${current.abis.joinToString().ifBlank { "未探测到" }}）")
             }
         }
         if (base.appId == BuiltInApps.QQ_DOWNLOADER.appId) {
@@ -353,6 +354,13 @@ class BootstrapCoordinator(
     }
     private fun processChrome(base: CatalogRecord, attempt: Int, silentRestore: Boolean = false) {
         val manifest = chrome.chrome()
+        // 预装包 ABI 与设备不符（如 x64 模拟器包不含 arm64 Chrome）时，
+        // 宿主同 ABI Chrome 仍可引用；两者皆无则如实报 ABI_MISMATCH 而非资产缺失。
+        if (manifest != null && !host.supportsAbi(manifest.abi) &&
+            host.find("com.android.chrome")?.abis?.none(host::supportsAbi) != false) {
+            return failed(base, attempt, "ABI_MISMATCH",
+                "Chrome 预装 ABI ${manifest.abi} 与设备不符，宿主也无同 ABI Chrome（模拟器 x64 包限制）")
+        }
         if (manifest != null && chrome.assetExists(manifest.assetPath)) {
             if (!silentRestore) set(base.copy(source = BootstrapSource.PREINSTALLED_PACKAGE), BootstrapPhase.VERIFYING, attempt)
             if (manifest.appId != BuiltInApps.CHROME.appId) {
@@ -360,7 +368,7 @@ class BootstrapCoordinator(
             }
             if (manifest.packageName != "com.android.chrome") { failed(base, attempt, "PACKAGE_MISMATCH",
                 "Chrome 清单 ${manifest.assetPath} 期望包名 com.android.chrome，实际 ${manifest.packageName}。请更新预装清单后点重试。"); return }
-            if (manifest.abi != "arm64-v8a" || !host.supportsAbi("arm64-v8a")) { failed(base, attempt, "ABI_MISMATCH", "Chrome 预装 ABI 与设备支持不符"); return }
+            if (!host.supportsAbi(manifest.abi)) { failed(base, attempt, "ABI_MISMATCH", "Chrome 预装 ABI ${manifest.abi} 与设备支持不符（模拟器 x64 包不含 arm64 Chrome 预装）"); return }
             if (manifest.licenseNote.isBlank()) { failed(base, attempt, "LICENSE_MISSING", "Chrome 预装清单缺少许可风险说明"); return }
             val directory = requireNotNull(chromeFile.parentFile)
             directory.mkdirs()
@@ -376,9 +384,9 @@ class BootstrapCoordinator(
                     return failed(base, attempt, "VERSION_MISMATCH",
                         "Chrome 预装 APK 版本与清单不符（清单 ${manifest.versionName} / ${manifest.versionCode}，APK ${archive.versionName ?: "未知"} / ${archive.versionCode}）")
                 }
-                if ("arm64-v8a" !in archive.abis) {
-                    val message = if (archive.abis.isEmpty()) "Chrome 预装 APK 未探到 arm64-v8a 原生库"
-                        else "Chrome 预装 APK 不含 arm64-v8a 原生库（检测到 ${archive.abis.joinToString()}）"
+                if (manifest.abi !in archive.abis) {
+                    val message = if (archive.abis.isEmpty()) "Chrome 预装 APK 未探到 ${manifest.abi} 原生库"
+                        else "Chrome 预装 APK 不含 ${manifest.abi} 原生库（检测到 ${archive.abis.joinToString()}）"
                     return failed(base, attempt, "ABI_MISMATCH", message)
                 }
                 atomicMove(apk, chromeFile)
@@ -403,8 +411,8 @@ class BootstrapCoordinator(
         if (manifest == null) { failed(base, attempt, "MANIFEST_MISSING", "宿主 Chrome 无预装清单可比对签名，无法核验 Google 签名"); return }
         if (hostPkg.signerSha256 != manifest.signingCertificateSha256) { failed(base, attempt, "SIGNATURE_MISMATCH",
             "宿主 Chrome 包 com.android.chrome 签名应为 ${manifest.signingCertificateSha256}，实际 ${hostPkg.signerSha256 ?: "无法读取"}。请检查宿主安装来源后点重试。"); return }
-        if ("arm64-v8a" !in hostPkg.abis || !host.supportsAbi("arm64-v8a")) { failed(base, attempt, "ABI_MISMATCH",
-            "宿主 Chrome 包 com.android.chrome 需要 arm64-v8a，实际 ABI=${hostPkg.abis.joinToString().ifBlank { "未探测到" }}，设备支持=${host.supportsAbi("arm64-v8a")}。请安装匹配版本后点重试。"); return }
+        if (hostPkg.abis.none(host::supportsAbi)) { failed(base, attempt, "ABI_MISMATCH",
+            "宿主 Chrome 包 com.android.chrome ABI=${hostPkg.abis.joinToString().ifBlank { "未探测到" }} 与设备不符。请安装匹配版本后点重试。"); return }
         ready(fromHost(base, hostPkg, "Chrome", BootstrapSource.HOST_REFERENCE), attempt)
     }
     private fun processMarket(base: CatalogRecord, attempt: Int) {

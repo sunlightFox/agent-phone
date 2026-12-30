@@ -2,12 +2,12 @@
 
 ## APK 资产组装
 
-dsh 是手机上唯一的 Agent。JS 闭包由 app/src/main/assets/dsh 随 APK 捆绑。构建前在仓根离线执行：
+dsh 是手机上唯一的 Agent。JS 闭包由 app/src/arm64/assets/dsh（x64 模拟器为 app/src/x64/assets/dsh，见 docs/X64-EMULATOR.md） 随 APK 捆绑。构建前在仓根离线执行：
 
     python3 scripts/build-dsh-assets.py
     python3 scripts/build-dsh-assets.py --verify
 
-Git 只跟踪组装脚本、seed 和资产目录说明。gitignore 排除生成的 runtime.zip、manifest.json 和 app/src/main/jniLibs/arm64-v8a/*.so。
+Git 只跟踪组装脚本、seed 和资产目录说明。gitignore 排除生成的 runtime.zip、manifest.json 和 app/src/arm64/jniLibs/arm64-v8a/*.so。
 
 源包优先使用 --source-zip PATH，其次取环境变量 DSH_RUNTIME_SOURCE_ZIP，默认查找旧容器的 ~/workspace/agent-container-v02/work/src-v107/app/src/arm64/assets/dsh-runtime.zip。源包 SHA-256 钉死为 a599544240b7354c7d9e3bdb957b3da064666a22758c3e1fb7863bace3554e64。脚本只使用 Python 3 标准库。源包缺失或摘要不符时退出，不联网下载。--allow-unpinned 仅跳过源 ZIP 摘要检查，Node 和依赖的摘要仍需匹配脚本固定值。--verify 无需源 ZIP，可复核 ZIP、manifest 与 JNI 文件数量、位置和 SHA-256。
 
@@ -17,7 +17,7 @@ Node MIT 原文在 LICENSE-node.txt，dsh 的 MIT 原文和依赖包 LICENSE/NOT
 
 ## final2 原生文件契约
 
-按 arm64-v8a 生成 manifest.json、runtime.zip 和 app/src/main/jniLibs/arm64-v8a/ 下的 10 个普通文件：libnode.so、libc++_shared.so、libcares.so、libcrypto.so、libicudata.so、libicui18n.so、libicuuc.so、libsqlite3.so、libssl.so、libz.so。ZIP 中不含 Node 或 lib/。manifest 的 nodePath 是 libnode.so，entryPath 是 node_modules/@deepseek-ai/dsh/lib/bin.js。entryPath、CA、executables 和其他闭包文件按路径、长度、SHA-256 记录在 ZIP 清单里。JNI 文件在 build-dsh-assets.py 固定十个摘要表中独立校验，避免生成清单用自身 SHA 证明自身正确。exec 位仅适用于 ZIP 内执行程序和 .node 原生模块。
+按 arm64-v8a 生成 manifest.json、runtime.zip 和 app/src/arm64/jniLibs/arm64-v8a/ 下的 10 个普通文件：libnode.so、libc++_shared.so、libcares.so、libcrypto.so、libicudata.so、libicui18n.so、libicuuc.so、libsqlite3.so、libssl.so、libz.so。ZIP 中不含 Node 或 lib/。manifest 的 nodePath 是 libnode.so，entryPath 是 node_modules/@deepseek-ai/dsh/lib/bin.js。entryPath、CA、executables 和其他闭包文件按路径、长度、SHA-256 记录在 ZIP 清单里。JNI 文件在 build-dsh-assets.py 固定十个摘要表中独立校验，避免生成清单用自身 SHA 证明自身正确。exec 位仅适用于 ZIP 内执行程序和 .node 原生模块。
 
 Node ELF 及依赖保留旧容器的原始 ELF 字节。原始 DT_NEEDED 包含 libcrypto.so.4、libssl.so.4、libicudata.so.79、libicui18n.so.79、libicuuc.so.79 和 libz.so.1。另在 filesDir/dsh/native-links 建这 7 个名称到 nativeLibraryDir 内文件的符号链接，其中 node 指向 libnode.so。其余 JNI 库本身已是无版本后缀名称。LD_LIBRARY_PATH 包含 nativeLibraryDir 和 native-links，PATH 包含这两个目录以及代次 bin。创建或核实任何链接失败都中止准备并带出路径和异常。
 
@@ -41,7 +41,7 @@ dsh 以普通桌面图标打开同进程的非导出 Web Activity。会话管理
 
 ## Muse 构建前步骤
 
-从仓根离线运行上述两条 Python 命令。第一条从固定 SHA 源 ZIP 生成 app/src/main/assets/dsh/runtime.zip、manifest.json 和 app/src/main/jniLibs/arm64-v8a 下 10 个文件。第二条复核落位与摘要。预期生成 libnode.so 和 9 个 *.so，不应出现 *.so.4 或 *.so.79 文件名；runtime.zip 中不应含 node 或 lib/。二进制原始字节应只进入 jniLibs，不进入 ZIP。Muse 负责运行脚本、独立构建测试并检查最终资产数字。资产说明见 app/src/main/assets/dsh/README.md。
+从仓根离线运行上述两条 Python 命令。第一条从固定 SHA 源 ZIP 生成 app/src/arm64/assets/dsh（x64 模拟器为 app/src/x64/assets/dsh，见 docs/X64-EMULATOR.md）/runtime.zip、manifest.json 和 app/src/arm64/jniLibs/arm64-v8a 下 10 个文件。第二条复核落位与摘要。预期生成 libnode.so 和 9 个 *.so，不应出现 *.so.4 或 *.so.79 文件名；runtime.zip 中不应含 node 或 lib/。二进制原始字节应只进入 jniLibs，不进入 ZIP。Muse 负责运行脚本、独立构建测试并检查最终资产数字。资产说明见 app/src/arm64/assets/dsh（x64 模拟器为 app/src/x64/assets/dsh，见 docs/X64-EMULATOR.md）/README.md。
 
 ## 真机验收
 

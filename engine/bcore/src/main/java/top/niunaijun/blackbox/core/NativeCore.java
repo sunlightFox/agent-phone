@@ -33,6 +33,11 @@ public class NativeCore {
 
     public static native void addIORule(String targetPath, String relocatePath);
 
+    // 仅声明、永不调用：x64 模拟器包借旧容器 v0.4.81 x86_64 libblackbox.so，
+    // 其 JNI_OnLoad 仍注册 hideXposed，缺声明会在 CheckJNI 下 abort。
+    // arm64 native 由当前源码编译、不注册此方法，调用即 UnsatisfiedLinkError。
+    public static native void hideXposed();
+
     public static native boolean disableHiddenApi();
     
     public static native boolean disableResourceLoading();

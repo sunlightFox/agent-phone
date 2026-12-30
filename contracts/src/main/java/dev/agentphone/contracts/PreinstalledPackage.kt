@@ -3,7 +3,7 @@ package dev.agentphone.contracts
 /**
  * 已随应用包提供、供 bootstrap 首启校验和装入的 APK 清单。
  * Chrome 实例的 [packageName] 必须为 `com.android.chrome`，签名必须是 Google 签名，
- * [abi] 必须与目标设备匹配 arm64。实际值由 bootstrap lane 下载并校验后填入，
+ * [abi] 必须与目标设备 ABI 匹配（arm64 真机 / x86_64 模拟器）。实际值由 bootstrap lane 下载并校验后填入，
  * 此契约不预先硬编码未经核实的哈希或版本。
  */
 data class PreinstalledPackageManifest(
