@@ -39,57 +39,32 @@ public class AttributionSourceUtils {
 
     
     public static void fixAttributionSourceUid(Object attributionSource) {
-        try {
-            if (attributionSource == null) return;
-            
-            Class<?> attributionSourceClass = attributionSource.getClass();
-            
-            
-            String[] uidFieldNames = {"mUid", "uid", "mCallingUid", "callingUid", "mSourceUid", "sourceUid"};
-            
-            for (String fieldName : uidFieldNames) {
-                try {
-                    java.lang.reflect.Field uidField = attributionSourceClass.getDeclaredField(fieldName);
-                    uidField.setAccessible(true);
-                    uidField.set(attributionSource, BlackBoxCore.getHostUid());
-                    Slog.d(TAG, "Fixed AttributionSource UID via field: " + fieldName);
-                    break;
-                } catch (NoSuchFieldException e) {
-                    
-                }
-            }
-            
-            
-            try {
-                java.lang.reflect.Method setUidMethod = attributionSourceClass.getDeclaredMethod("setUid", int.class);
-                setUidMethod.setAccessible(true);
-                setUidMethod.invoke(attributionSource, BlackBoxCore.getHostUid());
-                Slog.d(TAG, "Fixed AttributionSource UID via setter method");
-            } catch (Exception e) {
-                
-            }
-            
-            
-            String[] packageFieldNames = {"mPackageName", "packageName", "mSourcePackage", "sourcePackage"};
-            
-            for (String fieldName : packageFieldNames) {
-                try {
-                    java.lang.reflect.Field packageField = attributionSourceClass.getDeclaredField(fieldName);
-                    packageField.setAccessible(true);
-                    packageField.set(attributionSource, BlackBoxCore.getHostPkg());
-                    Slog.d(TAG, "Fixed AttributionSource package name via field: " + fieldName);
-                    break;
-                } catch (NoSuchFieldException e) {
-                    
-                }
-            }
-            
-        } catch (Exception e) {
-            Slog.w(TAG, "Error fixing AttributionSource UID: " + e.getMessage());
+        // Real layout is mAttributionSourceState{uid,packageName,next}; the
+        // old flat mUid/mPackageName lookup never matched and did nothing.
+        boolean changed = AttributionSourceFixer.fix(attributionSource,
+                BlackBoxCore.getHostUid(), BlackBoxCore.getHostPkg());
+        if (changed) {
+            Slog.d(TAG, "Fixed AttributionSource to host uid/pkg");
         }
     }
 
-    
+    /**
+     * Rewrite a context's own attribution source to the host identity.
+     * Used on (re)launch paths where the calling process runs as the host
+     * uid but its context may present a guest source uid, which the system
+     * rejects ("Calling uid ... doesn't match source uid ...").
+     */
+    public static void fixContextAttributionSource(android.content.Context context) {
+        if (context == null) return;
+        try {
+            java.lang.reflect.Method getter =
+                    context.getClass().getMethod("getAttributionSource");
+            fixAttributionSourceUid(getter.invoke(context));
+        } catch (Throwable ignored) {
+            // Older platform / wrapped context without attribution: nothing to fix.
+        }
+    }
+
     public static void fixAttributionSourceInBundle(Object bundle) {
         try {
             if (bundle == null) return;

@@ -105,27 +105,40 @@ public class IActivityManagerProxy extends ClassInvocationStub {
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
         try {
             return super.invoke(proxy, method, args);
-        } catch (SecurityException e) {
-            
-            String methodName = method.getName();
-            Slog.w(TAG, "ActivityManager invoke: SecurityException in " + methodName + ", returning safe default", e);
-            
-            
-            if (methodName.startsWith("set") || methodName.startsWith("update")) {
-                return null; 
-            } else if (methodName.startsWith("get") || methodName.startsWith("query")) {
-                return null; 
-            } else if (methodName.startsWith("start") || methodName.startsWith("bind")) {
-                return false; 
-            } else if (methodName.startsWith("stop") || methodName.startsWith("unbind")) {
-                return true; 
-            } else {
-                return null; 
+        } catch (Throwable e) {
+            Throwable cause = unwrap(e);
+            if (cause instanceof SecurityException) {
+                // Identity mismatches (guest component/uid presented under
+                // the host uid) must not reach the guest: native guests
+                // treat an unexpected SecurityException as fatal. Answer
+                // with the platform's ordinary failure value for the
+                // method's return type (bind* -> 0 "not bound", etc.).
+                Slog.w(TAG, "ActivityManager invoke: absorbing SecurityException in "
+                        + method.getName(), (SecurityException) cause);
+                return safeDefault(method.getReturnType());
             }
-        } catch (Exception e) {
-            Slog.e(TAG, "ActivityManager invoke: Unexpected error in " + method.getName(), e);
-            return super.invoke(proxy, method, args);
+            throw cause;
         }
+    }
+
+    static Throwable unwrap(Throwable e) {
+        while (e instanceof java.lang.reflect.InvocationTargetException
+                && e.getCause() != null) {
+            e = e.getCause();
+        }
+        return e;
+    }
+
+    static Object safeDefault(Class<?> returnType) {
+        if (returnType == boolean.class) return false;
+        if (returnType == int.class) return 0;
+        if (returnType == long.class) return 0L;
+        if (returnType == float.class) return 0f;
+        if (returnType == double.class) return 0d;
+        if (returnType == short.class) return (short) 0;
+        if (returnType == byte.class) return (byte) 0;
+        if (returnType == char.class) return (char) 0;
+        return null;
     }
 
     @ProxyMethod("getContentProvider")
@@ -224,6 +237,18 @@ public class IActivityManagerProxy extends ClassInvocationStub {
             String resolvedType = (String) args[2];
             ResolveInfo resolveInfo = BlackBoxCore.getBPackageManager().resolveService(intent, 0, resolvedType, BActivityThread.getUserId());
             if (resolveInfo == null) {
+                String targetPkg = intent == null ? null
+                        : intent.getComponent() != null
+                                ? intent.getComponent().getPackageName()
+                                : intent.getPackage();
+                if (BindServicePolicy.isGuestOwned(targetPkg,
+                        BActivityThread.getAppPackageName(), false)) {
+                    // Original call would present the guest's non-exported
+                    // component under the host uid -> SecurityException.
+                    top.niunaijun.blackbox.EngineDiag.log("compat",
+                            "stage=start_service_absorbed target=" + targetPkg);
+                    return null;
+                }
                 return method.invoke(who, args);
             }
 
@@ -339,61 +364,115 @@ public class IActivityManagerProxy extends ClassInvocationStub {
     }
 
     public static Object BindServiceCommon(Object who, Method method, Object[] args,int callingPackageIndex) throws Throwable {
+        Intent intent = args != null && args.length > 2 ? (Intent) args[2] : null;
+        if (intent == null) {
+            return BindServicePolicy.ABSORBED_RESULT;
+        }
+        String resolvedType = (String) args[3];
+        IServiceConnection connection = (IServiceConnection) args[4];
+        String targetPkg = intent.getComponent() != null
+                ? intent.getComponent().getPackageName() : intent.getPackage();
+        String guestPkg = BActivityThread.getAppPackageName();
+        boolean systemInvoked = false;
+        boolean resolvedInGuest = false;
         try {
-            Intent intent = (Intent) args[2];
-            String resolvedType = (String) args[3];
-            IServiceConnection connection = (IServiceConnection) args[4];
-
-            
-            if (intent == null) {
-                Slog.w(TAG, "BindServiceCommon: Intent is null, proceeding with original call");
-                return method.invoke(who, args);
-            }
-
-            
-
             int userId = intent.getIntExtra("_B_|_UserId", -1);
             userId = userId == -1 ? BActivityThread.getUserId() : userId;
-            ResolveInfo resolveInfo = BlackBoxCore.getBPackageManager().resolveService(intent, 0, resolvedType, userId);
-            if (resolveInfo != null || AppSystemEnv.isOpenPackage(intent.getComponent())) {
-                Intent proxyIntent = BlackBoxCore.getBActivityManager().bindService(intent,
+            ResolveInfo resolveInfo = BlackBoxCore.getBPackageManager()
+                    .resolveService(intent, 0, resolvedType, userId);
+            resolvedInGuest = resolveInfo != null;
+            boolean openPackage = AppSystemEnv.isOpenPackage(intent.getComponent());
+            Intent proxyIntent = null;
+            if (resolvedInGuest || openPackage) {
+                proxyIntent = BlackBoxCore.getBActivityManager().bindService(intent,
                         connection == null ? null : connection.asBinder(),
                         resolvedType,
                         userId);
-                if (connection != null) {
-                    if (intent.getComponent() == null && resolveInfo != null) {
-                        intent.setComponent(new ComponentName(resolveInfo.serviceInfo.packageName, resolveInfo.serviceInfo.name));
+            }
+            String proxyPkg = proxyIntent != null && proxyIntent.getComponent() != null
+                    ? proxyIntent.getComponent().getPackageName() : null;
+            BindServicePolicy.Decision decision = BindServicePolicy.decide(
+                    targetPkg, guestPkg, BlackBoxCore.getHostPkg(),
+                    resolvedInGuest, openPackage, proxyPkg);
+            switch (decision) {
+                case ABSORB:
+                    // Guest-owned (incl. isolated/sandboxed child-process
+                    // services) but no host stub could be produced, e.g.
+                    // server frozen after HOME or resolve throttled. The
+                    // original component must never reach the system under
+                    // the host uid: that SecurityException is FATAL to
+                    // native guests. Answer "not bound" locally.
+                    top.niunaijun.blackbox.EngineDiag.log("compat",
+                            "stage=bind_absorbed_no_stub target=" + targetPkg
+                                    + " component=" + intent.getComponent()
+                                    + " resolvedInGuest=" + resolvedInGuest
+                                    + " process=" + BActivityThread.getAppProcessName());
+                    return BindServicePolicy.ABSORBED_RESULT;
+                case PROXY_STUB:
+                    if (connection != null) {
+                        if (intent.getComponent() == null && resolveInfo != null) {
+                            intent.setComponent(new ComponentName(
+                                    resolveInfo.serviceInfo.packageName,
+                                    resolveInfo.serviceInfo.name));
+                        }
+                        IServiceConnection proxy =
+                                ServiceConnectionDelegate.createProxy(connection, intent);
+                        args[4] = proxy;
+                        WeakReference<?> weakReference = BRLoadedApkServiceDispatcherInnerConnection
+                                .get(connection).mDispatcher();
+                        if (weakReference != null) {
+                            BRLoadedApkServiceDispatcher.get(weakReference.get())
+                                    ._set_mConnection(proxy);
+                        }
                     }
-                    IServiceConnection proxy = ServiceConnectionDelegate.createProxy(connection, intent);
-                    args[4] = proxy;
-
-                    WeakReference<?> weakReference = BRLoadedApkServiceDispatcherInnerConnection.get(connection).mDispatcher();
-                    if (weakReference != null) {
-                        BRLoadedApkServiceDispatcher.get(weakReference.get())._set_mConnection(proxy);
-                    }
-                }
-
-                
-                if (proxyIntent != null && proxyIntent.getComponent() != null && 
-                    proxyIntent.getComponent().getPackageName().equals(BlackBoxCore.getHostPkg())){
                     int flagsIndex = getFlagsIndex(args);
                     if (flagsIndex >= 0) {
                         int flags = MethodParameterUtils.toInt(args[flagsIndex]);
                         flags &= ~Context.BIND_EXTERNAL_SERVICE;
                         args[flagsIndex] = flags;
                     }
-                }
-                args[callingPackageIndex] = BlackBoxCore.getHostPkg();
-
-                if (proxyIntent != null) {
+                    if (callingPackageIndex >= 0 && callingPackageIndex < args.length) {
+                        args[callingPackageIndex] = BlackBoxCore.getHostPkg();
+                    }
                     args[2] = proxyIntent;
+                    systemInvoked = true;
                     return method.invoke(who, args);
+                default: // PASSTHROUGH_ORIGINAL: host/open/external/implicit
+                    systemInvoked = true;
+                    return method.invoke(who, args);
+            }
+        } catch (Throwable e) {
+            Throwable cause = unwrap(e);
+            if (cause instanceof SecurityException) {
+                Slog.w(TAG, "BindServiceCommon: absorbing SecurityException target="
+                        + targetPkg, (SecurityException) cause);
+                top.niunaijun.blackbox.EngineDiag.log("compat",
+                        "stage=bind_absorbed_security target=" + targetPkg
+                                + " component=" + intent.getComponent());
+                return BindServicePolicy.ABSORBED_RESULT;
+            }
+            if (!systemInvoked
+                    && !BindServicePolicy.isGuestOwned(targetPkg, guestPkg, resolvedInGuest)) {
+                // Proxy machinery failed before any system call for a
+                // genuinely external target: one original attempt is safe.
+                // Guest-owned targets never fall back to the original call.
+                Slog.e(TAG, "BindServiceCommon: proxy failed, passthrough target="
+                        + targetPkg, cause);
+                try {
+                    return method.invoke(who, args);
+                } catch (Throwable retryError) {
+                    if (unwrap(retryError) instanceof SecurityException) {
+                        return BindServicePolicy.ABSORBED_RESULT;
+                    }
+                    throw unwrap(retryError);
                 }
             }
-            return method.invoke(who, args);
-        } catch (Exception e) {
-            Slog.e(TAG, "BindServiceCommon: Unexpected error", e);
-            return method.invoke(who, args);
+            if (BindServicePolicy.isGuestOwned(targetPkg, guestPkg, resolvedInGuest)) {
+                Slog.e(TAG, "BindServiceCommon: absorbing failure for guest-owned target="
+                        + targetPkg, cause);
+                return BindServicePolicy.ABSORBED_RESULT;
+            }
+            throw cause;
         }
     }
 

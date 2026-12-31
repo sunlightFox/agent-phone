@@ -327,6 +327,12 @@ public class ActivityStack {
                 ? options.getInt(BlackBoxCore.LEASE_DISPLAY, android.view.Display.DEFAULT_DISPLAY)
                 : android.view.Display.DEFAULT_DISPLAY;
         BProcessManagerService processes = BProcessManagerService.get();
+        // Relaunch identity: this process calls the system as the host uid;
+        // if its context presents a guest attribution source uid the system
+        // rejects pull-up/start with "Calling uid ... doesn't match source
+        // uid ..." (ams_-5). Rewrite to the host identity up front.
+        top.niunaijun.blackbox.utils.AttributionSourceUtils
+                .fixContextAttributionSource(BlackBoxCore.getContext());
         try {
             ProcessRecord target = processes.startProcessLocked(activityInfo.packageName, activityInfo.processName,
                     userId, -1, Binder.getCallingPid(), created -> record.processRecord = created);
@@ -343,6 +349,36 @@ public class ActivityStack {
             // Default display only; window redirect happens in-guest.
             BlackBoxCore.getContext().startActivity(shadow);
             return 0;
+        } catch (SecurityException error) {
+            // One retry after re-fixing attribution identity; a second
+            // failure falls through to the ordinary -5 below.
+            top.niunaijun.blackbox.utils.AttributionSourceUtils
+                    .fixContextAttributionSource(BlackBoxCore.getContext());
+            EngineDiag.log("ams", "stage=new_task_security_retry pkg="
+                    + activityInfo.packageName, error);
+            try {
+                ProcessRecord target = processes.startProcessLocked(
+                        activityInfo.packageName, activityInfo.processName,
+                        userId, -1, Binder.getCallingPid(),
+                        created -> record.processRecord = created);
+                if (target == null) throw error;
+                ProxyActivityRecord stub = new ProxyActivityRecord(
+                        userId, activityInfo, intent, record);
+                Intent shadow = getStartStubActivityIntentInner(
+                        intent, target.bpid, userId, stub, activityInfo);
+                shadow.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+                        | Intent.FLAG_ACTIVITY_NEW_DOCUMENT
+                        | Intent.FLAG_ACTIVITY_NEW_TASK | launchMode);
+                BlackBoxCore.getContext().startActivity(shadow);
+                return 0;
+            } catch (RuntimeException retryError) {
+                synchronized (mLaunchingActivities) { mLaunchingActivities.remove(record); }
+                mHandler.removeMessages(LAUNCH_TIME_OUT, record);
+                if (record.processRecord != null) processes.stopIfCurrent(record.processRecord, "new_task_failed");
+                Log.e(TAG, "Guest Activity rejected", retryError);
+                EngineDiag.log("ams", "stage=new_task_failed pkg=" + activityInfo.packageName, retryError);
+                return -5;
+            }
         } catch (RuntimeException error) {
             synchronized (mLaunchingActivities) { mLaunchingActivities.remove(record); }
             mHandler.removeMessages(LAUNCH_TIME_OUT, record);

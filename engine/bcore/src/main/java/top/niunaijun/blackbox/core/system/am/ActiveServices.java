@@ -95,7 +95,10 @@ public class ActiveServices {
     public Intent bindService(Intent intent, final IBinder binder, String resolvedType, int userId) {
         ResolveInfo resolveInfo = resolveService(intent, resolvedType, userId);
         if (resolveInfo == null)
-            return intent;
+            // Never hand the original guest intent back: the caller would
+            // mistake it for a stub and present the guest's non-exported
+            // component to the system under the host uid.
+            return null;
         ServiceInfo serviceInfo = resolveInfo.serviceInfo;
         ProcessRecord processRecord = BProcessManagerService.get().startProcessLocked(
                 serviceInfo.packageName,

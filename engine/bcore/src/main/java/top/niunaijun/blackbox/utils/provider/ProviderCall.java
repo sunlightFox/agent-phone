@@ -22,6 +22,10 @@ public class ProviderCall {
     }
 
     public static Bundle call(String authority, Context context, String method, String arg, Bundle bundle, int retryCount) throws IllegalAccessException {
+        // Provider calls validate the context attribution source against
+        // the calling (host) uid; a guest source uid is rejected.
+        top.niunaijun.blackbox.utils.AttributionSourceUtils
+                .fixContextAttributionSource(context);
         Uri uri = Uri.parse("content://" + authority);
         return ContentProviderCompat.call(context, uri, method, arg, bundle, retryCount);
     }

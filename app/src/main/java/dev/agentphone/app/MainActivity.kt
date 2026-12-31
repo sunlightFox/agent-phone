@@ -27,6 +27,7 @@ import dev.agentphone.engine.api.InstallRequest
 import dev.agentphone.engine.api.OpenMode
 import dev.agentphone.engine.api.EngineStatus
 import dev.agentphone.offscreen.GuestCrashLog
+import dev.agentphone.offscreen.OffscreenDiag
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
@@ -37,6 +38,11 @@ class MainActivity : ComponentActivity() {
     private var manualWatchToken = 0L
     @Volatile private var hostVisible = false
     private var pendingManualFailure: Pair<LaunchRequest, LaunchResult.Failed>? = null
+    // Watcher failure dialog currently presented. It must never survive
+    // the host losing the foreground: left in the window stack above a
+    // guest that fronts afterwards, it intercepts/obscures guest touch
+    // input (tap dead) while key focus belongs to the guest.
+    private var presentedManualFailure: Pair<LaunchRequest, LaunchResult.Failed>? = null
     companion object {
         private var engineAdapter: SingleAdapterEngine? = null
         private var bcoreBridge: BcoreBridge? = null
@@ -111,9 +117,15 @@ class MainActivity : ComponentActivity() {
                 }?.let { diagnostic ->
                     LaunchResultDialog(
                         diagnostic,
-                        onDismiss = { launchDialogResult = null; launchDialogRetry = null },
+                        onDismiss = {
+                            launchDialogResult = null; launchDialogRetry = null
+                            presentedManualFailure = null
+                        },
                         onRetry = launchDialogRetry?.let { retry ->
-                            { launchDialogResult = null; launchDialogRetry = null; retry() }
+                            {
+                                launchDialogResult = null; launchDialogRetry = null
+                                presentedManualFailure = null; retry()
+                            }
                         },
                     )
                 }
@@ -128,16 +140,41 @@ class MainActivity : ComponentActivity() {
             pendingManualFailure = null
             // Drop stale failures when the guest window is actually alive;
             // presenting one would overlay and block manual guest input.
-            val alive = runCatching {
-                AppServices.get(applicationContext).manualWindowAlive(request.appId)
-            }.getOrDefault(false)
-            if (!alive) presentManualFailure(request, failure)
+            if (!guestWindowAlive(request.appId)) {
+                presentManualFailure(request, failure)
+            } else {
+                OffscreenDiag.log("app", "stage=manual_failure_dialog action=drop_alive_on_resume app=${request.appId}")
+            }
         }
     }
 
     override fun onPause() {
         hostVisible = false
+        // The host is leaving the foreground (typically the guest just
+        // fronted). A presented watcher-failure dialog would stay in the
+        // window stack above the guest and intercept/obscure its touch
+        // input while remaining invisible itself. Withdraw the dialog
+        // window now; onResume re-checks guest evidence before any
+        // re-presentation on the desktop.
+        presentedManualFailure?.let { presented ->
+            presentedManualFailure = null
+            pendingManualFailure = presented
+            launchDialogResult = null
+            launchDialogRetry = null
+            OffscreenDiag.log("app", "stage=manual_failure_dialog action=withdraw_on_pause app=${presented.first.appId}")
+        }
         super.onPause()
+    }
+
+    /** Real guest-window evidence: manual registry or bridge lifecycle snapshot on display 0. */
+    private fun guestWindowAlive(appId: AppId): Boolean {
+        val manualAlive = runCatching {
+            AppServices.get(applicationContext).manualWindowAlive(appId)
+        }.getOrDefault(false)
+        if (manualAlive) return true
+        return runCatching {
+            bcoreBridgeFor(this).guestManualEvidence(appId)?.onDefaultDisplay == true
+        }.getOrDefault(false)
     }
 
     private fun showLaunchResult(result: LaunchResult, services: AppServices, request: LaunchRequest) {
@@ -159,42 +196,74 @@ class MainActivity : ComponentActivity() {
         val started = SystemClock.uptimeMillis()
         val logStart = runCatching { File(filesDir, "logs/engine.log").length() }.getOrDefault(0L)
         var delay = ManualOpenRecovery.INITIAL_POLL_MS
+        var failureHandled = false
         fun poll() {
             if (token != manualWatchToken || isFinishing || isDestroyed) return
             val elapsed = SystemClock.uptimeMillis() - started
-            val outcome = ManualOpenRecovery.evaluate(
-                manualEvidence(services, request.appId, logStart), elapsed)
+            val evidence = manualEvidence(services, request.appId, logStart)
+            val outcome = ManualOpenRecovery.evaluate(evidence, elapsed)
             when (outcome) {
                 ManualOpenRecovery.Outcome.WAIT -> {
                     delay = ManualOpenRecovery.nextPollDelay(delay)
                     mainHandler.postDelayed(::poll, delay)
                 }
-                ManualOpenRecovery.Outcome.READY,
+                ManualOpenRecovery.Outcome.READY -> {
+                    // Guest came up after all (possibly after a failure
+                    // dialog was presented during its slow cold start):
+                    // withdraw the dialog/pending failure so no host
+                    // window remains above the guest intercepting touch.
+                    if (presentedManualFailure?.first?.appId == request.appId) {
+                        presentedManualFailure = null
+                        launchDialogResult = null
+                        launchDialogRetry = null
+                        OffscreenDiag.log("app", "stage=manual_failure_dialog action=dismiss_alive app=${request.appId} elapsedMs=$elapsed")
+                    }
+                    if (pendingManualFailure?.first?.appId == request.appId) {
+                        pendingManualFailure = null
+                        OffscreenDiag.log("app", "stage=manual_failure_dialog action=drop_pending_alive app=${request.appId} elapsedMs=$elapsed")
+                    }
+                }
                 ManualOpenRecovery.Outcome.USER_LEFT -> Unit
                 ManualOpenRecovery.Outcome.GUEST_CRASHED,
                 ManualOpenRecovery.Outcome.CRASH_FUSE_OPEN,
                 ManualOpenRecovery.Outcome.WINDOW_TIMEOUT -> {
-                    // Do not interrupt a guest that already took the physical
-                    // screen. The host is resumed only after that transition.
-                    val code = when (outcome) {
-                        ManualOpenRecovery.Outcome.GUEST_CRASHED -> "GUEST_CRASHED"
-                        ManualOpenRecovery.Outcome.CRASH_FUSE_OPEN -> "CRASH_FUSE_OPEN"
-                        else -> "WINDOW_TIMEOUT"
+                    if (!failureHandled) {
+                        failureHandled = true
+                        val code = when (outcome) {
+                            ManualOpenRecovery.Outcome.GUEST_CRASHED -> "GUEST_CRASHED"
+                            ManualOpenRecovery.Outcome.CRASH_FUSE_OPEN -> "CRASH_FUSE_OPEN"
+                            else -> "WINDOW_TIMEOUT"
+                        }
+                        val failure = LaunchResult.Failed(
+                            request.appId, code,
+                            "手动打开已接受，但在 ${elapsed}ms 内未确认 guest 进程和窗口。请点击重试。",
+                        )
+                        // Decide with fresh evidence: a guest that came up
+                        // after the crash evidence must not get a modal
+                        // host dialog over it intercepting manual touch
+                        // input, and a dialog must never be presented
+                        // while the host is not the foreground window.
+                        val now = manualEvidence(services, request.appId, logStart)
+                        when (ManualOpenRecovery.dialogAction(now, hostVisible)) {
+                            ManualOpenRecovery.DialogAction.DISMISS_ALIVE ->
+                                OffscreenDiag.log("app", "stage=manual_failure_dialog action=skip_alive app=${request.appId} code=$code elapsedMs=$elapsed")
+                            ManualOpenRecovery.DialogAction.DEFER -> {
+                                pendingManualFailure = request to failure
+                                OffscreenDiag.log("app", "stage=manual_failure_dialog action=defer app=${request.appId} code=$code elapsedMs=$elapsed")
+                            }
+                            ManualOpenRecovery.DialogAction.PRESENT -> {
+                                presentManualFailure(request, failure)
+                                OffscreenDiag.log("app", "stage=manual_failure_dialog action=present app=${request.appId} code=$code elapsedMs=$elapsed")
+                            }
+                        }
                     }
-                    val failure = LaunchResult.Failed(
-                        request.appId, code,
-                        "手动打开已接受，但在 ${elapsed}ms 内未确认 guest 进程和窗口。请点击重试。",
-                    )
-                    // Recheck at presentation time: a guest that came up
-                    // after the crash evidence must not get a modal host
-                    // dialog over it intercepting manual touch input.
-                    val now = manualEvidence(services, request.appId, logStart)
-                    if (now.processAlive && now.windowVisible) {
-                        Unit
-                    } else if (!hostVisible) {
-                        pendingManualFailure = request to failure
-                    } else {
-                        presentManualFailure(request, failure)
+                    // Keep watching (bounded) after presenting/deferring:
+                    // a guest that fronts later must get the dialog
+                    // withdrawn (READY branch / onPause), not left above
+                    // it eating touches for the rest of the session.
+                    if (elapsed < ManualOpenRecovery.PROCESS_ALIVE_TIMEOUT_MS) {
+                        delay = ManualOpenRecovery.nextPollDelay(delay)
+                        mainHandler.postDelayed(::poll, delay)
                     }
                 }
             }
@@ -214,14 +283,17 @@ class MainActivity : ComponentActivity() {
         val fuseOpen = pkg != null && log.lineSequence().any {
             it.contains("stage=crash_fuse_open") && it.contains("pkg=$pkg")
         }
-        // Real evidence: guest Activity resumed in manual window registry,
-        // or bridge reports guest on default display. (Previous reflective
-        // guestActivity lookup targeted a nonexistent method and always
-        // reported no process, timing out every manual open.)
+        // Real evidence, split by strength: a resumed guest Activity in
+        // the manual registry proves both; the bridge lifecycle snapshot
+        // proves a live process, and display 0 proves its window is on
+        // the physical screen. No window-focus requirement: a failure
+        // dialog presented during a slow cold start steals focus, which
+        // would keep the evidence from ever turning READY and leave the
+        // dialog above the guest intercepting its touch input.
         val manualAlive = services.manualWindowAlive(appId)
-        val onDefault = runCatching { bcoreBridgeFor(this).guestOnDefaultDisplay(appId) }.getOrNull() == true
-        val processAlive = manualAlive || onDefault
-        val windowVisible = manualAlive || onDefault
+        val bridge = runCatching { bcoreBridgeFor(this).guestManualEvidence(appId) }.getOrNull()
+        val processAlive = manualAlive || bridge?.processAlive == true
+        val windowVisible = manualAlive || bridge?.onDefaultDisplay == true
         return ManualOpenRecovery.Evidence(
             processAlive = processAlive,
             windowVisible = windowVisible,
@@ -235,6 +307,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun presentManualFailure(request: LaunchRequest, failure: LaunchResult.Failed) {
+        presentedManualFailure = request to failure
         launchDialogRetry = {
             enqueueLaunch(AppServices.get(applicationContext), request, WeakReference(this))
         }

@@ -158,19 +158,10 @@ public class IAttributionSourceProxy extends ClassInvocationStub {
         }
         
         private void fixAttributionSourceUid(Object attributionSource) {
-            try {
-                
-                Class<?> attributionSourceClass = attributionSource.getClass();
-                Method setUidMethod = attributionSourceClass.getDeclaredMethod("setUid", int.class);
-                setUidMethod.setAccessible(true);
-                setUidMethod.invoke(attributionSource, BlackBoxCore.getHostUid());
-                
-                Slog.d(TAG, "Fixed AttributionSource UID to: " + BlackBoxCore.getHostUid());
-            } catch (Exception e) {
-                Slog.w(TAG, "Could not fix AttributionSource UID: " + e.getMessage());
-            }
+            top.niunaijun.blackbox.utils.AttributionSourceUtils
+                    .fixAttributionSourceUid(attributionSource);
         }
-        
+
         private Object createSafeAttributionSource(int uid, String packageName) {
             try {
                 Class<?> attributionSourceClass = Class.forName("android.content.AttributionSource");

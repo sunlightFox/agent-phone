@@ -332,6 +332,32 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
         }
     }
 
+    /** Lifecycle evidence for the manual-open watcher, split by strength. */
+    data class GuestManualEvidence(val processAlive: Boolean, val onDefaultDisplay: Boolean)
+
+    /**
+     * Manual-open evidence without a window-focus requirement. The
+     * guestActivity snapshot exists only while a guest Activity is
+     * resumed, so its presence proves a live process; displayId==0
+     * proves its window is on the physical screen. Requiring focus
+     * here is self-defeating: a host failure dialog presented during a
+     * slow cold start steals focus, the evidence then never turns
+     * READY, and the dialog is never withdrawn from above the guest.
+     * Null means unknown (no package/service), not dead.
+     */
+    fun guestManualEvidence(appId: AppId): GuestManualEvidence? {
+        val pkg = packages[appId]?.identity?.packageName ?: return null
+        return try {
+            val service = BlackBoxCore.getBActivityManager().service ?: return null
+            val info = service.guestActivity(pkg, USER)
+                ?: return GuestManualEvidence(processAlive = false, onDefaultDisplay = false)
+            GuestManualEvidence(
+                processAlive = true,
+                onDefaultDisplay = info.getInt("displayId", -1) == 0,
+            )
+        } catch (_: Throwable) { null }
+    }
+
     /** True only when lifecycle evidence says the guest currently owns a physical display-0 window. */
     fun guestOnDefaultDisplay(appId: AppId): Boolean? {
         val pkg = packages[appId]?.identity?.packageName ?: return null
