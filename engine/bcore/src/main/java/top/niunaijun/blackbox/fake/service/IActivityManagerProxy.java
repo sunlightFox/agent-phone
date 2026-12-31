@@ -36,6 +36,7 @@ import top.niunaijun.blackbox.entity.am.RunningAppProcessInfo;
 import top.niunaijun.blackbox.entity.am.RunningServiceInfo;
 import top.niunaijun.blackbox.fake.delegate.ContentProviderDelegate;
 import top.niunaijun.blackbox.fake.delegate.InnerReceiverDelegate;
+import top.niunaijun.blackbox.fake.delegate.ExternalServiceConnectionDelegate;
 import top.niunaijun.blackbox.fake.delegate.ServiceConnectionDelegate;
 import top.niunaijun.blackbox.fake.frameworks.BActivityManager;
 import top.niunaijun.blackbox.fake.frameworks.BPackageManager;
@@ -481,6 +482,38 @@ public class IActivityManagerProxy extends ClassInvocationStub {
                     }
                     rewriteGuestPackageExtras(intent, guestPkg,
                             BlackBoxCore.getHostPkg());
+                    // Bind-intent absorption is not enough for broker
+                    // services: the client package is also carried in
+                    // the first request parcelable, built by the guest
+                    // client library after bind. Wrap the connection
+                    // so the delivered service binder absorbs identity
+                    // at transaction level (ExternalBinderIdentity).
+                    if (connection != null && guestPkg != null
+                            && !guestPkg.equals(BlackBoxCore.getHostPkg())) {
+                        IServiceConnection externalProxy =
+                                ExternalServiceConnectionDelegate.createProxy(
+                                        connection, guestPkg,
+                                        BlackBoxCore.getHostPkg());
+                        if (externalProxy != connection) {
+                            args[4] = externalProxy;
+                            try {
+                                WeakReference<?> weakReference =
+                                        BRLoadedApkServiceDispatcherInnerConnection
+                                                .get(connection).mDispatcher();
+                                if (weakReference != null) {
+                                    BRLoadedApkServiceDispatcher
+                                            .get(weakReference.get())
+                                            ._set_mConnection(externalProxy);
+                                }
+                            } catch (Throwable ignored) {
+                                // Unbind mapping below still resolves the
+                                // wrapper from the original connection.
+                            }
+                            top.niunaijun.blackbox.EngineDiag.log("compat",
+                                    "stage=external_bind_wrapped target="
+                                            + targetPkg);
+                        }
+                    }
                     systemInvoked = true;
                     return method.invoke(who, args);
             }
@@ -693,6 +726,15 @@ public class IActivityManagerProxy extends ClassInvocationStub {
             if (delegate != null) {
                 delegate.resetConnectedState();
                 args[0] = delegate;
+            } else {
+                // External binds were registered with the system under
+                // the identity-absorbing connection wrapper.
+                ExternalServiceConnectionDelegate externalDelegate =
+                        ExternalServiceConnectionDelegate.getDelegate(
+                                iServiceConnection.asBinder());
+                if (externalDelegate != null) {
+                    args[0] = externalDelegate;
+                }
             }
             return method.invoke(who, args);
         }

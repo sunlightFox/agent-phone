@@ -184,8 +184,62 @@ public class ActivityStack {
         if (taskRecord == null || taskRecord.needNewTask()) {
             return startActivityInNewTaskLocked(userId, intent, activityInfo, resultTo, launchModeFlags, options);
         }
-        
-        mAms.moveTaskToFront(taskRecord.id, 0);
+
+        boolean hasForegroundLease = options != null
+                && options.containsKey(BlackBoxCore.LEASE_DISPLAY)
+                && options.getInt(BlackBoxCore.LEASE_DISPLAY, -1)
+                        == android.view.Display.DEFAULT_DISPLAY;
+        ActivityRecord existingTop = taskRecord.getTopActivityRecord();
+        boolean rootIntentEquals = ComponentUtils.intentFilterEquals(
+                taskRecord.rootIntent, intent);
+        EngineDiag.log("ams", "stage=existing_task pkg=" + activityInfo.packageName
+                + " task=" + taskRecord.id
+                + " top=" + (existingTop == null ? null : existingTop.component)
+                + " launchMode=" + activityInfo.launchMode
+                + " rootEquals=" + rootIntentEquals
+                + " foregroundLease=" + hasForegroundLease
+                + " taskDisplay=" + taskRecord.displayId);
+        if (existingTop != null
+                && LauncherRelaunchPolicy.isLauncherRelaunch(
+                        intent.getAction(), intent.getCategories(),
+                        rootIntentEquals, hasForegroundLease)) {
+            // Desktop-icon relaunch of a live guest task (e.g. after
+            // HOME): native semantics bring the task front and deliver
+            // the intent to the root/top activity. Stacking a fresh
+            // launcher instance instead forwards into the existing
+            // singleTask activity, gets cleared, and the guest task
+            // never returns to the foreground.
+            boolean broughtToFront = bringTaskToFront(taskRecord);
+            ActivityRecord target = null;
+            synchronized (taskRecord.activities) {
+                for (ActivityRecord activity : taskRecord.activities) {
+                    if (!activity.finished) {
+                        target = activity;
+                        break;
+                    }
+                }
+            }
+            if (target == null) target = existingTop;
+            EngineDiag.log("ams", "stage=reopen_launcher task=" + taskRecord.id
+                    + " deliverTo=" + target.component
+                    + " top=" + existingTop.component);
+            boolean delivered = deliverNewIntentLocked(target, new Intent(intent));
+            if (broughtToFront && delivered) {
+                return 0;
+            }
+            // Do not mask a failed reopen as success: fall through to the
+            // normal start path, which can still surface a real error.
+            EngineDiag.log("ams", "stage=reopen_launcher_fallback task=" + taskRecord.id
+                    + " broughtToFront=" + broughtToFront + " delivered=" + delivered);
+        }
+        if (hasForegroundLease
+                || taskRecord.displayId == android.view.Display.DEFAULT_DISPLAY) {
+            bringTaskToFront(taskRecord);
+        } else {
+            // Offscreen agent task: never pull it to the foreground.
+            EngineDiag.log("ams", "stage=task_to_front_skipped_offscreen task="
+                    + taskRecord.id + " display=" + taskRecord.displayId);
+        }
 
         boolean notStartToFront = false;
         if (clearTop || singleTop || clearTask) {
@@ -301,11 +355,49 @@ public class ActivityStack {
                 resolvedType, resultTo, resultWho, requestCode, flags, options, userId, topActivityRecord, activityInfo, launchModeFlags);
     }
 
-    private void deliverNewIntentLocked(ActivityRecord activityRecord, Intent intent) {
+    /**
+     * Bring an existing guest task to the foreground. AppTask.moveToFront
+     * is the own-task API and reliably reorders our proxy task;
+     * ActivityManager.moveTaskToFront is the fallback.
+     */
+    private boolean bringTaskToFront(TaskRecord taskRecord) {
         try {
+            for (ActivityManager.AppTask appTask : mAms.getAppTasks()) {
+                ActivityManager.RecentTaskInfo info = appTask.getTaskInfo();
+                if (info != null && info.taskId == taskRecord.id) {
+                    appTask.moveToFront();
+                    EngineDiag.log("ams", "stage=task_to_front task="
+                            + taskRecord.id + " via=app_task");
+                    return true;
+                }
+            }
+        } catch (Throwable e) {
+            EngineDiag.log("ams", "stage=task_to_front_app_task_failed task="
+                    + taskRecord.id, e);
+        }
+        try {
+            mAms.moveTaskToFront(taskRecord.id, 0);
+            EngineDiag.log("ams", "stage=task_to_front task=" + taskRecord.id
+                    + " via=move_task_to_front");
+            return true;
+        } catch (Throwable e) {
+            EngineDiag.log("ams", "stage=task_to_front_failed task="
+                    + taskRecord.id, e);
+        }
+        return false;
+    }
+
+    private boolean deliverNewIntentLocked(ActivityRecord activityRecord, Intent intent) {
+        try {
+            if (activityRecord == null || activityRecord.processRecord == null
+                    || activityRecord.processRecord.bActivityThread == null) {
+                return false;
+            }
             activityRecord.processRecord.bActivityThread.handleNewIntent(activityRecord.token, intent);
-        } catch (RemoteException e) {
-            e.printStackTrace();
+            return true;
+        } catch (Throwable e) {
+            EngineDiag.log("ams", "stage=deliver_new_intent_failed", e);
+            return false;
         }
     }
 
@@ -344,8 +436,7 @@ public class ActivityStack {
             }
             ProxyActivityRecord stub = new ProxyActivityRecord(userId, activityInfo, intent, record);
             Intent shadow = getStartStubActivityIntentInner(intent, target.bpid, userId, stub, activityInfo);
-            shadow.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK | Intent.FLAG_ACTIVITY_NEW_DOCUMENT
-                    | Intent.FLAG_ACTIVITY_NEW_TASK | launchMode);
+            configureGuestTaskShadow(shadow, activityInfo, userId, launchMode);
             // Default display only; window redirect happens in-guest.
             BlackBoxCore.getContext().startActivity(shadow);
             return 0;
@@ -366,9 +457,7 @@ public class ActivityStack {
                         userId, activityInfo, intent, record);
                 Intent shadow = getStartStubActivityIntentInner(
                         intent, target.bpid, userId, stub, activityInfo);
-                shadow.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK
-                        | Intent.FLAG_ACTIVITY_NEW_DOCUMENT
-                        | Intent.FLAG_ACTIVITY_NEW_TASK | launchMode);
+                configureGuestTaskShadow(shadow, activityInfo, userId, launchMode);
                 BlackBoxCore.getContext().startActivity(shadow);
                 return 0;
             } catch (RuntimeException retryError) {
@@ -387,6 +476,26 @@ public class ActivityStack {
             EngineDiag.log("ams", "stage=new_task_failed pkg=" + activityInfo.packageName, error);
             return -5;
         }
+    }
+
+    /**
+     * One system task per guest identity. MULTIPLE_TASK created a fresh
+     * proxy task on every relaunch; when the guest process had died
+     * after HOME, the new instance collided with the stale task and
+     * was destroyed without ever resuming. A stable document data URI
+     * per guest package+user lets the system reuse and bring front
+     * that guest's existing task, while different guests still get
+     * separate tasks.
+     */
+    private void configureGuestTaskShadow(Intent shadow, ActivityInfo activityInfo,
+                                          int userId, int launchMode) {
+        shadow.setData(android.net.Uri.parse("agentphone-guest://"
+                + activityInfo.packageName + "/" + userId));
+        shadow.addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT
+                | Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | launchMode);
+        EngineDiag.log("ams", "stage=guest_task_shadow pkg="
+                + activityInfo.packageName + " user=" + userId);
     }
 
     private int startActivityInSourceTask(Intent intent, String resolvedType,

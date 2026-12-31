@@ -307,8 +307,28 @@ public class BaseInstrumentationDelegate extends Instrumentation {
         return mBaseInstrumentation.newActivity(cl, className, intent);
     }
 
+    /**
+     * The per-guest document-task URI lives only on the shadow intent;
+     * when the system reuses that task it redelivers the shadow as a
+     * new intent to the guest activity. Strip it back to a plain
+     * launcher intent so guests never see container task identity.
+     */
+    private void sanitizeGuestTaskIntent(Activity activity, Intent intent) {
+        if (intent == null || intent.getData() == null) return;
+        if (!"agentphone-guest".equals(intent.getData().getScheme())) return;
+        intent.setData(null);
+        intent.removeExtra("_B_|_user_id_");
+        intent.removeExtra("_B_|_activity_info_");
+        intent.removeExtra("_B_|_target_");
+        intent.removeExtra("_B_|_activity_record_v_");
+        intent.setAction(Intent.ACTION_MAIN);
+        intent.addCategory(Intent.CATEGORY_LAUNCHER);
+        if (activity != null) intent.setComponent(activity.getComponentName());
+    }
+
     @Override
     public void callActivityOnCreate(Activity activity, Bundle icicle) {
+        sanitizeGuestTaskIntent(activity, activity.getIntent());
         mBaseInstrumentation.callActivityOnCreate(activity, icicle);
         for (AppLifecycleCallback appLifecycleCallback : BlackBoxCore.get().getAppLifecycleCallbacks()) {
             appLifecycleCallback.onActivityCreated(activity, icicle);
@@ -317,6 +337,7 @@ public class BaseInstrumentationDelegate extends Instrumentation {
 
     @Override
     public void callActivityOnCreate(Activity activity, Bundle icicle, PersistableBundle persistentState) {
+        sanitizeGuestTaskIntent(activity, activity.getIntent());
         mBaseInstrumentation.callActivityOnCreate(activity, icicle, persistentState);
         for (AppLifecycleCallback appLifecycleCallback : BlackBoxCore.get().getAppLifecycleCallbacks()) {
             appLifecycleCallback.onActivityCreated(activity, icicle);
@@ -353,6 +374,7 @@ public class BaseInstrumentationDelegate extends Instrumentation {
 
     @Override
     public void callActivityOnNewIntent(Activity activity, Intent intent) {
+        sanitizeGuestTaskIntent(activity, intent);
         mBaseInstrumentation.callActivityOnNewIntent(activity, intent);
     }
 
