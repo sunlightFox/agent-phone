@@ -24,12 +24,21 @@ class AndroidHostPackageProbe(private val context: Context) : HostPackageProbe, 
         val name = record.packageName ?: return false
         return try {
             val current = pm.getPackageInfo(name, PackageManager.GET_SIGNING_CERTIFICATES)
-            record.matchesHost(info(current, name, metadataOnly = true))
+            val metadata = info(current, name, metadataOnly = true)
+            // Same generic ABI gate as the interface default, using the
+            // cheap metadata facts (split-name ABIs + primaryCpuAbi) so
+            // the startup thread still never opens the host APKs. A
+            // persisted READY for an unsupported-ABI guest (arm64-only
+            // on x86_64) must not restore and fail later as WRONG_ABI.
+            record.matchesHost(metadata) &&
+                (metadata.abis.isEmpty() || metadata.abis.any(::supportsAbi)) &&
+                (metadata.primaryCpuAbi == null || supportsAbi(metadata.primaryCpuAbi))
         } catch (_: PackageManager.NameNotFoundException) {
             false
         }
     }
     override fun supportsAbi(abi: String) = Build.SUPPORTED_ABIS.contains(abi)
+    override fun abis(file: File): Set<String> = apkAbisIn(file.absolutePath)
     override fun inspect(file: File): HostPackageInfo? = try {
         val p = archivePackageInfo(file.absolutePath)
         p?.applicationInfo?.let { it.sourceDir = file.absolutePath; it.publicSourceDir = file.absolutePath }
@@ -48,7 +57,11 @@ class AndroidHostPackageProbe(private val context: Context) : HostPackageProbe, 
         val app = p.applicationInfo
         val splits = app?.splitSourceDirs?.toList().orEmpty()
         if (metadataOnly) return HostPackageInfo(pkg, pkg, p.versionName, code,
-            app?.sourceDir.orEmpty(), splits, signer, emptySet())
+            app?.sourceDir.orEmpty(), splits, signer,
+            // Cheap ABI facts only: split names declare their ABI
+            // without opening any APK; base-APK lib ABIs stay unknown.
+            abisFromSplitNames(p.splitNames?.toList().orEmpty() + splits.map { File(it).name }),
+            primaryCpuAbi = primaryCpuAbiOf(app), nativeLibraryDir = app?.nativeLibraryDir)
         val apkPaths = listOfNotNull(app?.sourceDir) + splits
         val splitNames = p.splitNames?.toList().orEmpty() + splits.map { File(it).name }
         val apkAbis = apkPaths.flatMapTo(mutableSetOf()) { apkAbisIn(it) }
@@ -63,16 +76,18 @@ class AndroidHostPackageProbe(private val context: Context) : HostPackageProbe, 
         val sharedLibraryPaths = app?.sharedLibraryFiles?.toList().orEmpty()
         return HostPackageInfo(pkg, label, p.versionName, code, app?.sourceDir ?: "", splits, signer, apkAbis,
             splitNames = alignedSplitNames,
-            // primaryCpuAbi is a hidden ApplicationInfo field; read it
-            // reflectively and report null (unknown) when unavailable.
-            primaryCpuAbi = app?.let {
-                runCatching {
-                    it.javaClass.getField("primaryCpuAbi").get(it) as? String
-                }.getOrNull()
-            },
+            primaryCpuAbi = primaryCpuAbiOf(app),
             nativeLibraryDir = app?.nativeLibraryDir,
             sharedLibraryPaths = sharedLibraryPaths)
     }
+    // primaryCpuAbi is a hidden ApplicationInfo field; read it
+    // reflectively and report null (unknown) when unavailable.
+    private fun primaryCpuAbiOf(app: android.content.pm.ApplicationInfo?): String? =
+        app?.let {
+            runCatching {
+                it.javaClass.getField("primaryCpuAbi").get(it) as? String
+            }.getOrNull()
+        }
     private fun apkAbisIn(path: String): Set<String> = try {
         ZipFile(path).use { zip -> zip.entries().asSequence().mapNotNull { entry ->
             val parts = entry.name.split('/')

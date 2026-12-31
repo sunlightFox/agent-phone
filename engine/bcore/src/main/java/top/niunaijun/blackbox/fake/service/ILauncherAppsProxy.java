@@ -39,8 +39,17 @@ public class ILauncherAppsProxy extends BinderInvocationStub {
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
         MethodParameterUtils.replaceFirstAppPkg(args);
-        
-        return super.invoke(proxy, method, args);
+        try {
+            return super.invoke(proxy, method, args);
+        } catch (Throwable e) {
+            Throwable cause = IdentityAbsorptionPolicy.unwrap(e);
+            if (cause instanceof SecurityException) {
+                // Package/user identity mismatch must not crash the guest;
+                // answer the ordinary failure value (final26 matrix).
+                return IdentityAbsorptionPolicy.safeDefault(method.getReturnType());
+            }
+            throw cause;
+        }
     }
 
 }

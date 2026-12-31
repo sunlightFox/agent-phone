@@ -48,21 +48,28 @@ public class ILocationManagerProxy extends BinderInvocationStub {
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
 
+        // Generic identity handling only, no package-name special case
+        // (final28 audit: the historical GMS block is removed). Every
+        // guest gets the same path: rewrite the first installed-package
+        // string argument to the host package, forward, and absorb a
+        // residual SecurityException below as the ordinary failure
+        // value. The per-method hooks likewise absorb SE for
+        // getLastLocation/getLastKnownLocation/requestLocationUpdates
+        // for all packages, so no single package needs pre-blocking
+        // (which also returned null for int-returning methods).
         MethodParameterUtils.replaceFirstAppPkg(args);
-        
-        
-        String packageName = BActivityThread.getAppPackageName();
-        if (packageName != null && packageName.equals("com.google.android.gms")) {
-            
-            if (method.getName().equals("getLastLocation") || 
-                method.getName().equals("getLastKnownLocation") ||
-                method.getName().equals("requestLocationUpdates")) {
-                Log.w(TAG, "Blocking location request from Google Play Services to prevent crash");
-                return null;
+
+        try {
+            return super.invoke(proxy, method, args);
+        } catch (Throwable e) {
+            Throwable cause = IdentityAbsorptionPolicy.unwrap(e);
+            if (cause instanceof SecurityException) {
+                // AttributionSource/AppOps identity mismatch: absorb as
+                // ordinary failure, platform permission decision stands.
+                return IdentityAbsorptionPolicy.safeDefault(method.getReturnType());
             }
+            throw cause;
         }
-        
-        return super.invoke(proxy, method, args);
     }
 
     @ProxyMethod("registerGnssStatusCallback")

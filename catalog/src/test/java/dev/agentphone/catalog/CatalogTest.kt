@@ -245,9 +245,12 @@ private class MemoryPersistence : BootstrapPersistence {
     override fun list() = values.values.toList()
     override fun write(appId: AppId, item: PersistedItem) { values[appId] = item }
 }
-private class FakeHost(var chrome: HostPackageInfo? = null, var market: HostPackageInfo? = null) : HostPackageProbe {
+private class FakeHost(
+    var chrome: HostPackageInfo? = null, var market: HostPackageInfo? = null,
+    private val supportedAbis: Set<String> = setOf("arm64-v8a"),
+) : HostPackageProbe {
     override fun find(packageName: String) = if (packageName == "com.android.chrome") chrome else market
-    override fun supportsAbi(abi: String) = abi == "arm64-v8a"
+    override fun supportsAbi(abi: String) = abi in supportedAbis
 }
 private class FakeChrome(
     var manifest: PreinstalledPackageManifest? = null,
@@ -604,6 +607,67 @@ class BootstrapCoordinatorTest {
         assertEquals(1, downloader.calls)
         assertEquals(BootstrapPhase.READY, store.state(BuiltInApps.QQ_DOWNLOADER.appId)?.phase)
         assertEquals(BootstrapSource.OFFICIAL_DOWNLOAD, store.state(BuiltInApps.QQ_DOWNLOADER.appId)?.source)
+    }
+
+    @Test fun marketDownloadWithUnsupportedAbiFailsInsteadOfFalseReady() {
+        // x86_64 device, downloaded market APK is arm64-only: bootstrap
+        // must publish FAILED/ABI_MISMATCH, never READY (launch would
+        // only die as WRONG_ABI). Generic ABI gate, no package branch.
+        val (store, coordinator) = fixture(
+            host = FakeHost(supportedAbis = setOf("x86_64")), config = marketConfig)
+        coordinator.retry(BuiltInApps.QQ_DOWNLOADER.appId)
+        val state = requireNotNull(store.state(BuiltInApps.QQ_DOWNLOADER.appId))
+        assertEquals(BootstrapPhase.FAILED, state.phase)
+        assertEquals("ABI_MISMATCH", state.error?.code)
+        assertTrue(store.snapshot().entries.none { it.appId == BuiltInApps.QQ_DOWNLOADER.appId })
+    }
+
+    @Test fun marketDownloadWithoutNativeLibrariesIsReadyOnAnyAbi() {
+        // Empty abis = no native libraries seen (pure-Java package);
+        // the ABI gate must not reject it.
+        val (store, coordinator) = fixture(
+            host = FakeHost(supportedAbis = setOf("x86_64")), config = marketConfig,
+            archive = { packageInfo(marketConfig.packageName).copy(abis = emptySet()) })
+        coordinator.retry(BuiltInApps.QQ_DOWNLOADER.appId)
+        assertEquals(BootstrapPhase.READY, store.state(BuiltInApps.QQ_DOWNLOADER.appId)?.phase)
+    }
+
+    @Test fun hostMarketWithUnsupportedAbiFailsInsteadOfFalseReady() {
+        val host = FakeHost(market = packageInfo(marketConfig.packageName),
+            supportedAbis = setOf("x86_64"))
+        val (store, coordinator) = fixture(host = host)
+        coordinator.retry(BuiltInApps.QQ_DOWNLOADER.appId)
+        val state = requireNotNull(store.state(BuiltInApps.QQ_DOWNLOADER.appId))
+        assertEquals(BootstrapPhase.FAILED, state.phase)
+        assertEquals("ABI_MISMATCH", state.error?.code)
+        assertTrue(store.snapshot().entries.none { it.appId == BuiltInApps.QQ_DOWNLOADER.appId })
+    }
+
+    @Test fun persistedMarketReadyWithUnsupportedAbiDoesNotRestoreAsReady() {
+        // READY persisted before the ABI gate (arm64-only download on
+        // x86_64) must heal to FAILED/ABI_MISMATCH on start, without
+        // re-downloading.
+        val files = temp.newFolder("abi-restore")
+        val marketFile = marketApkPath(files, 19)
+        marketFile.parentFile.mkdirs()
+        marketFile.writeBytes(fakeMarketApk)
+        val persistence = MemoryPersistence()
+        persistence.write(BuiltInApps.QQ_DOWNLOADER.appId, PersistedItem.fromReady(
+            BuiltInApps.QQ_DOWNLOADER.copy(
+                source = BootstrapSource.OFFICIAL_DOWNLOAD, packageName = marketConfig.packageName,
+                versionCode = 19, versionName = "1", signerSha256 = marketConfig.signingCertificateSha256,
+                baseApkPath = marketFile.absolutePath, baseApkBytes = marketFile.length(), ready = true,
+            ), 2))
+        val downloader = FakeDownloader(temp.root)
+        val (store, coordinator) = fixture(
+            host = FakeHost(supportedAbis = setOf("x86_64")), config = marketConfig,
+            downloader = downloader, persistence = persistence, filesDir = files)
+        coordinator.start()
+        val state = requireNotNull(store.state(BuiltInApps.QQ_DOWNLOADER.appId))
+        assertEquals(BootstrapPhase.FAILED, state.phase)
+        assertEquals("ABI_MISMATCH", state.error?.code)
+        assertEquals(0, downloader.calls)
+        assertTrue(store.snapshot().entries.none { it.appId == BuiltInApps.QQ_DOWNLOADER.appId })
     }
 
     @Test fun retryOnlyTouchesSelectedItemAndIncrementsAttempt() {

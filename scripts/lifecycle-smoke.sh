@@ -84,7 +84,7 @@ while (($#)); do
   esac
 done
 
-if (( ! skip_reinstall )) && [[ -z "$apk" ]]; then
+if (( ! dry_run && ! skip_reinstall )) && [[ -z "$apk" ]]; then
   echo "--apk is required unless --skip-reinstall" >&2; usage >&2; exit 2
 fi
 if [[ -n "$apk" && ! -f "$apk" ]]; then
@@ -303,18 +303,60 @@ check_no_ams() { # STEP
   record "$1" PASS "no ams_-5 marker in engine.log/logcat"
 }
 
-# close guest back to container desktop: BACK until desktop search/label visible
+# on_desktop XML LABEL -> 0 iff the container desktop is showing LABEL.
+# The desktop is icons+names only (no search box / no '搜索应用' text;
+# final28 audit: the old close criterion could never match). Text alone
+# cannot distinguish the container desktop from the guest's own first
+# screen or the host launcher (both can show the same label), so require
+# a visible node owned by the container package ($PKG) whose text or
+# content-desc is exactly LABEL, and no guest launch-error dialog.
+on_desktop() {
+  python3 - "$1" "$PKG" "$2" <<'PY'
+import re, sys, xml.etree.ElementTree as ET
+path, pkg, label = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    root = ET.parse(path).getroot()
+except Exception:
+    sys.exit(1)
+found = False
+for n in root.iter("node"):
+    text = (n.get("text") or "").strip()
+    if "启动失败" in text or "WRONG_ABI" in text or "ABI_MISMATCH" in text:
+        sys.exit(1)
+    if n.get("package") != pkg:
+        continue
+    if label not in (text, (n.get("content-desc") or "").strip()):
+        continue
+    m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", n.get("bounds") or "")
+    if m:
+        x1, y1, x2, y2 = map(int, m.groups())
+        if x2 > x1 and y2 > y1:
+            found = True
+sys.exit(0 if found else 1)
+PY
+}
+
+# close guest back to container desktop: BACK until on_desktop matches.
+# Checking before each BACK avoids overshooting past the desktop onto
+# the host launcher; if BACKs do not reach it (guest-internal pages, or
+# overshoot), relaunch the container desktop and check once more.
 close_to_desktop() { # STEP LABEL
   local step="$1" label="$2" i xml
   for i in 1 2 3 4 5 6; do
     xml="$(dump_ui "$step-close$i")"
-    if find_center "$xml" '搜索应用' >/dev/null && find_center "$xml" "$label" >/dev/null; then
+    if on_desktop "$xml" "$label"; then
       return 0
     fi
     key 4; sleep 2
   done
   xml="$(dump_ui "$step-close-final")"
-  find_center "$xml" '搜索应用' >/dev/null && find_center "$xml" "$label" >/dev/null
+  if on_desktop "$xml" "$label"; then
+    return 0
+  fi
+  log "close did not reach container desktop ($step); relaunching it"
+  launch_desktop "$step-recover-final"
+  xml="$(dump_ui "$step-close-recover-final")"
+  on_desktop "$xml" "$label"
 }
 
 # ============================ run ============================
@@ -370,7 +412,10 @@ for entry in "dsh:$DSH_STATE" "chrome:$CHROME_STATE" "second:$second_state"; do
   if [[ "$phase" == READY ]]; then
     record "bootstrap_${name}_ready" PASS "$file phase=READY"
   elif [[ "$name" == second && "$phase" == FAILED ]] && ((allow_second_abi_skip)) \
-       && { xml="$(dump_ui bootstrap-second-failed)"; grep -q ABI_MISMATCH "$xml"; }; then
+       && { xml="$(dump_ui bootstrap-second-failed)"; grep -Eq 'ABI_MISMATCH|WRONG_ABI' "$xml"; }; then
+    # Bootstrap now fails ABI-incompatible guests up front with
+    # FAILED/ABI_MISMATCH (shown as [ABI_MISMATCH] in the desktop
+    # bootstrap area) instead of a false READY that dies at launch.
     record "bootstrap_${name}_ready" SKIP "$file phase=FAILED ABI_MISMATCH on x64 (allowed)"
     second_abi_skipped=1
   else
@@ -397,10 +442,21 @@ guest_cycle() {
 
   if ((is_chrome)); then
     if wait_text "$prefix-welcome" 'Use without an account' "$step_timeout"; then
-      if tap_text "$prefix-welcome-tap" 'Use without an account' 30; then
-        record "${prefix}_welcome" PASS "tapped 'Use without an account'"
+      welcome_done=0
+      for attempt in 1 2 3; do
+        if tap_text "$prefix-welcome-tap$attempt" 'Use without an account' 30; then
+          sleep 3
+          xml="$(dump_ui "$prefix-welcome-after$attempt")"
+          if ! find_center "$xml" 'Use without an account' >/dev/null; then
+            welcome_done=1; break
+          fi
+          log "welcome tap attempt $attempt did not leave Welcome page; retrying"
+        fi
+      done
+      if ((welcome_done)); then
+        record "${prefix}_welcome" PASS "tapped 'Use without an account', Welcome page left"
       else
-        record "${prefix}_welcome" FAIL "Welcome visible but button not tappable"
+        record "${prefix}_welcome" FAIL "Welcome tap did not navigate after 3 attempts"
         return 1
       fi
     elif ((allow_no_welcome)); then

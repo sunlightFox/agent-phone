@@ -1,4 +1,4 @@
-# 身份吸收矩阵（final25 / vc25）
+# 身份吸收矩阵（final28 审计修订；含 final26 新增三行）
 
 guest 同时带着宿主 UID、虚拟 userId、guest 包名、stub 组件四种身份。系统服务只要按
 其中一种校验，就会拒绝或崩溃。本表逐服务登记：guest 调用、系统按哪种身份校验、
@@ -35,26 +35,43 @@ final25 整合保留 final23/24 的 isolated 注入集：Clipboard/IME 不进
 | 12 | InputMethodManager (`IInputMethodManager`) | `startInputOrWindowGainedFocus`、`showSoftInput/hideSoftInput` | 窗口 token 归属 UID；新版 AttributionSource 的 pkg/uid 须与 caller 一致 | final25 前**未覆盖**（代理类存在但未装入 HookManager 且 getWho 返回原始 Binder，hook 永不运行）；现修复 getWho 反射取接口并装入：包名+AttributionSource **改写**转发，残余 SE **吸收**（false=未显示输入法） | `IInputMethodManagerProxy.java:56`；装入 HookManager:171 |
 | 13 | InputManager (`IInputManager`, "input") | `injectInputEvent`、`getInputDeviceIds/getInputDevice` | inject 需 INJECT_EVENTS 特权（真实拒绝即正确行为）；设备枚举无包身份校验 | **未覆盖**（低风险：无 guest 包名/UID 参数，拒绝是平台真实权限决定，不伪造注入能力） | 无代理类（`fake/service/` 下无 IInputManagerProxy） |
 | 14 | AlarmManager (`IAlarmManager`) | `set(...)`（全部 set* 汇入）、`canScheduleExactAlarms(pkg,userId)`、`getNextAlarmClock`、`remove` | 包名须属 calling UID；exact alarm 按包授权 | `set` **吸收**（闹钟不在容器内触发）；final25 新增 invoke 级包名**改写**+SE **吸收**覆盖 canScheduleExactAlarms 等查询（按宿主真实 exact-alarm 授权答） | `IAlarmManagerProxy.java:33`、`:49`；装入 HookManager:114 |
+| 15 | AccountManager (`IAccountManager`) | `getAccounts*`、`getAuthToken*`、`addAccount*`、可见性查询 | 账户归属按 calling UID/包可见性校验，guest 包名+宿主 UID 不一致被拒 | **部分覆盖**：既有逐方法 hook 本地虚拟账户语义；final26 新增 invoke 级 SE **吸收**为普通失败值，不穿回 guest。缺口：未 hook 方法仍**原样**转发，SE 吸收只防崩——回调型方法（`addAccount/getAuthToken` 等）被吸收时回调不触发、数组/Map 型返回吸收为 null（`safeDefault` 只给 List 空表），guest 可能等待或 NPE；账户可见性语义未逐方法审计 | `IAccountManagerProxy.java:48`（SE 吸收）；装入 HookManager:144 |
+| 16 | LauncherApps (`ILauncherApps`) | `getActivityList/getApplicationInfo/startMainActivity(pkg,user)`、shortcut 查询 | 包名+user 校验，跨 user 需权限 | **部分覆盖**：首个已装包名字符串参数**改写**为宿主包转发（`replaceFirstAppPkg`）；final26 新增 invoke 级 SE **吸收**。缺口：`ComponentName/UserHandle`/shortcut 内包名与虚拟 user 不改写；改写后查询答的是宿主包视角而非 guest 目录，只保证不崩、不保证语义等价 | `ILauncherAppsProxy.java:40`；装入 HookManager:140 |
+| 17 | LocationManager (`ILocationManager`) | `getLastLocation/requestLocationUpdates*`、provider 查询 | AttributionSource pkg/uid 与 AppOps 校验，权限按 calling UID | **部分覆盖**：首个已装包名字符串参数**改写**转发，平台权限/AppOps 仍决定；final26 新增 invoke 级 SE **吸收**；final28 清除文件内既有 GMS 包名特判，全部包走同一通用路径（逐方法 hook 的 SE 吸收本就覆盖 `getLastLocation/requestLocationUpdates`）。缺口：`AttributionSource` 对象内 pkg/uid 不改写、非首个包名参数不改写，定位语义未逐方法审计 | `ILocationManagerProxy.java:49`；装入 HookManager:138 |
 
-## 覆盖统计（主矩阵 14 行）
 
-- 已覆盖（吸收和/或改写转发）：13/14（92.9%）
-- 未覆盖：1/14 — InputManager（低风险，见上；不默认安全，显式登记）
+## 覆盖统计（主矩阵 17 行，三档口径）
+
+统计口径（final28 审计修订）：**已覆盖**=登记的典型调用已有吸收和/或改写转发
+机制且无已知部分缺口（不等于已真机证明）；**部分覆盖**=有机制但登记了明确
+缺口（未 hook 方法原样转发、参数形态未改写、语义不等价或未闭环项），不计入
+已覆盖；**未覆盖**=无代理/无机制。此前「16/17（94.1%）」把部分覆盖行计入
+已覆盖，口径作废、与下表不可比。
+
+- 已覆盖：9/17（52.9%）— UserManager、RestrictionsManager、JobScheduler、
+  LocaleManager、AppOps、NotificationManager、Clipboard、InputMethodManager、
+  AlarmManager
+- 部分覆盖：7/17（41.2%）— DevicePolicy（ComponentName 型查询）、
+  ActivityManager（ams_-5 未闭环）、PackageManager（未 hook 方法）、
+  WindowManager（未 hook 方法）、AccountManager、LauncherApps、
+  LocationManager（后三行为 final26 新增登记，缺口见各行；invoke 级 SE
+  吸收只保证不穿回 guest 崩溃，不等于语义覆盖）
+- 未覆盖：1/17（5.9%）— InputManager（低风险，见上；不默认安全，显式登记）
+- final26 新增登记：Account/LauncherApps/Location 三行，invoke 级 SE 吸收补齐
+  防崩层，按上口径均只算部分覆盖
 - final25 新增/补强：6 个服务 — Clipboard（新建代理）、InputMethodManager（修复并
   装入）、DevicePolicy / AlarmManager / UserManager（invoke 级通用改写/SE 吸收）、
   NotificationManager（UID 改写+SE 吸收）
-- 部分覆盖、仍需实测证明：ActivityManager startActivity source-uid（ams_-5 未闭环）、
-  DevicePolicy 的 ComponentName 型查询、PackageManager 未 hook 方法、WindowManager
-  未 hook 方法
 
 ## 已装代理但未逐方法审计（不默认安全）
 
-HookManager 还装入了 Account、LauncherApps、Shortcut、Power、Location、Audio、
-MediaSession、Storage、Wifi、Telephony、Accessibility、Autofill、Fingerprint、
-AppWidget、ContentProvider、Settings 等代理（HookManager:104–209）。这些不在本轮
-主矩阵逐方法审计范围内，状态为**未审计**：有代理 ≠ 身份校验已覆盖。下一轮按同一
-四列格式逐个登记，尤其 AccountManager（账户归属校验）、LauncherApps/Shortcut
-（包名+user 校验）、Location（AttributionSource+AppOps 校验）优先。
+HookManager 还装入了 Shortcut、Power、Audio、MediaSession、Storage、Wifi、
+Telephony、Accessibility、Autofill、Fingerprint、AppWidget、ContentProvider、
+Settings 等代理（HookManager:104–209）。这些不在主矩阵逐方法审计范围内，状态为
+**未审计**：有代理 ≠ 身份校验已覆盖，不计入上表任何一档。下一轮按同一四列格式
+逐个登记，Shortcut（包名+user 校验）优先。AccountManager、LauncherApps、
+LocationManager 已于 final26 登记为第 15–17 行（部分覆盖，见各行缺口），
+不再列入未审计。
 
 ## 既有偏差（审计发现，未在本轮改动，待清理）
 

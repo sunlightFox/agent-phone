@@ -64,7 +64,7 @@ scripts/lifecycle-smoke.sh --apk <apk> --dry-run
 | 6 | `chrome_example_com` | 点地址栏输 `example.com` 回车（顺带点掉 No thanks/Got it 类提示） | dump 出现 `Example Domain` | `steps/chrome-example.*`、网络 |
 | 7 | `chrome_home_reopen` + `chrome_home_no_ams` | HOME → 重开桌面 → 点 Chrome | 内容恢复，且 `engine.log`/logcat 无 `ams_-5`（含 `ams=-5` 变体） | `logs/engine.log` 搜 `ams` |
 | 8 | `chrome_background_snapshot` | HOME 后台 → dumpsys 留证 → 重开 → dump 数可见 clickable 节点 | clickable 数 > 0（adb proxy）+ §3 MCP 伴随步骤过 | `steps/chrome-bg-snapshot.xml` |
-| 9 | `chrome_close_reopen_1..3` + `chrome_cycles_no_ams` | BACK 退回容器桌面（见「搜索应用」+图标）→ 重开，×3 | 每轮内容恢复、无 `ams_-5`；权威 close 见 §3 | `steps/chrome-cycle*.*` |
+| 9 | `chrome_close_reopen_1..3` + `chrome_cycles_no_ams` | BACK 退回容器桌面（dev.agentphone 节点+图标标签精确匹配，桌面无「搜索应用」文案）→ 重开，×3 | 每轮内容恢复、无 `ams_-5`；权威 close 见 §3 | `steps/chrome-cycle*.*` |
 | 10 | `second_*`（open/first_screen/home_reopen/home_no_ams/background_snapshot/close_reopen_1..3/cycles_no_ams） | 第二 guest 重复 4、7、8、9 的等价步骤（首屏文案用 `--second-expect`） | 同 Chrome 口径；ABI 跳过只许记 SKIP | `steps/second-*.*` |
 | 11 | `engine_log_no_fatal` + `final_no_ams` | 全程日志终检 | `engine.log`(+.1、offscreen) 与 logcat 无 `FATAL`、无 `ams_-5` | `logs/engine.log`、`logs/logcat.txt` |
 

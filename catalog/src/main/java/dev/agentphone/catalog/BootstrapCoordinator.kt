@@ -22,8 +22,14 @@ interface HostPackageProbe {
     /** Android overrides this to avoid opening the host APKs on the startup thread. */
     fun unchanged(record: CatalogRecord): Boolean {
         val current = find(record.packageName ?: return false) ?: return false
+        // Generic ABI gate for every host-referenced guest, not only
+        // Chrome: a package whose native ABIs are all unsupported (or
+        // whose primaryCpuAbi is unsupported) can never launch as a
+        // guest, so a persisted READY must not be restored. Empty abis
+        // means no native libraries were seen (pure-Java package).
         return record.matchesHost(current) &&
-            (record.appId != BuiltInApps.CHROME.appId || current.abis.any(::supportsAbi))
+            (current.abis.isEmpty() || current.abis.any(::supportsAbi)) &&
+            (current.primaryCpuAbi == null || supportsAbi(current.primaryCpuAbi))
     }
 }
 
@@ -55,7 +61,11 @@ interface BootstrapPersistence {
     fun write(appId: AppId, item: PersistedItem)
     fun list(): List<PersistedItem> = emptyList()
 }
-interface ArchiveInspector { fun inspect(file: File): HostPackageInfo? }
+interface ArchiveInspector {
+    fun inspect(file: File): HostPackageInfo?
+    /** Native ABIs in [file] (empty = none seen); cheap zip scan on Android. */
+    fun abis(file: File): Set<String> = inspect(file)?.abis.orEmpty()
+}
 
 /** Publish only a complete APK, even when the source is on another filesystem. */
 internal fun moveFile(source: File, target: File, expectedSha256: String?) {
@@ -166,6 +176,20 @@ class BootstrapCoordinator(
                     ))
                     return true
                 }
+                // A persisted READY from before the ABI gate (e.g. an
+                // arm64-only market APK downloaded on x86_64) must not
+                // restore as READY: it would only fail at launch with
+                // WRONG_ABI. Record FAILED/ABI_MISMATCH and wait for an
+                // explicit retry instead of re-downloading every start.
+                val downloadedAbis = archiveInspector.abis(file)
+                if (abiMismatch(downloadedAbis)) {
+                    store.upsert(record.copy(ready = false), BootstrapState(
+                        record.appId, BootstrapPhase.FAILED, attempt = saved.attempt, source = record.source,
+                        error = BootstrapError("ABI_MISMATCH",
+                            "应用宝安装包原生 ABI（${downloadedAbis.sorted().joinToString()}）与设备不符，无法在容器内启动，请在匹配 ABI 的设备上重试", true),
+                    ))
+                    return true
+                }
                 migrateDownload(record, file, saved.attempt)
             }
         } ?: return false
@@ -173,6 +197,21 @@ class BootstrapCoordinator(
             attempt = saved.attempt, source = saved.source))
         return true
     }
+
+    /**
+     * True when a package carries native libraries but none for a
+     * device-supported ABI, so it cannot launch as a guest (the launch
+     * gate would reject it as WRONG_ABI). Bootstrap must therefore not
+     * publish READY for it. Empty [abis] means no native libraries were
+     * seen (pure-Java package) and is not a mismatch. Generic: applies
+     * to every guest package, keyed only on ABI facts.
+     */
+    private fun abiMismatch(abis: Set<String>): Boolean =
+        abis.isNotEmpty() && abis.none(host::supportsAbi)
+
+    private fun abiMismatch(info: HostPackageInfo): Boolean =
+        abiMismatch(info.abis) ||
+            (info.primaryCpuAbi != null && !host.supportsAbi(info.primaryCpuAbi))
 
     private fun hostStillValid(record: CatalogRecord): Boolean {
         val trusted = when (record.appId) {
@@ -279,7 +318,7 @@ class BootstrapCoordinator(
                     info == null || info.packageName != pkg -> unavailable("PACKAGE_MISMATCH", "应用包不可解析或包名不符")
                     info.signerSha256.isNullOrBlank() || info.signerSha256 != saved.signerSha256 ->
                         unavailable("SIGNATURE_MISMATCH", "应用签名不连续")
-                    info.abis.none(host::supportsAbi) -> unavailable("ABI_MISMATCH", "设备不支持应用 ABI")
+                    abiMismatch(info.abis) -> unavailable("ABI_MISMATCH", "设备不支持应用 ABI")
                     info.versionCode != saved.versionCode -> unavailable("VERSION_CHANGED", "来源版本已变化，请重新装入")
                     else -> store.upsert(if (archive) record else fromHost(record, info,
                         info.label.ifBlank { record.displayName }, saved.source), BootstrapState(id,
@@ -343,6 +382,10 @@ class BootstrapCoordinator(
                 if (current.signerSha256?.equals(config.signingCertificateSha256, ignoreCase = true) != true) {
                     return failed(record, attempt, "SIGNATURE_MISMATCH", "宿主应用宝签名与官方下载配置不符")
                 }
+            }
+            if (abiMismatch(current)) {
+                return failed(record, attempt, "ABI_MISMATCH",
+                    "宿主应用宝原生 ABI（${current.abis.sorted().joinToString().ifBlank { current.primaryCpuAbi ?: "未探测到" }}）与设备不符，无法在容器内启动")
             }
         }
         return ready(fromHost(base, current, current.label.ifBlank { base.displayName }, BootstrapSource.HOST_REFERENCE), attempt)
@@ -431,8 +474,19 @@ class BootstrapCoordinator(
         val pkg = host.find("com.tencent.android.qqdownloader")
         if (pkg != null && (config == null || pkg.signerSha256?.equals(config.signingCertificateSha256, ignoreCase = true) == true)) {
             // 没有配置时保留旧的宿主引用行为。有效配置存在时必须先匹配腾讯签名。
-            ready(fromHost(base, pkg, pkg.label.ifBlank { base.displayName }, BootstrapSource.HOST_REFERENCE), attempt)
-            return
+            // ABI gate: a host package with only unsupported native ABIs
+            // (e.g. arm64-only on x86_64) must not publish READY; it
+            // would fail at launch with WRONG_ABI. Fall through to the
+            // official download when configured (it may carry a
+            // supported ABI); without a config, fail honestly.
+            if (!abiMismatch(pkg)) {
+                ready(fromHost(base, pkg, pkg.label.ifBlank { base.displayName }, BootstrapSource.HOST_REFERENCE), attempt)
+                return
+            }
+            if (config == null) {
+                return failed(base, attempt, "ABI_MISMATCH",
+                    "宿主应用宝原生 ABI（${pkg.abis.sorted().joinToString().ifBlank { pkg.primaryCpuAbi ?: "未探测到" }}）与设备不符，且无官方下载配置可换取匹配 ABI 的安装包")
+            }
         }
         if (config == null) { blocked(base, attempt, BootstrapPhase.NEEDS_USER, "NO_DOWNLOAD_CONFIG",
             "宿主包 com.tencent.android.qqdownloader 未安装，且 assets://bootstrap/downloads.json 没有应用宝官方下载 URL、SHA-256 和签名配置。请补齐可信官方下载配置后点重试。"); return }
@@ -471,6 +525,13 @@ class BootstrapCoordinator(
             if (!archive.signerSha256.equals(config.signingCertificateSha256, ignoreCase = true)) {
                 return failed(download, attempt, "SIGNATURE_MISMATCH",
                     "应用宝 APK ${result.file} 签名应为 ${config.signingCertificateSha256}，实际 ${archive.signerSha256 ?: "无法读取"}。请检查官方下载来源并点重试。")
+            }
+            if (abiMismatch(archive)) {
+                // Downloaded package verified but cannot run on this
+                // device (e.g. arm64-only 应用宝 on x86_64): FAILED, not
+                // a false READY that only dies at launch as WRONG_ABI.
+                return failed(download, attempt, "ABI_MISMATCH",
+                    "应用宝 APK ${result.file} 原生 ABI（${archive.abis.sorted().joinToString()}）与设备不符，无法在容器内启动。请在匹配 ABI 的设备上重试。")
             }
             set(download, BootstrapPhase.PREPARING, attempt)
             val stable = marketFile(archive.versionCode)
