@@ -50,6 +50,38 @@ public class BindServicePolicyTest {
     }
 
     @Test
+    public void explicitSystemBrokerNotInGuestIsAbsorbedForDegradation() {
+        // Platform broker attests caller package+certificate; neither
+        // guest nor host identity can satisfy it, so answer not-bound
+        // and let the client degrade instead of hanging.
+        assertEquals(ABSORB, BindServicePolicy.decide(
+                "com.example.platformbroker", GUEST, HOST,
+                false, false, null, true, true));
+    }
+
+    @Test
+    public void systemBrokerInstalledInGuestOrOpenStillBinds() {
+        // Dependency installed inside the guest space resolves there.
+        assertEquals(ABSORB, BindServicePolicy.decide(
+                "com.example.platformbroker", GUEST, HOST,
+                true, false, null, true, true));
+        assertEquals(PROXY_STUB, BindServicePolicy.decide(
+                "com.example.platformbroker", GUEST, HOST,
+                true, false, HOST, true, true));
+        // Open system packages keep passthrough.
+        assertEquals(PASSTHROUGH_ORIGINAL, BindServicePolicy.decide(
+                "com.example.platformbroker", GUEST, HOST,
+                false, true, null, true, true));
+        // Implicit intents and non-system external apps unchanged.
+        assertEquals(PASSTHROUGH_ORIGINAL, BindServicePolicy.decide(
+                "com.example.platformbroker", GUEST, HOST,
+                false, false, null, false, true));
+        assertEquals(PASSTHROUGH_ORIGINAL, BindServicePolicy.decide(
+                "com.example.external", GUEST, HOST,
+                false, false, null, true, false));
+    }
+
+    @Test
     public void guestOwnedDetection() {
         assertTrue(BindServicePolicy.isGuestOwned(GUEST, GUEST, false));
         assertTrue(BindServicePolicy.isGuestOwned("com.example.other", GUEST, true));

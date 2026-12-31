@@ -7,6 +7,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.IIntentReceiver;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ProviderInfo;
 import android.content.pm.ResolveInfo;
@@ -364,6 +365,34 @@ public class IActivityManagerProxy extends ClassInvocationStub {
         }
     }
 
+    private static final java.util.Map<String, Boolean> sSystemPackageCache =
+            new java.util.HashMap<>();
+
+    /** Real platform placement of a package, via the (proxied) package
+     *  manager: guest-installed packages answer from the virtual PM,
+     *  system packages pass through with their real flags. Cached. */
+    private static boolean isRealSystemPackage(String pkg) {
+        if (pkg == null) return false;
+        synchronized (sSystemPackageCache) {
+            Boolean cached = sSystemPackageCache.get(pkg);
+            if (cached != null) return cached;
+        }
+        boolean system = false;
+        try {
+            ApplicationInfo info = BlackBoxCore.getContext().getPackageManager()
+                    .getApplicationInfo(pkg, 0);
+            system = info != null && (info.flags
+                    & (ApplicationInfo.FLAG_SYSTEM
+                    | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
+        } catch (Throwable ignored) {
+            // Unknown placement: keep the previous passthrough behaviour.
+        }
+        synchronized (sSystemPackageCache) {
+            sSystemPackageCache.put(pkg, system);
+        }
+        return system;
+    }
+
     public static Object BindServiceCommon(Object who, Method method, Object[] args,int callingPackageIndex) throws Throwable {
         return BindServiceCommon(who, method, args, callingPackageIndex, -1);
     }
@@ -396,9 +425,19 @@ public class IActivityManagerProxy extends ClassInvocationStub {
             }
             String proxyPkg = proxyIntent != null && proxyIntent.getComponent() != null
                     ? proxyIntent.getComponent().getPackageName() : null;
+            boolean explicitComponent = intent.getComponent() != null;
+            boolean targetSystemPackage = explicitComponent && !resolvedInGuest
+                    && !openPackage && isRealSystemPackage(targetPkg);
             BindServicePolicy.Decision decision = BindServicePolicy.decide(
                     targetPkg, guestPkg, BlackBoxCore.getHostPkg(),
-                    resolvedInGuest, openPackage, proxyPkg);
+                    resolvedInGuest, openPackage, proxyPkg,
+                    explicitComponent, targetSystemPackage);
+            if (decision == BindServicePolicy.Decision.ABSORB
+                    && targetSystemPackage) {
+                top.niunaijun.blackbox.EngineDiag.log("compat",
+                        "stage=bind_absorbed_system_broker target=" + targetPkg
+                                + " component=" + intent.getComponent());
+            }
             switch (decision) {
                 case ABSORB:
                     // Guest-owned (incl. isolated/sandboxed child-process

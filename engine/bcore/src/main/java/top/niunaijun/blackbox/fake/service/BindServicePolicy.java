@@ -111,10 +111,41 @@ public final class BindServicePolicy {
     public static Decision decide(String targetPackage, String guestPackage,
                                   String hostPackage, boolean resolvedInGuest,
                                   boolean openPackage, String proxyComponentPackage) {
+        return decide(targetPackage, guestPackage, hostPackage, resolvedInGuest,
+                openPackage, proxyComponentPackage, false, false);
+    }
+
+    /**
+     * @param explicitComponent bind intent names a concrete component
+     * @param targetSystemPackage target is a real platform (system) package
+     *                            that is not installed inside the guest space
+     */
+    public static Decision decide(String targetPackage, String guestPackage,
+                                  String hostPackage, boolean resolvedInGuest,
+                                  boolean openPackage, String proxyComponentPackage,
+                                  boolean explicitComponent,
+                                  boolean targetSystemPackage) {
         if (proxyComponentPackage != null && proxyComponentPackage.equals(hostPackage)) {
             return Decision.PROXY_STUB;
         }
         if (isGuestOwned(targetPackage, guestPackage, resolvedInGuest)) {
+            return Decision.ABSORB;
+        }
+        if (explicitComponent && targetSystemPackage && !openPackage
+                && targetPackage != null && !targetPackage.equals(hostPackage)) {
+            // Platform broker services attest the caller by package +
+            // signing certificate against an allowlist. A guest process
+            // can present neither identity truthfully: the guest package
+            // matches its certificate but not the calling uid, the host
+            // package matches the uid but not any allowlist. Passing the
+            // bind through therefore connects and then hangs the client
+            // awaiting a callback the broker silently refuses. The
+            // truthful virtual semantics is that this package is not
+            // installed in the guest space, so answer "not bound"
+            // locally and let the client library take its standard
+            // service-unavailable degradation path. Installing the
+            // dependency inside the guest space (resolvedInGuest) or an
+            // open system package still binds normally.
             return Decision.ABSORB;
         }
         // Host/open/external/implicit targets are legitimate system binds.
