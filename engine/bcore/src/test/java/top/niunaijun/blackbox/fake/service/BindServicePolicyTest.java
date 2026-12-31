@@ -90,6 +90,26 @@ public class BindServicePolicyTest {
                 null, GUEST, HOST));
     }
 
+    static class FakeBrokerRequest {
+        String packageName;
+        String other = "keep-me";
+        FakeBrokerRequest nested;
+    }
+
+    @Test
+    public void brokerRequestPackageFieldAbsorbedToHost() {
+        FakeBrokerRequest request = new FakeBrokerRequest();
+        request.packageName = GUEST;
+        request.nested = new FakeBrokerRequest();
+        request.nested.packageName = GUEST;
+        IActivityManagerProxy.rewriteGuestPackageFields(request, GUEST, HOST,
+                0, java.util.Collections.newSetFromMap(
+                        new java.util.IdentityHashMap<>()));
+        assertEquals(HOST, request.packageName);
+        assertEquals(HOST, request.nested.packageName);
+        assertEquals("keep-me", request.other);
+    }
+
     @Test
     public void absorbedResultIsPlainNotBound() {
         // 0 -> ContextImpl returns false; negative would throw.

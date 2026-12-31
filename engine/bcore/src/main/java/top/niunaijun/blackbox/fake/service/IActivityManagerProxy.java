@@ -539,6 +539,86 @@ public class IActivityManagerProxy extends ClassInvocationStub {
                 Object value = extras.get(key);
                 if (guestPkg.equals(value)) {
                     intent.putExtra(key, hostPkg);
+                } else if (value != null) {
+                    // Brokers commonly carry the client package inside a
+                    // request parcelable extra rather than a plain string;
+                    // rewrite exact guest-package string fields in place.
+                    rewriteGuestPackageFields(value, guestPkg, hostPkg, 0,
+                            java.util.Collections.newSetFromMap(
+                                    new java.util.IdentityHashMap<>()));
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Deep, generic identity absorption for bind intent extras: any
+     * non-static String field whose value is exactly the guest package is
+     * replaced with the host package, recursing into nested bundles,
+     * arrays, collections and plain extra objects. Only exact matches are
+     * touched, so unrelated payload data is preserved.
+     */
+    static void rewriteGuestPackageFields(Object value, String guestPkg,
+                                          String hostPkg, int depth,
+                                          java.util.Set<Object> seen) {
+        if (value == null || depth > 4 || !seen.add(value)) return;
+        try {
+            if (value instanceof android.os.Bundle) {
+                android.os.Bundle bundle = (android.os.Bundle) value;
+                for (String key : bundle.keySet()) {
+                    Object child = bundle.get(key);
+                    if (guestPkg.equals(child)) {
+                        bundle.putString(key, hostPkg);
+                    } else {
+                        rewriteGuestPackageFields(child, guestPkg, hostPkg,
+                                depth + 1, seen);
+                    }
+                }
+                return;
+            }
+            if (value instanceof Object[]) {
+                Object[] array = (Object[]) value;
+                for (int i = 0; i < array.length; i++) {
+                    if (guestPkg.equals(array[i])) array[i] = hostPkg;
+                    else rewriteGuestPackageFields(array[i], guestPkg, hostPkg,
+                            depth + 1, seen);
+                }
+                return;
+            }
+            if (value instanceof java.util.Collection) {
+                for (Object child : (java.util.Collection<?>) value) {
+                    rewriteGuestPackageFields(child, guestPkg, hostPkg,
+                            depth + 1, seen);
+                }
+                return;
+            }
+            Class<?> type = value.getClass();
+            if (type.isPrimitive() || type.getName().startsWith("java.")
+                    || type.getName().startsWith("android.os.")) {
+                return;
+            }
+            for (Class<?> c = type; c != null && c != Object.class;
+                 c = c.getSuperclass()) {
+                for (java.lang.reflect.Field field : c.getDeclaredFields()) {
+                    int mods = field.getModifiers();
+                    if (java.lang.reflect.Modifier.isStatic(mods)
+                            || java.lang.reflect.Modifier.isFinal(mods)) {
+                        continue;
+                    }
+                    try {
+                        field.setAccessible(true);
+                        Object child = field.get(value);
+                        if (field.getType() == String.class
+                                && guestPkg.equals(child)) {
+                            field.set(value, hostPkg);
+                        } else if (child != null
+                                && !field.getType().isPrimitive()) {
+                            rewriteGuestPackageFields(child, guestPkg, hostPkg,
+                                    depth + 1, seen);
+                        }
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
         } catch (Throwable ignored) {
