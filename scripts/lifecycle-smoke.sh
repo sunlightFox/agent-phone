@@ -184,11 +184,20 @@ trap collect_logs EXIT
 
 # --- UI helpers (uiautomator dump + python bounds parsing, no coordinates guessed) ---
 dump_ui() { # dump_ui NAME -> writes steps/NAME.xml, echoes path
-  local name="$1" xml="$out_dir/steps/$1.xml"
-  "${ADB[@]}" shell uiautomator dump /sdcard/lifecycle_dump.xml >/dev/null 2>&1
-  "${ADB[@]}" pull /sdcard/lifecycle_dump.xml "$xml" >/dev/null 2>&1 \
-    || "${ADB[@]}" exec-out cat /sdcard/lifecycle_dump.xml > "$xml" 2>/dev/null
-  "${ADB[@]}" exec-out screencap -p > "$out_dir/steps/$1.png" 2>/dev/null || true
+  # No screencap per dump: over the wqf tunnel a PNG pull costs tens of
+  # seconds and starves wait_text budgets (final28 ANR run). Screenshot only
+  # when LIFECYCLE_SCREENSHOT=1. Retry null-root dumps (UiAutomation busy).
+  local name="$1" xml="$out_dir/steps/$1.xml" try
+  for try in 1 2 3; do
+    if "${ADB[@]}" shell uiautomator dump /sdcard/lifecycle_dump.xml 2>&1 | grep -q "dumped to"; then
+      "${ADB[@]}" exec-out cat /sdcard/lifecycle_dump.xml > "$xml" 2>/dev/null
+      [ -s "$xml" ] && break
+    fi
+    sleep 3
+  done
+  if [ "${LIFECYCLE_SCREENSHOT:-0}" = "1" ]; then
+    "${ADB[@]}" exec-out screencap -p > "$out_dir/steps/$1.png" 2>/dev/null || true
+  fi
   printf '%s' "$xml"
 }
 
@@ -289,7 +298,10 @@ log_contains() { # PATTERN
     "${ADB[@]}" shell run-as "$PKG" cat "files/logs/$f" > "$out_dir/logs/$f" 2>/dev/null || true
     grep -Eq "$pat" "$out_dir/logs/$f" 2>/dev/null && return 0
   done
-  "${ADB[@]}" logcat -d -v threadtime 2>/dev/null | grep -Eq "$pat" && return 0
+  # Exclude the test harness itself: uiautomator dump timeouts log
+  # FATAL EXCEPTION from com.android.commands.uiautomator (final28).
+  "${ADB[@]}" logcat -d -v threadtime 2>/dev/null \
+    | grep -Ev 'uiautomator|UiAutomation' | grep -Eq "$pat" && return 0
   return 1
 }
 AMS_PAT='ams_-5|ams=-5|ams_result=-5'
