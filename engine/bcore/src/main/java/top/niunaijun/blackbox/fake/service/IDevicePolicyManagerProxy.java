@@ -2,6 +2,7 @@ package top.niunaijun.blackbox.fake.service;
 
 import android.content.ComponentName;
 import android.content.Context;
+import android.os.Bundle;
 
 import java.lang.reflect.Method;
 
@@ -67,6 +68,16 @@ public class IDevicePolicyManagerProxy extends BinderInvocationStub {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             return "BlackBox";
+        }
+    }
+
+    @ProxyMethod("getApplicationRestrictions")
+    public static class GetApplicationRestrictions extends MethodHook {
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            // No managed restrictions in the guest space; forwarding would
+            // hit the other-user/app check. See UserRestrictionsPolicy.
+            return new Bundle();
         }
     }
 

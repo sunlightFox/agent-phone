@@ -1,6 +1,7 @@
 package top.niunaijun.blackbox.fake.service;
 
 import android.content.Context;
+import android.os.Bundle;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -8,11 +9,11 @@ import java.util.ArrayList;
 import black.android.content.pm.BRUserInfo;
 import black.android.os.BRIUserManagerStub;
 import black.android.os.BRServiceManager;
-import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.app.BActivityThread;
 import top.niunaijun.blackbox.fake.hook.BinderInvocationStub;
 import top.niunaijun.blackbox.fake.hook.MethodHook;
 import top.niunaijun.blackbox.fake.hook.ProxyMethod;
+import top.niunaijun.blackbox.fake.hook.ProxyMethods;
 
 
 public class IUserManagerProxy extends BinderInvocationStub {
@@ -35,12 +36,24 @@ public class IUserManagerProxy extends BinderInvocationStub {
         return false;
     }
 
-    @ProxyMethod("getApplicationRestrictions")
-    public static class GetApplicationRestrictions extends MethodHook {
+    // Restriction queries are answered locally: forwarding them fails the
+    // system service's other-user/app check under the host UID and crashes
+    // guests. Empty bundle / false is the unrestricted-user answer.
+    @ProxyMethods({"getApplicationRestrictions", "getApplicationRestrictionsForUser",
+            "getUserRestrictions", "getRestrictionsForUser", "getUserRestrictionSources"})
+    public static class EmptyRestrictions extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            args[0] = BlackBoxCore.getHostPkg();
-            return method.invoke(who, args);
+            return new Bundle();
+        }
+    }
+
+    @ProxyMethods({"hasUserRestriction", "hasUserRestrictionForUser",
+            "hasBaseUserRestriction", "hasUserRestrictionOnAnyUser"})
+    public static class NoUserRestriction extends MethodHook {
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            return false;
         }
     }
 
