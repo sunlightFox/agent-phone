@@ -54,20 +54,34 @@ object GuestCrashLog {
         return null
     }
 
-    /** Returns the first matching crash line for [pkg]'s main process, or null. */
+    /**
+     * Returns the latest matching crash line for [pkg]'s main process, or
+     * null. A crash superseded by a later main-process init/resume in the
+     * same segment is stale (previous instance pruned during relaunch, or
+     * the guest restarted itself): reporting it fails a live manual open
+     * and the failure dialog then intercepts all guest touch input.
+     */
     fun findMainProcessCrash(text: String, pkg: String): String? {
         if (pkg.isBlank()) return null
+        var crash: String? = null
         for (raw in text.lineSequence()) {
             val line = raw.trim()
             if (line.isEmpty()) continue
             val fields = parse(line)
-            if (fields["stage"] !in stages) continue
             if (fields["pkg"] != pkg) continue
-            // Main process only; missing process field is not proof.
-            if (fields["process"] != pkg) continue
-            return line
+            when (fields["stage"]) {
+                in stages -> {
+                    // Main process only; missing process field is not proof.
+                    if (fields["process"] == pkg) crash = line
+                }
+                "init_process", "guest_resumed" -> {
+                    if (fields["process"] == pkg || fields["stage"] == "guest_resumed") {
+                        crash = null
+                    }
+                }
+            }
         }
-        return null
+        return crash
     }
 
     private fun parse(line: String): HashMap<String, String> {

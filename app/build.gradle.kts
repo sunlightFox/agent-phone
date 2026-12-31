@@ -33,8 +33,8 @@ android {
         applicationId = "dev.agentphone"
         minSdk = 28
         targetSdk = 35
-        versionCode = 19
-        versionName = "0.1.18"
+        versionCode = 20
+        versionName = "0.1.19"
     }
 
     // ABI flavor：arm64 真机正式包（dsh/Chrome 预装/libblackbox 均 arm64）；

@@ -41,6 +41,16 @@ class GuestCrashLogTest {
         assertNull(GuestCrashLog.findMainProcessCrash(log, chrome))
         assertNull(GuestCrashLog.findMainProcessCrash(log, ""))
     }
+    @Test fun crashSupersededByLaterInitOrResumeIsStale() {
+        val died = "[process] stage=process_died pkg=$chrome process=$chrome pid=1"
+        val init = "[process] stage=init_process pkg=$chrome process=$chrome pid=2"
+        val resumed = "[offscreen] stage=guest_resumed pkg=$chrome activity=Main"
+        assertNull(GuestCrashLog.findMainProcessCrash("$died\n$init", chrome))
+        assertNull(GuestCrashLog.findMainProcessCrash("$died\n$resumed", chrome))
+        // A crash after the restart is still reported.
+        assertNotNull(GuestCrashLog.findMainProcessCrash("$died\n$init\n$died", chrome))
+    }
+
     @Test fun childKindsAndThirdPartyNativeKindAreGeneric() {
         val pkg = "com.example.browser"
         val renderer = GuestCrashLog.findEvent(

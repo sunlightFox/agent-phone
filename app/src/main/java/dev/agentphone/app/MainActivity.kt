@@ -126,7 +126,12 @@ class MainActivity : ComponentActivity() {
         hostVisible = true
         pendingManualFailure?.let { (request, failure) ->
             pendingManualFailure = null
-            presentManualFailure(request, failure)
+            // Drop stale failures when the guest window is actually alive;
+            // presenting one would overlay and block manual guest input.
+            val alive = runCatching {
+                AppServices.get(applicationContext).manualWindowAlive(request.appId)
+            }.getOrDefault(false)
+            if (!alive) presentManualFailure(request, failure)
         }
     }
 
@@ -180,7 +185,13 @@ class MainActivity : ComponentActivity() {
                         request.appId, code,
                         "手动打开已接受，但在 ${elapsed}ms 内未确认 guest 进程和窗口。请点击重试。",
                     )
-                    if (!hostVisible) {
+                    // Recheck at presentation time: a guest that came up
+                    // after the crash evidence must not get a modal host
+                    // dialog over it intercepting manual touch input.
+                    val now = manualEvidence(services, request.appId, logStart)
+                    if (now.processAlive && now.windowVisible) {
+                        Unit
+                    } else if (!hostVisible) {
                         pendingManualFailure = request to failure
                     } else {
                         presentManualFailure(request, failure)
