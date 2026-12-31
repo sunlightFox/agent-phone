@@ -2,6 +2,7 @@ package dev.agentphone.engine.blackbox
 
 import android.content.Context
 import android.os.Bundle
+import android.os.DeadObjectException
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
@@ -32,6 +33,23 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
     private val packages = ConcurrentHashMap<AppId, InstalledPackage>()
 
     @Volatile private var failure = "Bcore prewarm pending"
+
+    /**
+     * Run a :black service call; on DeadObject (server frozen by the cached
+     * freezer or restarted) evict both manager caches so the next service
+     * fetch rebinds through the bind provider, which wakes :black, then
+     * retry once. Without this every later open fails the same way.
+     */
+    private fun <T> withRebindRetry(what: String, block: () -> T): T {
+        return try {
+            block()
+        } catch (e: DeadObjectException) {
+            EngineDiag.log("bridge", "stage=rebind_retry what=$what cause=${e.message}")
+            BlackBoxCore.getBActivityManager().clearServiceCache()
+            BlackBoxCore.getBPackageManager().clearServiceCache()
+            block()
+        }
+    }
 
     override fun unavailableReason() = failure
     override fun slotPlan() = ProxySlotPlan(ProxyManifest.FREE_COUNT, ":p")
@@ -224,7 +242,7 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
         }
         ColdStartProbe.span(pkg, "bridge_pre_launch", probeLaunchStart, "mode=$mode")
         val start = SystemClock.elapsedRealtime()
-        val stage = core.launchApkStage(pkg, USER, displayId)
+        val stage = withRebindRetry("launch") { core.launchApkStage(pkg, USER, displayId) }
         ColdStartProbe.span(pkg, "bridge_launch_stage", start,
                 "mode=$mode display=$displayId stage=$stage")
         ColdStartProbe.span(pkg, "bridge_total", probeLaunchStart,
@@ -245,7 +263,9 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
         val targetApplied = displayId ?: 0
         if (evidenceBefore != null && appliedBefore != targetApplied) {
             val recreated = runCatching {
-                BlackBoxCore.getBActivityManager().service?.recreateGuest(pkg, USER) == true
+                withRebindRetry("migrate_recreate") {
+                    BlackBoxCore.getBActivityManager().service?.recreateGuest(pkg, USER) == true
+                }
             }.getOrDefault(false)
             EngineDiag.log("offscreen", "stage=migrate_recreate pkg=$pkg mode=$mode" +
                 " appliedBefore=$appliedBefore target=$targetApplied recreated=$recreated")
@@ -263,22 +283,27 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
             ?: return EngineResult.Failed(InstallErrorCode.NOT_REGISTERED, "Missing Bcore binding")
         val pkg = installed.identity.packageName
         // Use the actual Binder. The upstream convenience methods swallow RemoteException.
-        val service = BlackBoxCore.getBPackageManager().service ?: return unavailable()
         OffscreenDisplay.clearConfig(app, pkg)
-        service.stopPackage(pkg, USER)
-        if (remove) {
-            service.uninstallPackageAsUser(pkg, USER)
-            if (service.isInstalled(pkg, USER) || !release(pkg, appId.value)) {
-                return EngineResult.Failed(InstallErrorCode.IO_FAILURE, "Bcore revoke incomplete")
+        return withRebindRetry("stop") {
+            val service = BlackBoxCore.getBPackageManager().service ?: return@withRebindRetry unavailable()
+            service.stopPackage(pkg, USER)
+            if (remove) {
+                service.uninstallPackageAsUser(pkg, USER)
+                if (service.isInstalled(pkg, USER) || !release(pkg, appId.value)) {
+                    return@withRebindRetry EngineResult.Failed(
+                        InstallErrorCode.IO_FAILURE, "Bcore revoke incomplete")
+                }
+                packages.remove(appId)
             }
-            packages.remove(appId)
+            EngineResult.Completed
         }
-        return EngineResult.Completed
     }
 
     internal fun guestActivity(appId: AppId): Bundle? {
         val pkg = packages[appId]?.identity?.packageName ?: return null
-        return BlackBoxCore.getBActivityManager().service?.guestActivity(pkg, USER)
+        return withRebindRetry("guest_activity") {
+            BlackBoxCore.getBActivityManager().service?.guestActivity(pkg, USER)
+        }
     }
 
     /**
@@ -290,7 +315,10 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
         val pkg = packages[appId]?.identity?.packageName ?: return null
         val service = BlackBoxCore.getBActivityManager().service ?: return null
         val bundle = runCatching {
-            service.guestSignalSnapshot(pkg, USER, endpointUrls.joinToString(","))
+            withRebindRetry("guest_signal") {
+                BlackBoxCore.getBActivityManager().service
+                    ?.guestSignalSnapshot(pkg, USER, endpointUrls.joinToString(","))
+            }
         }.getOrNull() ?: return null
         return bundleToMap(bundle)
     }
@@ -317,15 +345,20 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
     /** Guest-process offscreen control binder (null until guest registers). */
     fun guestUiBinder(appId: AppId): android.os.IBinder? {
         val pkg = packages[appId]?.identity?.packageName ?: return null
-        return runCatching { BlackBoxCore.getBActivityManager().service?.guestUiBinder(pkg, USER) }
-            .getOrNull()
+        return runCatching {
+            withRebindRetry("guest_ui_binder") {
+                BlackBoxCore.getBActivityManager().service?.guestUiBinder(pkg, USER)
+            }
+        }.getOrNull()
     }
 
     /** Restore the user's screen after offscreen launch (shortest flash). */
     fun moveGuestTaskToBack(appId: AppId): Boolean {
         val pkg = packages[appId]?.identity?.packageName ?: return false
         val ok = runCatching {
-            BlackBoxCore.getBActivityManager().service?.moveGuestTaskToBack(pkg, USER) == true
+            withRebindRetry("move_task_to_back") {
+                BlackBoxCore.getBActivityManager().service?.moveGuestTaskToBack(pkg, USER) == true
+            }
         }.getOrDefault(false)
         EngineDiag.log("offscreen", "stage=move_task_to_back pkg=$pkg ok=$ok")
         return ok
@@ -342,7 +375,9 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
             return false
         }
         val recreated = runCatching {
-            BlackBoxCore.getBActivityManager().service?.recreateGuest(pkg, USER) == true
+            withRebindRetry("recreate") {
+                BlackBoxCore.getBActivityManager().service?.recreateGuest(pkg, USER) == true
+            }
         }.getOrDefault(false)
         EngineDiag.log("offscreen", "stage=resume_recreate app=$appId pkg=$pkg epoch=$epoch" +
             " display=$displayId recreated=$recreated foreground=false")
@@ -356,7 +391,9 @@ class BcoreBridge(context: Context) : BlackBoxBridge {
         val cleared = OffscreenDisplay.clearConfig(app, pkg)
         if (!cleared) return false
         val recreated = runCatching {
-            BlackBoxCore.getBActivityManager().service?.recreateGuest(pkg, USER) == true
+            withRebindRetry("recreate") {
+                BlackBoxCore.getBActivityManager().service?.recreateGuest(pkg, USER) == true
+            }
         }.getOrDefault(false)
         EngineDiag.log("offscreen", "stage=takeover_reveal app=$appId pkg=$pkg configCleared=$cleared recreated=$recreated")
         return recreated

@@ -182,15 +182,39 @@ public class BlackBoxCore extends ClientConfiguration {
     public IBinder getService(String name) {
         if (isServerProcess()) return ServiceManager.getService(name);
         IBinder binder = mServices.get(name);
-        if (binder == null || !binder.isBinderAlive()) {
+        if (binder != null && binder.isBinderAlive()) return binder;
+        if (binder != null) mServices.remove(name, binder);
+        // The provider call also wakes a frozen/dead :black process: the
+        // system unfreezes (or restarts) the provider's process to serve it.
+        // Retry once because a just-unfrozen server may miss the first call.
+        for (int attempt = 0; attempt < 2; attempt++) {
             Bundle args = new Bundle();
             args.putString("_B_|_server_name_", name);
             Bundle result = ProviderCall.callSafely(ProxyManifest.getBindProvider(), "VM", null, args);
-            if (result == null) return null;
-            binder = BundleCompat.getBinder(result, "_B_|_server_");
-            if (binder != null) mServices.put(name, binder);
+            binder = result == null ? null : BundleCompat.getBinder(result, "_B_|_server_");
+            if (binder != null && binder.isBinderAlive()) {
+                mServices.put(name, binder);
+                final IBinder bound = binder;
+                try {
+                    bound.linkToDeath(() -> mServices.remove(name, bound), 0);
+                } catch (android.os.RemoteException ignored) {
+                    mServices.remove(name, bound);
+                }
+                return binder;
+            }
+            if (attempt == 0) {
+                try { Thread.sleep(300); } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
         }
-        return binder;
+        return null;
+    }
+
+    /** Evict a cached server binder so the next getService rebinds (waking :black). */
+    public void invalidateService(String name) {
+        mServices.remove(name);
     }
 
     public synchronized void doAttachBaseContext(Context context, ClientConfiguration configuration) {

@@ -50,7 +50,8 @@ public abstract class BlackManager<Service extends IInterface> {
         long currentTime = System.currentTimeMillis();
         if (currentTime - mLastServiceCreationTime < MIN_SERVICE_CREATION_INTERVAL_MS) {
             Log.d(TAG, "Rate limiting service creation for " + getServiceName());
-            return mService; 
+            Service stale = mService;
+            return stale != null && stale.asBinder().isBinderAlive() ? stale : null;
         }
 
         try {
@@ -103,6 +104,7 @@ public abstract class BlackManager<Service extends IInterface> {
                                 Log.w(TAG, "Error unlinking death recipient for " + getServiceName(), e);
                             }
                             if (mService == serviceRef) mService = null;
+                            BlackBoxCore.get().invalidateService(getServiceName());
                             Log.w(TAG, "Service died: " + getServiceName());
                         }
                     }, 0);
@@ -135,6 +137,8 @@ public abstract class BlackManager<Service extends IInterface> {
     
     public void clearServiceCache() {
         mService = null;
+        mServiceCreationFailed.set(false);
+        BlackBoxCore.get().invalidateService(getServiceName());
         Log.d(TAG, "Cleared service cache for " + getServiceName());
     }
     

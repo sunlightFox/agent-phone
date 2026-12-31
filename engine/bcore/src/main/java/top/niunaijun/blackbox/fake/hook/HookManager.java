@@ -17,6 +17,8 @@ import top.niunaijun.blackbox.fake.service.IActivityClientProxy;
 import top.niunaijun.blackbox.fake.service.IActivityManagerProxy;
 import top.niunaijun.blackbox.fake.service.IActivityTaskManagerProxy;
 import top.niunaijun.blackbox.fake.service.IAlarmManagerProxy;
+import top.niunaijun.blackbox.fake.service.IJobSchedulerProxy;
+import top.niunaijun.blackbox.fake.service.ILocaleManagerProxy;
 import top.niunaijun.blackbox.fake.service.IAppOpsManagerProxy;
 import top.niunaijun.blackbox.fake.service.IAppWidgetManagerProxy;
 import top.niunaijun.blackbox.fake.service.IAttributionSourceProxy;
@@ -162,6 +164,8 @@ public class HookManager {
             // libraries such as Cronet can reach the privileged Binder APIs.
             addInjector(new INetworkManagementServiceProxy());
             addInjector(new INetworkPolicyManagerProxy());
+            addInjector(new IJobSchedulerProxy());
+            addInjector(new ILocaleManagerProxy());
             addInjector(new ApkAssetsProxy());
             addInjector(new ResourcesManagerProxy());
             
