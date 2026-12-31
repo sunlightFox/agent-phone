@@ -37,7 +37,32 @@ public final class BindServicePolicy {
      */
     public static final int ABSORBED_RESULT = 0;
 
+    /** ServiceInfo.FLAG_ISOLATED_PROCESS (mirrored to stay pure-JVM). */
+    public static final int FLAG_ISOLATED_PROCESS = 0x00000002;
+
     private BindServicePolicy() {
+    }
+
+    /** Whether the guest service declares an isolated process. Such services
+     * must be bound through a host stub that is itself isolatedProcess=true;
+     * a plain stub cannot take an instance name and the guest's child
+     * process never starts. */
+    public static boolean isIsolatedService(int serviceInfoFlags) {
+        return (serviceInfoFlags & FLAG_ISOLATED_PROCESS) != 0;
+    }
+
+    /**
+     * Instance name presented to the system for an isolated stub bind. It
+     * must be unique per guest process slot (two guest child processes
+     * sharing one stub component and instance name would be merged into a
+     * single isolated process) while preserving the guest's own instance
+     * distinction.
+     */
+    public static String isolatedInstanceName(String stubInstance, String guestInstance) {
+        String base = stubInstance == null || stubInstance.isEmpty()
+                ? "guest" : stubInstance;
+        if (guestInstance == null || guestInstance.isEmpty()) return base;
+        return base + "_" + guestInstance.replaceAll("[^A-Za-z0-9_.-]", "_");
     }
 
     /**

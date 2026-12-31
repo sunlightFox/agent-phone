@@ -36,6 +36,8 @@ public class ProxyContentProvider extends ContentProvider {
     @Override
     public Bundle call(@NonNull String method, @Nullable String arg, @Nullable Bundle extras) {
         if (method.equals("_Black_|_init_process_")) {
+            // Provider is published by now; safe to install the heavy hooks.
+            BlackBoxCore.get().ensureGuestHooks();
             assert extras != null;
             extras.setClassLoader(AppConfig.class.getClassLoader());
             AppConfig appConfig = extras.getParcelable(AppConfig.KEY);

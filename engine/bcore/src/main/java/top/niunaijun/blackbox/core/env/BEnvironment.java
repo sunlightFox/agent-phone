@@ -16,8 +16,30 @@ import top.niunaijun.blackbox.utils.FileUtils;
  * never disagree about where a guest directory lives.
  */
 public class BEnvironment {
-    private static final File sVirtualRoot = new File(BlackBoxCore.getContext().getCacheDir().getParent(), "blackbox");
-    private static final File sExternalVirtualRoot = BlackBoxCore.getContext().getExternalFilesDir("blackbox");
+    private static final File sVirtualRoot = virtualRoot();
+    private static final File sExternalVirtualRoot = externalVirtualRoot();
+
+    // Static init must not fail in an isolated stub process, where the
+    // storage service is unpublished and getExternalFilesDir() NPEs;
+    // a failed clinit poisons every later BEnvironment reference and the
+    // guest child service can never bind. Paths are still spelled the
+    // same; isolated processes simply cannot create them.
+    private static File virtualRoot() {
+        try {
+            return new File(BlackBoxCore.getContext().getCacheDir().getParent(), "blackbox");
+        } catch (Throwable ignored) {
+            return new File("/data/user/0/" + BlackBoxCore.getHostPkg() + "/blackbox");
+        }
+    }
+
+    private static File externalVirtualRoot() {
+        try {
+            File dir = BlackBoxCore.getContext().getExternalFilesDir("blackbox");
+            if (dir != null) return dir;
+        } catch (Throwable ignored) {
+        }
+        return new File(sVirtualRoot, "external");
+    }
 
     public static File JUNIT_JAR = new File(getCacheDir(), "junit.apk");
     public static File EMPTY_JAR = new File(getCacheDir(), "empty.apk");

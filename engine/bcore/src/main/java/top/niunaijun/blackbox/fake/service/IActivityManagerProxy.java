@@ -364,6 +364,10 @@ public class IActivityManagerProxy extends ClassInvocationStub {
     }
 
     public static Object BindServiceCommon(Object who, Method method, Object[] args,int callingPackageIndex) throws Throwable {
+        return BindServiceCommon(who, method, args, callingPackageIndex, -1);
+    }
+
+    public static Object BindServiceCommon(Object who, Method method, Object[] args,int callingPackageIndex,int instanceNameIndex) throws Throwable {
         Intent intent = args != null && args.length > 2 ? (Intent) args[2] : null;
         if (intent == null) {
             return BindServicePolicy.ABSORBED_RESULT;
@@ -435,6 +439,30 @@ public class IActivityManagerProxy extends ClassInvocationStub {
                         args[callingPackageIndex] = BlackBoxCore.getHostPkg();
                     }
                     args[2] = proxyIntent;
+                    if (instanceNameIndex >= 0 && instanceNameIndex < args.length) {
+                        if (proxyIntent.getBooleanExtra("_B_|_isolated_", false)) {
+                            // True isolated stub: keep an instance name so the
+                            // system forks a dedicated isolated process, made
+                            // unique per guest slot by the server extra.
+                            String guestInstance = args[instanceNameIndex] == null
+                                    ? null : String.valueOf(args[instanceNameIndex]);
+                            args[instanceNameIndex] = BindServicePolicy.isolatedInstanceName(
+                                    proxyIntent.getStringExtra("_B_|_isolated_instance_"),
+                                    guestInstance);
+                            top.niunaijun.blackbox.EngineDiag.log("compat",
+                                    "stage=bind_isolated_instance instance="
+                                            + args[instanceNameIndex]
+                                            + " component=" + intent.getComponent());
+                        } else if (args[instanceNameIndex] != null) {
+                            // Plain stub is not isolated; the system rejects an
+                            // instance name for it.
+                            top.niunaijun.blackbox.EngineDiag.log("compat",
+                                    "stage=bind_instance_name_dropped instanceName="
+                                            + args[instanceNameIndex] + " process="
+                                            + BActivityThread.getAppProcessName());
+                            args[instanceNameIndex] = null;
+                        }
+                    }
                     systemInvoked = true;
                     return method.invoke(who, args);
                 default: // PASSTHROUGH_ORIGINAL: host/open/external/implicit
@@ -505,22 +533,9 @@ public class IActivityManagerProxy extends ClassInvocationStub {
     public static class bindServiceInstance extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            // Chrome renderer launcher 用 bindIsolatedService/
-            // bindServiceInstance(instanceName="0") 拉起
-            // sandboxed_process；代理 service 非 isolated，系统拒绝
-            // instance name（"Can't use instance name '0' with
-            // non-isolated service"），异常穿回 libchrome 成为
-            // JniAndroid UncaughtException native crash。旧容器
-            // v107 已清 args[6]，compat2 漏了 bindServiceInstance
-            // 这条（bindIsolatedService 已清）。落盘归因后清掉。
-            if (args != null && args.length > 6 && args[6] != null) {
-                top.niunaijun.blackbox.EngineDiag.log("compat",
-                        "stage=bind_instance_name_dropped instanceName="
-                                + args[6] + " process="
-                                + BActivityThread.getAppProcessName());
-                args[6] = null;
-            }
-            return BindServiceCommon(who,method,args,7);
+            // Instance name is kept when the server produced an isolated
+            // stub, dropped for a plain stub (see BindServiceCommon).
+            return BindServiceCommon(who,method,args,7,6);
         }
 
         @Override
@@ -534,9 +549,7 @@ public class IActivityManagerProxy extends ClassInvocationStub {
     public static class BindIsolatedService extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            
-            args[6] = null;
-            return BindServiceCommon(who,method,args,7);
+            return BindServiceCommon(who,method,args,7,6);
         }
 
         @Override

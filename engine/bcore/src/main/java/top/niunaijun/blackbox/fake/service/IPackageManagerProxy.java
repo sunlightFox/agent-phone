@@ -307,7 +307,12 @@ public class IPackageManagerProxy extends BinderInvocationStub {
             String packageName = (String) args[0];
             int flags = MethodParameterUtils.toInt(args[1]);
             if (packageName != null && packageName.equals(BlackBoxCore.getHostPkg())) {
-                return null; // container itself is not a guest-visible package
+                // Guest code can observe the host stub component (e.g. a
+                // child-process service connection name) and query its
+                // package; that identity is the guest app itself.
+                String guest = BActivityThread.getAppPackageName();
+                if (guest == null || guest.equals(packageName)) return null;
+                packageName = guest;
             }
             PackageInfo packageInfo = BlackBoxCore.getBPackageManager().getPackageInfo(packageName, flags, BlackBoxCore.getUserId());
             if (packageInfo != null) {
@@ -496,8 +501,10 @@ public class IPackageManagerProxy extends BinderInvocationStub {
 
             int flags = MethodParameterUtils.toInt(args[1]);
 
-
-
+            if (packageName != null && packageName.equals(BlackBoxCore.getHostPkg())) {
+                String guest = BActivityThread.getAppPackageName();
+                if (guest != null && !guest.equals(packageName)) packageName = guest;
+            }
             ApplicationInfo applicationInfo = BlackBoxCore.getBPackageManager().getApplicationInfo(packageName, flags, BlackBoxCore.getUserId());
             if (applicationInfo != null) {
                 return applicationInfo;

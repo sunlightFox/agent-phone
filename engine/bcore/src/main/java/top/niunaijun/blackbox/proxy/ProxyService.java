@@ -265,4 +265,43 @@ public class ProxyService extends Service {
     public static class P49 extends ProxyService {
 
     }
+    public static class Iso0 extends ProxyService {
+
+    }
+
+    public static class Iso1 extends ProxyService {
+
+    }
+
+    public static class Iso2 extends ProxyService {
+
+    }
+
+    public static class Iso3 extends ProxyService {
+
+    }
+
+    public static class Iso4 extends ProxyService {
+
+    }
+
+    public static class Iso5 extends ProxyService {
+
+    }
+
+    public static class Iso6 extends ProxyService {
+
+    }
+
+    public static class Iso7 extends ProxyService {
+
+    }
+
+    public static class Iso8 extends ProxyService {
+
+    }
+
+    public static class Iso9 extends ProxyService {
+
+    }
 }

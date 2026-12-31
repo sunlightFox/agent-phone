@@ -695,6 +695,7 @@ public class BActivityThread extends IBActivityThread.Stub {
     public synchronized void handleBindApplication(String packageName, String processName) {
         if (isInit())
             return;
+        BlackBoxCore.get().ensureGuestHooks();
         final long perfBindStartMs = System.currentTimeMillis();
         final long probeBindStart = ColdStartProbe.now();
         ColdStartProbe.mark(packageName, "bind_start", "process=" + processName);

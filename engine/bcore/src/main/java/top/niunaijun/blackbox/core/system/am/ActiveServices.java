@@ -100,11 +100,17 @@ public class ActiveServices {
             // component to the system under the host uid.
             return null;
         ServiceInfo serviceInfo = resolveInfo.serviceInfo;
-        ProcessRecord processRecord = BProcessManagerService.get().startProcessLocked(
-                serviceInfo.packageName,
-                serviceInfo.processName,
-                userId,
-                -1, Binder.getCallingPid());
+        boolean isolated = top.niunaijun.blackbox.fake.service.BindServicePolicy
+                .isIsolatedService(serviceInfo.flags);
+        ProcessRecord processRecord = isolated
+                ? BProcessManagerService.get().startIsolatedProcessLocked(
+                        serviceInfo.packageName, serviceInfo.processName,
+                        userId, Binder.getCallingPid())
+                : BProcessManagerService.get().startProcessLocked(
+                        serviceInfo.packageName,
+                        serviceInfo.processName,
+                        userId,
+                        -1, Binder.getCallingPid());
 
         if (processRecord == null) {
             throw new RuntimeException("Unable to create " + serviceInfo.name);
@@ -199,10 +205,32 @@ public class ActiveServices {
 
     private Intent createStubServiceIntent(Intent targetIntent, ServiceInfo serviceInfo, ProcessRecord processRecord, RunningServiceRecord runningServiceRecord) {
         Intent stub = new Intent();
-        ComponentName stubComp = new ComponentName(BlackBoxCore.getHostPkg(), ProxyManifest.getProxyService(processRecord.bpid));
+        boolean isolated = processRecord.isolated;
+        ComponentName stubComp = new ComponentName(BlackBoxCore.getHostPkg(),
+                isolated ? ProxyManifest.getProxyIsolatedService(processRecord.bpid)
+                        : ProxyManifest.getProxyService(processRecord.bpid));
         stub.setComponent(stubComp);
         stub.setAction(UUID.randomUUID().toString());
         ProxyServiceRecord.saveStub(stub, targetIntent, serviceInfo, runningServiceRecord, processRecord.userId, runningServiceRecord.mStartId.get());
+        if (isolated) {
+            // The system forks the isolated stub for this bind; it has no
+            // provider entry point, so the guest identity rides the intent.
+            stub.putExtra("_B_|_isolated_", true);
+            stub.putExtra("_B_|_isolated_instance_", "bpid" + processRecord.bpid);
+            stub.putExtra("_B_|_app_config_", processRecord.getClientConfig());
+            android.os.Bundle serverBinders = new android.os.Bundle();
+            for (String name : top.niunaijun.blackbox.core.system.ServiceManager.SERVICE_NAMES) {
+                IBinder binder = top.niunaijun.blackbox.core.system.ServiceManager.getService(name);
+                if (binder != null) serverBinders.putBinder(name, binder);
+            }
+            stub.putExtra("_B_|_server_binders_", serverBinders);
+            top.niunaijun.blackbox.EngineDiag.log("compat",
+                    "stage=bind_isolated_stub target=" + serviceInfo.packageName
+                            + " component=" + serviceInfo.name
+                            + " process=" + serviceInfo.processName
+                            + " bpid=" + processRecord.bpid
+                            + " stub=" + stubComp.getClassName());
+        }
         return stub;
     }
 

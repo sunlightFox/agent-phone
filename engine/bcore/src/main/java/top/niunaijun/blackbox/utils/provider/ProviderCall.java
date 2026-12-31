@@ -21,6 +21,64 @@ public class ProviderCall {
         return null;
     }
 
+    /**
+     * Provider call into a guest stub process (init_process). The receiver
+     * enforces the presented AttributionSource against its own view of the
+     * calling uid: the real host uid before guest bindApplication installs
+     * calling-uid virtualization, the guest virtual uid afterwards (HOME
+     * reopen of a live orphan). Present the host identity first; on an
+     * attribution mismatch retry presenting the identity the receiver
+     * expects, parsed from its rejection. See AttributionRetryPolicy.
+     */
+    public static Bundle callToGuest(String authority, String method, String arg,
+            Bundle bundle, int guestVirtualUid, String guestPackage) {
+        Context context = BlackBoxCore.getContext();
+        try {
+            return call(authority, context, method, arg, bundle, 5);
+        } catch (Throwable first) {
+            if (!AttributionRetryPolicy.isAttributionMismatch(first)) {
+                top.niunaijun.blackbox.EngineDiag.log("ams",
+                        "stage=provider_call_guest_failed authority=" + authority
+                                + " method=" + method, first);
+                return null;
+            }
+            int retryUid = AttributionRetryPolicy.retryUid(first, guestVirtualUid);
+            String retryPackage = retryUid == BlackBoxCore.getHostUid()
+                    ? BlackBoxCore.getHostPkg() : guestPackage;
+            top.niunaijun.blackbox.EngineDiag.log("ams",
+                    "stage=provider_call_attribution_retry authority=" + authority
+                            + " method=" + method + " retryUid=" + retryUid
+                            + " retryPackage=" + retryPackage
+                            + " cause=" + first);
+            Context attributed = attributionContext(context, retryUid, retryPackage);
+            try {
+                Uri uri = Uri.parse("content://" + authority);
+                return ContentProviderCompat.call(attributed, uri, method, arg, bundle, 5);
+            } catch (Throwable second) {
+                top.niunaijun.blackbox.EngineDiag.log("ams",
+                        "stage=provider_call_attribution_retry_failed authority=" + authority
+                                + " method=" + method, second);
+                return null;
+            }
+        }
+    }
+
+    /** A context copy presenting the given attribution identity. The shared
+     * host context is never mutated. */
+    private static Context attributionContext(Context base, int uid, String packageName) {
+        try {
+            java.lang.reflect.Method create = base.getClass()
+                    .getMethod("createAttributionContext", String.class);
+            Context attributed = (Context) create.invoke(base, "guest-provider-call");
+            Object source = attributed.getClass().getMethod("getAttributionSource")
+                    .invoke(attributed);
+            top.niunaijun.blackbox.utils.AttributionSourceFixer.fix(source, uid, packageName);
+            return attributed;
+        } catch (Throwable ignored) {
+            return base;
+        }
+    }
+
     public static Bundle call(String authority, Context context, String method, String arg, Bundle bundle, int retryCount) throws IllegalAccessException {
         // Provider calls validate the context attribution source against
         // the calling (host) uid; a guest source uid is rejected.

@@ -32,6 +32,27 @@ public class IUserManagerProxy extends BinderInvocationStub {
     }
 
     @Override
+    protected Class<?> fallbackInterface() {
+        try {
+            return Class.forName("android.os.IUserManager");
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    // The guest user is unlocked by definition inside the container;
+    // framework provider acquisition checks this and NPEs when the
+    // manager itself is null in an isolated process.
+    @ProxyMethods({"isUserUnlocked", "isUserRunning", "isUserUnlockingOrUnlocked",
+            "isUserUnlockedForUser"})
+    public static class UserUnlocked extends MethodHook {
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            return true;
+        }
+    }
+
+    @Override
     public boolean isBadEnv() {
         return false;
     }

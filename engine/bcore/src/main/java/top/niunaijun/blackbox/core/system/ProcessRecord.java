@@ -3,8 +3,11 @@ package top.niunaijun.blackbox.core.system;
 import android.content.pm.ApplicationInfo;
 import android.os.Binder;
 import android.os.ConditionVariable;
+import android.os.IBinder;
 import android.os.IInterface;
+import android.os.Parcel;
 import android.os.Process;
+import android.os.RemoteException;
 import android.os.SystemClock;
 
 import java.util.Arrays;
@@ -24,6 +27,10 @@ public class ProcessRecord extends Binder {
     public int bpid;
     public int callingBUid;
     public int userId;
+    /** Guest process runs in a system-forked isolated stub process. */
+    public boolean isolated;
+    /** Custom transact: isolated stub reports pid + activity-thread binder. */
+    public static final int ATTACH_ISOLATED = IBinder.FIRST_CALL_TRANSACTION + 0x49534f;
 
     public ConditionVariable initLock = new ConditionVariable();
     /** Server-side creation time, for uptime in death attribution. */
@@ -79,5 +86,18 @@ public class ProcessRecord extends Binder {
 
     public String getPackageName() {
         return info.packageName;
+    }
+
+    @Override
+    protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+            throws RemoteException {
+        if (code == ATTACH_ISOLATED) {
+            int isolatedPid = data.readInt();
+            IBinder activityThread = data.readStrongBinder();
+            BProcessManagerService.get().attachIsolatedProcess(this, isolatedPid, activityThread);
+            if (reply != null) reply.writeNoException();
+            return true;
+        }
+        return super.onTransact(code, data, reply, flags);
     }
 }

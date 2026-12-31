@@ -34,6 +34,68 @@ public class AppServiceDispatcher {
     private final Handler mHandler = BlackBoxCore.get().getHandler();
 
     public IBinder onBind(Intent proxyIntent) {
+        boolean isolated = proxyIntent != null
+                && proxyIntent.getBooleanExtra("_B_|_isolated_", false);
+        if (isolated) seedServerBinders(proxyIntent);
+        if (isolated && !BlackBoxCore.get().guestHooksReady()) {
+            // Hook installation can take longer than the system's service
+            // bind ANR window in a freshly forked isolated process under
+            // load; blocking onBind on it gets the child process killed
+            // before it ever binds. Return a forwarding binder now, install
+            // hooks on a background thread, then initialize the guest and
+            // create its service on the main thread and publish the real
+            // binder through the forwarder. Caller transact() calls block
+            // on the forwarder until the delegate is ready.
+            ForwardingBinder forwarder = new ForwardingBinder();
+            Intent captured = new Intent(proxyIntent);
+            Thread init = new Thread(() -> {
+              try {
+                BlackBoxCore.get().ensureGuestHooks();
+                mHandler.post(() -> {
+                    forwarder.setDelegate(bindIsolatedWithRetry(captured));
+                });
+              } catch (Throwable error) {
+                top.niunaijun.blackbox.EngineDiag.log("compat",
+                        "stage=isolated_hooks_failed pid="
+                                + android.os.Process.myPid(), error);
+                forwarder.setDelegate(null);
+              }
+            }, "isolated-guest-init");
+            init.setDaemon(true);
+            init.start();
+            return forwarder;
+        }
+        if (isolated) return bindIsolatedWithRetry(proxyIntent);
+        return onBindInternal(proxyIntent);
+    }
+
+    /**
+     * First guest Application creation in a fresh isolated process can
+     * fail on system providers that are unpublished to the isolated uid
+     * (settings authority / user manager), leaving partial state that
+     * makes an immediate second attempt succeed. Returning a null binder
+     * instead crashes callers that assume a connected child service, so
+     * retry once before giving up.
+     */
+    private IBinder bindIsolatedWithRetry(Intent proxyIntent) {
+        Throwable failure = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                IBinder binder = onBindInternal(proxyIntent);
+                if (binder != null) return binder;
+            } catch (Throwable error) {
+                failure = error;
+            }
+        }
+        top.niunaijun.blackbox.EngineDiag.log("compat",
+                "stage=isolated_bind_failed pid=" + android.os.Process.myPid(),
+                failure);
+        return null;
+    }
+
+    private IBinder onBindInternal(Intent proxyIntent) {
+        BlackBoxCore.get().ensureGuestHooks();
+        initIsolatedGuestIfNeeded(proxyIntent);
         ProxyServiceRecord serviceRecord = ProxyServiceRecord.create(proxyIntent);
         Intent intent = serviceRecord.mServiceIntent;
         ServiceInfo serviceInfo = serviceRecord.mServiceInfo;
@@ -69,6 +131,8 @@ public class AppServiceDispatcher {
     }
 
     public int onStartCommand(Intent proxyIntent, int flags, int startId) {
+        BlackBoxCore.get().ensureGuestHooks();
+        initIsolatedGuestIfNeeded(proxyIntent);
         ProxyServiceRecord stubRecord = ProxyServiceRecord.create(proxyIntent);
         if (stubRecord.mServiceIntent == null || stubRecord.mServiceInfo == null) {
             return START_NOT_STICKY;
@@ -209,8 +273,105 @@ public class AppServiceDispatcher {
         }
     }
 
+    /** Binder that forwards transact() to a delegate published later. */
+    static final class ForwardingBinder extends android.os.Binder {
+        private final java.util.concurrent.CountDownLatch ready =
+                new java.util.concurrent.CountDownLatch(1);
+        private volatile IBinder delegate;
+
+        void setDelegate(IBinder binder) {
+            delegate = binder;
+            ready.countDown();
+        }
+
+        @Override
+        protected boolean onTransact(int code, android.os.Parcel data,
+                                     android.os.Parcel reply, int flags)
+                throws android.os.RemoteException {
+            if (code == IBinder.INTERFACE_TRANSACTION) {
+                // Descriptor is the guest service's; unknown until ready.
+                // Fall through to the delegate wait below.
+            }
+            try {
+                if (!ready.await(180, java.util.concurrent.TimeUnit.SECONDS)) {
+                    return false;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+            IBinder target = delegate;
+            if (target == null) return false;
+            return target.transact(code, data, reply, flags);
+        }
+    }
+
     private ServiceRecord findRecord(Intent intent) {
         return mService.get(new Intent.FilterComparison(intent));
+    }
+
+    /**
+     * Isolated stub processes are forked by the system for the bind itself,
+     * so no init_process provider call ever reaches them. The stub intent
+     * carries the guest AppConfig; initialize this process as that guest
+     * process and report pid/binder back to the server record token.
+     */
+    private void seedServerBinders(Intent proxyIntent) {
+        try {
+            android.os.Bundle binders =
+                    proxyIntent.getBundleExtra("_B_|_server_binders_");
+            if (binders == null) return;
+            for (String name : binders.keySet()) {
+                BlackBoxCore.get().seedService(name, binders.getBinder(name));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void initIsolatedGuestIfNeeded(Intent proxyIntent) {
+        if (proxyIntent == null || !proxyIntent.getBooleanExtra("_B_|_isolated_", false)) {
+            return;
+        }
+        try {
+            proxyIntent.setExtrasClassLoader(
+                    top.niunaijun.blackbox.entity.AppConfig.class.getClassLoader());
+            top.niunaijun.blackbox.entity.AppConfig config =
+                    proxyIntent.getParcelableExtra("_B_|_app_config_");
+            if (config == null) {
+                top.niunaijun.blackbox.EngineDiag.log("compat",
+                        "stage=isolated_init_no_config pid=" + android.os.Process.myPid());
+                return;
+            }
+            BlackBoxCore.currentActivityThread().initProcess(config);
+            top.niunaijun.blackbox.EngineDiag.log("compat",
+                    "stage=isolated_init pkg=" + config.packageName
+                            + " process=" + config.processName
+                            + " pid=" + android.os.Process.myPid()
+                            + " uid=" + android.os.Process.myUid()
+                            + " bpid=" + config.bpid);
+            reportIsolatedAttach(config);
+        } catch (Throwable error) {
+            top.niunaijun.blackbox.EngineDiag.log("compat",
+                    "stage=isolated_init_failed pid=" + android.os.Process.myPid(), error);
+        }
+    }
+
+    private void reportIsolatedAttach(top.niunaijun.blackbox.entity.AppConfig config) {
+        if (config.token == null) return;
+        android.os.Parcel data = android.os.Parcel.obtain();
+        android.os.Parcel reply = android.os.Parcel.obtain();
+        try {
+            data.writeInt(android.os.Process.myPid());
+            data.writeStrongBinder(BlackBoxCore.currentActivityThread());
+            config.token.transact(
+                    top.niunaijun.blackbox.core.system.ProcessRecord.ATTACH_ISOLATED,
+                    data, reply, 0);
+            reply.readException();
+        } catch (Throwable ignored) {
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
     }
 
     private Service getOrCreateService(ProxyServiceRecord proxyServiceRecord) {

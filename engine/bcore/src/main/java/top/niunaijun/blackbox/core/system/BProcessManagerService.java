@@ -200,6 +200,70 @@ public class BProcessManagerService implements ISystemService {
     }
 
     /**
+     * Registers a guest process that the system will fork as an isolated
+     * stub process for the bind itself. Unlike startProcessLocked there is
+     * no provider pull-up: the isolated process initializes from the
+     * AppConfig in the stub intent and reports back via
+     * {@link #attachIsolatedProcess}.
+     */
+    public ProcessRecord startIsolatedProcessLocked(String packageName, String processName,
+            int userId, int callingPid) {
+        ApplicationInfo info = BPackageManagerService.get().getApplicationInfo(packageName, 0, userId);
+        if (info == null) return null;
+        int buid = BUserHandle.getUid(userId, BPackageManagerService.get().getAppId(packageName));
+        synchronized (mProcessLock) {
+            Map<String, ProcessRecord> bProcess = mProcessMap.get(buid);
+            if (bProcess == null) bProcess = new HashMap<>();
+            ProcessRecord existing = bProcess.get(processName);
+            if (existing != null && existing.isolated) {
+                boolean attachedAlive = existing.bActivityThread != null
+                        && existing.bActivityThread.asBinder().isBinderAlive();
+                boolean pending = existing.pid <= 0
+                        && SystemClock.elapsedRealtime() - existing.startedAtElapsedMs < 60000;
+                if (attachedAlive || pending) {
+                    EngineDiag.log("process", "stage=isolated_reuse pkg=" + packageName
+                            + " process=" + processName + " pid=" + existing.pid
+                            + " bpid=" + existing.bpid + " pending=" + pending);
+                    return existing;
+                }
+                stopIfCurrent(existing, "isolated_reuse_rejected");
+            } else if (existing != null) {
+                stopIfCurrent(existing, "isolated_replaces_stub");
+            }
+            int bpid = getUsingBPidL();
+            if (bpid == -1) return null;
+            ProcessRecord app = new ProcessRecord(info, processName);
+            app.uid = Process.myUid();
+            app.bpid = bpid;
+            app.buid = buid;
+            app.callingBUid = getBUidByPidOrPackageName(callingPid, packageName);
+            app.userId = userId;
+            app.isolated = true;
+            bProcess.put(processName, app);
+            mPidsSelfLocked.add(app);
+            mProcessMap.put(buid, bProcess);
+            EngineDiag.log("process", "stage=isolated_registered pkg=" + packageName
+                    + " process=" + processName + " bpid=" + bpid);
+            return app;
+        }
+    }
+
+    /** Isolated stub process reporting its pid and activity-thread binder. */
+    public void attachIsolatedProcess(ProcessRecord record, int pid, IBinder activityThread) {
+        synchronized (mProcessLock) {
+            record.pid = pid;
+            EngineDiag.log("process", "stage=isolated_attached pkg=" + record.getPackageName()
+                    + " process=" + record.processName + " pid=" + pid
+                    + " bpid=" + record.bpid);
+        }
+        if (activityThread != null) {
+            attachClientL(record, activityThread);
+        } else {
+            record.initLock.open();
+        }
+    }
+
+    /**
      * Finds a still-running guest stub left behind by a previous server
      * process, using the persisted proc record. Returns its slot, or -1.
      * Caller must hold mProcessLock.
@@ -284,6 +348,11 @@ public class BProcessManagerService implements ISystemService {
             int i = parseBPid(runningAppProcess.processName);
             usingPs.add(i);
         }
+        // Isolated stub processes run as :isoN, invisible to the :pN scan;
+        // their slots stay claimed while the record lives.
+        for (ProcessRecord record : mPidsSelfLocked) {
+            usingPs.add(record.bpid);
+        }
         for (int i = 0; i < ProxyManifest.FREE_COUNT; i++) {
             if (usingPs.contains(i)) {
                 continue;
@@ -363,7 +432,9 @@ public class BProcessManagerService implements ISystemService {
         AppConfig appConfig = record.getClientConfig();
         Bundle bundle = new Bundle();
         bundle.putParcelable(AppConfig.KEY, appConfig);
-        Bundle init = ProviderCall.callSafely(record.getProviderAuthority(), "_Black_|_init_process_", null, bundle);
+        Bundle init = ProviderCall.callToGuest(record.getProviderAuthority(),
+                "_Black_|_init_process_", null, bundle,
+                record.callingBUid, record.getPackageName());
         if (init == null) {
             EngineDiag.log("process", "stage=provider_null pkg=" + record.getPackageName()
                     + " authority=" + record.getProviderAuthority() + " bpid=" + record.bpid);

@@ -65,13 +65,16 @@ public class BlackBoxCore extends ClientConfiguration {
     
     private ProcessType mProcessType;
     private volatile boolean mAttached;
+    private volatile boolean mGuestHooksReady;
     private volatile boolean mCreated;
     private final Map<String, IBinder> mServices = new java.util.concurrent.ConcurrentHashMap<>();
     private Thread.UncaughtExceptionHandler mExceptionHandler;
     private ClientConfiguration mClientConfiguration;
     private final List<AppLifecycleCallback> mAppLifecycleCallbacks = new ArrayList<>();
     private final Handler mHandler = new Handler(Looper.getMainLooper());
-    private final int mHostUid = Process.myUid();
+    // In an isolated stub process Process.myUid() is the isolated uid, not
+    // the host app uid; resolve the host uid from the package identity.
+    private volatile int mHostUid = Process.myUid();
     // BRUserHandle is a generated hidden-API wrapper. Resolve it after the best-effort
     // hidden-API setup instead of touching it while this singleton is being initialized.
     private volatile int mHostUserId = Integer.MIN_VALUE;
@@ -97,7 +100,24 @@ public class BlackBoxCore extends ClientConfiguration {
     }
 
     public static int getHostUid() {
-        return get().mHostUid;
+        BlackBoxCore core = get();
+        int uid = core.mHostUid;
+        if (uid >= 99000 && sContext != null) {
+            try {
+                int appUid = sContext.getApplicationInfo().uid;
+                if (appUid > 0 && appUid < 99000) {
+                    core.mHostUid = appUid;
+                    return appUid;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return uid;
+    }
+
+    /** True when this process runs under an isolated uid (isolated stub). */
+    public static boolean isIsolatedProcess() {
+        return Process.myUid() >= 99000;
     }
 
     public static int getHostUserId() {
@@ -212,6 +232,16 @@ public class BlackBoxCore extends ClientConfiguration {
         return null;
     }
 
+    /**
+     * Seed the server-binder cache directly. Isolated stub processes are
+     * not allowed to call getContentProvider, so the bind-provider channel
+     * getService normally uses is unavailable to them; the server passes
+     * its service binders in the stub intent instead.
+     */
+    public void seedService(String name, IBinder binder) {
+        if (name != null && binder != null) mServices.put(name, binder);
+    }
+
     /** Evict a cached server binder so the next getService rebinds (waking :black). */
     public void invalidateService(String name) {
         mServices.remove(name);
@@ -221,14 +251,21 @@ public class BlackBoxCore extends ClientConfiguration {
         if (mAttached) return;
         if (context == null) throw new IllegalArgumentException("context == null");
         if (configuration == null) throw new IllegalArgumentException("configuration == null");
-        HiddenApiCompat.Result hiddenApi = HiddenApiCompat.ensure();
-        if (!hiddenApi.enabled) {
-            Slog.e(TAG, "Hidden API compatibility unavailable, continuing attach: "
-                    + hiddenApi.reason);
-        }
         sContext = context;
         mClientConfiguration = configuration;
         String process = Application.getProcessName();
+        boolean guestStub = !process.equals(getHostPkg())
+                && !process.equals(getHostPkg()
+                        + context.getString(R.string.black_box_service_name));
+        if (!guestStub) {
+            HiddenApiCompat.Result hiddenApi = HiddenApiCompat.ensure();
+            if (!hiddenApi.enabled) {
+                Slog.e(TAG, "Hidden API compatibility unavailable, continuing attach: "
+                        + hiddenApi.reason);
+            }
+        }
+        // Guest stub: hidden-API/native setup is deferred to
+        // ensureGuestHooks() so provider publication stays fast.
         if (process.equals(getHostPkg())) {
             mProcessType = ProcessType.Main;
             // Previous process's VirtualDisplays are gone; a stale
@@ -239,8 +276,13 @@ public class BlackBoxCore extends ClientConfiguration {
             mProcessType = ProcessType.Server;
         } else {
             mProcessType = ProcessType.BAppClient;
-            BEnvironment.load();
-            HookManager.get().init();
+            // Deferred: installing every hook inside attachBaseContext blocks
+            // content-provider publication in a freshly forked stub process.
+            // Under load that exceeds the system's provider-publish timeout
+            // and the stub is killed before the guest process can start
+            // (observed: sandboxed/privileged child binds absorbed after two
+            // publish timeouts). Hooks are installed by ensureGuestHooks()
+            // once the provider is published, before any guest code runs.
         }
         mAttached = true;
     }
@@ -248,12 +290,71 @@ public class BlackBoxCore extends ClientConfiguration {
     public synchronized void doCreate() {
         if (mCreated) return;
         if (!mAttached) throw new IllegalStateException("BlackBoxCore.doAttachBaseContext was not called");
-        if (isBlackProcess()) {
-            addAppLifecycleCallback(new top.niunaijun.blackbox.app.GuestActivityEvidence());
-            ContentProviderDelegate.init();
-            BActivityThread.hookActivityThread();
-        }
+        // Guest stub setup (delegate/instrumentation/hooks) is deferred to
+        // ensureGuestHooks(): Application.onCreate runs before content
+        // providers are published, and doing it here risks the system's
+        // provider-publish timeout killing the stub under load.
         mCreated = true;
+        if (mProcessType == ProcessType.BAppClient) {
+            // Prewarm guest hooks in parallel with provider publication /
+            // bind delivery. Started from onCreate, not attach: installing
+            // hooks before the framework's handleBindApplication makes its
+            // package-info query go through the virtual PM and crash the
+            // isolated stub. ensureGuestHooks() is idempotent and guest
+            // code paths still block on it before running.
+            Thread prewarm = new Thread(this::ensureGuestHooks, "guest-hooks-prewarm");
+            prewarm.setDaemon(true);
+            prewarm.start();
+        }
+    }
+
+    /**
+     * Installs the guest-process hooks exactly once, after the stub
+     * process's providers have been published. Called on every path that is
+     * about to run guest code (init_process provider call, service bind,
+     * guest bindApplication). No-op outside guest stub processes.
+     */
+    public boolean guestHooksReady() {
+        return mGuestHooksReady || mProcessType != ProcessType.BAppClient;
+    }
+
+    public void ensureGuestHooks() {
+        if (mGuestHooksReady || mProcessType != ProcessType.BAppClient) return;
+        synchronized (this) {
+            if (mGuestHooksReady) return;
+            long started = android.os.SystemClock.elapsedRealtime();
+            HiddenApiCompat.ensure();
+            try {
+                BEnvironment.load();
+            } catch (Throwable ignored) {
+                // Isolated stub processes cannot write the host data dir;
+                // directory creation is best-effort there.
+            }
+            HookManager.get().init();
+            // Each remaining step is best-effort: in an isolated stub
+            // process several system services are unpublished (e.g. no
+            // user service), and ContentProviderDelegate.init() acquiring
+            // the settings provider NPEs there. That must not kill the
+            // guest child process before it can bind.
+            try {
+                addAppLifecycleCallback(new top.niunaijun.blackbox.app.GuestActivityEvidence());
+            } catch (Throwable ignored) {
+            }
+            try {
+                ContentProviderDelegate.init();
+            } catch (Throwable error) {
+                Slog.w(TAG, "ContentProviderDelegate unavailable in this process: " + error);
+            }
+            try {
+                BActivityThread.hookActivityThread();
+            } catch (Throwable error) {
+                Slog.w(TAG, "hookActivityThread unavailable in this process: " + error);
+            }
+            mGuestHooksReady = true;
+            top.niunaijun.blackbox.EngineDiag.log("compat",
+                    "stage=guest_hooks_ready process=" + Application.getProcessName()
+                            + " ms=" + (android.os.SystemClock.elapsedRealtime() - started));
+        }
     }
 
     public static Object mainThread() {

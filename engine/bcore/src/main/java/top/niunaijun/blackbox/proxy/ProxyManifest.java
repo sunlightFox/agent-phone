@@ -7,6 +7,7 @@ import top.niunaijun.blackbox.BlackBoxCore;
 
 public class ProxyManifest {
     public static final int FREE_COUNT = 50;
+    public static final int ISO_COUNT = 10;
 
     public static boolean isProxy(String msg) {
         return getBindProvider().equals(msg) || msg.contains("proxy_content_provider_");
@@ -34,6 +35,18 @@ public class ProxyManifest {
 
     public static String getProxyService(int index) {
         return String.format(Locale.CHINA, "top.niunaijun.blackbox.proxy.ProxyService$P%d", index);
+    }
+
+    /** Isolated-process stub service class for a guest slot. Each bind with a
+     * distinct instance name gets its own isolated process from the system,
+     * so a small pool of components covers every slot. */
+    public static String getProxyIsolatedService(int index) {
+        return String.format(Locale.CHINA, "top.niunaijun.blackbox.proxy.ProxyService$Iso%d",
+                Math.floorMod(index, ISO_COUNT));
+    }
+
+    public static boolean isIsolatedProxyService(String className) {
+        return className != null && className.contains(".proxy.ProxyService$Iso");
     }
 
     public static String getProxyJobService(int index) {

@@ -101,108 +101,108 @@ public class HookManager {
     public void init() {
         long probeStart = top.niunaijun.blackbox.ColdStartProbe.now();
         if (BlackBoxCore.get().isBlackProcess() || BlackBoxCore.get().isServerProcess()) {
-            addInjector(new IDisplayManagerProxy());
-            addInjector(new OsStub());
-            addInjector(new IActivityManagerProxy());
-            addInjector(new IPackageManagerProxy());
-            addInjector(new ITelephonyManagerProxy());
-            addInjector(new HCallbackProxy());
-            addInjector(new IAppOpsManagerProxy());
-            addInjector(new INotificationManagerProxy());
-            addInjector(new IAlarmManagerProxy());
-            addInjector(new IAppWidgetManagerProxy());
-            addInjector(new ContentServiceStub());
-            addInjector(new IWindowManagerProxy());
-            addInjector(new IUserManagerProxy());
-            addInjector(new RestrictionsManagerStub());
-            addInjector(new IMediaSessionManagerProxy());
-            addInjector(new IAudioServiceProxy());
-            addInjector(new ISensorPrivacyManagerProxy());
-            addInjector(new ContentResolverProxy());
-            addInjector(new SystemLibraryProxy());
-            addInjector(new ReLinkerProxy());
-            addInjector(new WorkManagerProxy());
-            addInjector(new MediaRecorderProxy());
-            addInjector(new AudioRecordProxy());
-            addInjector(new IMiuiSecurityManagerProxy());
-            addInjector(new ISettingsProviderProxy());
-            addInjector(new FeatureFlagUtilsProxy());
-            addInjector(new MediaRecorderClassProxy());
-            addInjector(new SQLiteDatabaseProxy());
-            addInjector(new ClassLoaderProxy());
-            addInjector(new FileSystemProxy());
-            addInjector(new LevelDbProxy());
-            addInjector(new AudioPermissionProxy());
-            addInjector(new ILocationManagerProxy());
-            addInjector(new IStorageManagerProxy());
-            addInjector(new ILauncherAppsProxy());
-            addInjector(new IAccessibilityManagerProxy());
-            addInjector(new ITelephonyRegistryProxy());
-            addInjector(new IDevicePolicyManagerProxy());
-            addInjector(new IAccountManagerProxy());
-                    addInjector(new IAttributionSourceProxy());
-        addInjector(new IContentProviderProxy());
-        addInjector(new ISettingsSystemProxy());
-        addInjector(new ISystemSensorManagerProxy());
+            tryAdd("IDisplayManagerProxy", () -> new IDisplayManagerProxy());
+            tryAdd("OsStub", () -> new OsStub());
+            tryAdd("IActivityManagerProxy", () -> new IActivityManagerProxy());
+            tryAdd("IPackageManagerProxy", () -> new IPackageManagerProxy());
+            tryAdd("ITelephonyManagerProxy", () -> new ITelephonyManagerProxy());
+            tryAdd("HCallbackProxy", () -> new HCallbackProxy());
+            tryAdd("IAppOpsManagerProxy", () -> new IAppOpsManagerProxy());
+            tryAdd("INotificationManagerProxy", () -> new INotificationManagerProxy());
+            tryAdd("IAlarmManagerProxy", () -> new IAlarmManagerProxy());
+            tryAdd("IAppWidgetManagerProxy", () -> new IAppWidgetManagerProxy());
+            tryAdd("ContentServiceStub", () -> new ContentServiceStub());
+            tryAdd("IWindowManagerProxy", () -> new IWindowManagerProxy());
+            tryAdd("IUserManagerProxy", () -> new IUserManagerProxy());
+            tryAdd("RestrictionsManagerStub", () -> new RestrictionsManagerStub());
+            tryAdd("IMediaSessionManagerProxy", () -> new IMediaSessionManagerProxy());
+            tryAdd("IAudioServiceProxy", () -> new IAudioServiceProxy());
+            tryAdd("ISensorPrivacyManagerProxy", () -> new ISensorPrivacyManagerProxy());
+            tryAdd("ContentResolverProxy", () -> new ContentResolverProxy());
+            tryAdd("SystemLibraryProxy", () -> new SystemLibraryProxy());
+            tryAdd("ReLinkerProxy", () -> new ReLinkerProxy());
+            tryAdd("WorkManagerProxy", () -> new WorkManagerProxy());
+            tryAdd("MediaRecorderProxy", () -> new MediaRecorderProxy());
+            tryAdd("AudioRecordProxy", () -> new AudioRecordProxy());
+            tryAdd("IMiuiSecurityManagerProxy", () -> new IMiuiSecurityManagerProxy());
+            tryAdd("ISettingsProviderProxy", () -> new ISettingsProviderProxy());
+            tryAdd("FeatureFlagUtilsProxy", () -> new FeatureFlagUtilsProxy());
+            tryAdd("MediaRecorderClassProxy", () -> new MediaRecorderClassProxy());
+            tryAdd("SQLiteDatabaseProxy", () -> new SQLiteDatabaseProxy());
+            tryAdd("ClassLoaderProxy", () -> new ClassLoaderProxy());
+            tryAdd("FileSystemProxy", () -> new FileSystemProxy());
+            tryAdd("LevelDbProxy", () -> new LevelDbProxy());
+            tryAdd("AudioPermissionProxy", () -> new AudioPermissionProxy());
+            tryAdd("ILocationManagerProxy", () -> new ILocationManagerProxy());
+            tryAdd("IStorageManagerProxy", () -> new IStorageManagerProxy());
+            tryAdd("ILauncherAppsProxy", () -> new ILauncherAppsProxy());
+            tryAdd("IAccessibilityManagerProxy", () -> new IAccessibilityManagerProxy());
+            tryAdd("ITelephonyRegistryProxy", () -> new ITelephonyRegistryProxy());
+            tryAdd("IDevicePolicyManagerProxy", () -> new IDevicePolicyManagerProxy());
+            tryAdd("IAccountManagerProxy", () -> new IAccountManagerProxy());
+                    tryAdd("IAttributionSourceProxy", () -> new IAttributionSourceProxy());
+        tryAdd("IContentProviderProxy", () -> new IContentProviderProxy());
+        tryAdd("ISettingsSystemProxy", () -> new ISettingsSystemProxy());
+        tryAdd("ISystemSensorManagerProxy", () -> new ISystemSensorManagerProxy());
         
         
-        addInjector(new IXiaomiAttributionSourceProxy());
-        addInjector(new IXiaomiSettingsProxy());
-        addInjector(new IXiaomiMiuiServicesProxy());
-            addInjector(new IPhoneSubInfoProxy());
-            addInjector(new IMediaRouterServiceProxy());
-            addInjector(new IPowerManagerProxy());
-            addInjector(new IContextHubServiceProxy());
+        tryAdd("IXiaomiAttributionSourceProxy", () -> new IXiaomiAttributionSourceProxy());
+        tryAdd("IXiaomiSettingsProxy", () -> new IXiaomiSettingsProxy());
+        tryAdd("IXiaomiMiuiServicesProxy", () -> new IXiaomiMiuiServicesProxy());
+            tryAdd("IPhoneSubInfoProxy", () -> new IPhoneSubInfoProxy());
+            tryAdd("IMediaRouterServiceProxy", () -> new IMediaRouterServiceProxy());
+            tryAdd("IPowerManagerProxy", () -> new IPowerManagerProxy());
+            tryAdd("IContextHubServiceProxy", () -> new IContextHubServiceProxy());
             
-            addInjector(new IVibratorServiceProxy());
-            addInjector(new IPersistentDataBlockServiceProxy());
-            addInjector(AppInstrumentation.get());
+            tryAdd("IVibratorServiceProxy", () -> new IVibratorServiceProxy());
+            tryAdd("IPersistentDataBlockServiceProxy", () -> new IPersistentDataBlockServiceProxy());
+            tryAdd("AppInstrumentation", () -> AppInstrumentation.get());
             
-            addInjector(new IWifiManagerProxy());
-            addInjector(new IWifiScannerProxy());
+            tryAdd("IWifiManagerProxy", () -> new IWifiManagerProxy());
+            tryAdd("IWifiScannerProxy", () -> new IWifiScannerProxy());
             // Install in the guest attach path before Application.onCreate and
             // libraries such as Cronet can reach the privileged Binder APIs.
-            addInjector(new INetworkManagementServiceProxy());
-            addInjector(new INetworkPolicyManagerProxy());
-            addInjector(new IJobSchedulerProxy());
-            addInjector(new ILocaleManagerProxy());
-            addInjector(new ApkAssetsProxy());
-            addInjector(new ResourcesManagerProxy());
+            tryAdd("INetworkManagementServiceProxy", () -> new INetworkManagementServiceProxy());
+            tryAdd("INetworkPolicyManagerProxy", () -> new INetworkPolicyManagerProxy());
+            tryAdd("IJobSchedulerProxy", () -> new IJobSchedulerProxy());
+            tryAdd("ILocaleManagerProxy", () -> new ILocaleManagerProxy());
+            tryAdd("ApkAssetsProxy", () -> new ApkAssetsProxy());
+            tryAdd("ResourcesManagerProxy", () -> new ResourcesManagerProxy());
             
             if (BuildCompat.isS()) {
-                addInjector(new IActivityClientProxy(null));
+                tryAdd("IActivityClientProxy", () -> new IActivityClientProxy(null));
             }
             
             if (BuildCompat.isS()) {
-                addInjector(new ISensitiveContentProtectionManagerProxy());
+                tryAdd("ISensitiveContentProtectionManagerProxy", () -> new ISensitiveContentProtectionManagerProxy());
             }
             
             if (BuildCompat.isR()) {
-                addInjector(new IPermissionManagerProxy());
+                tryAdd("IPermissionManagerProxy", () -> new IPermissionManagerProxy());
             }
             
             if (BuildCompat.isQ()) {
-                addInjector(new IActivityTaskManagerProxy());
+                tryAdd("IActivityTaskManagerProxy", () -> new IActivityTaskManagerProxy());
             }
             
             if (BuildCompat.isPie()) {
-                addInjector(new ISystemUpdateProxy());
+                tryAdd("ISystemUpdateProxy", () -> new ISystemUpdateProxy());
             }
             
             if (BuildCompat.isOreo()) {
-                addInjector(new IAutofillManagerProxy());
-                addInjector(new IDeviceIdentifiersPolicyProxy());
-                addInjector(new IStorageStatsManagerProxy());
+                tryAdd("IAutofillManagerProxy", () -> new IAutofillManagerProxy());
+                tryAdd("IDeviceIdentifiersPolicyProxy", () -> new IDeviceIdentifiersPolicyProxy());
+                tryAdd("IStorageStatsManagerProxy", () -> new IStorageStatsManagerProxy());
             }
             
             if (BuildCompat.isN_MR1()) {
-                addInjector(new IShortcutManagerProxy());
+                tryAdd("IShortcutManagerProxy", () -> new IShortcutManagerProxy());
             }
             
             
             if (BuildCompat.isM()) {
-                addInjector(new IFingerprintManagerProxy());
-                addInjector(new IGraphicsStatsProxy());
+                tryAdd("IFingerprintManagerProxy", () -> new IFingerprintManagerProxy());
+                tryAdd("IGraphicsStatsProxy", () -> new IGraphicsStatsProxy());
             }
             
 
@@ -234,6 +234,51 @@ public class HookManager {
 
     void addInjector(IInjectHook injectHook) {
         mInjectors.put(injectHook.getClass(), injectHook);
+    }
+
+    /**
+     * Constructs and registers one injector, skipping it when its target
+     * service is unreachable in this process. In an isolated stub process
+     * several system services are not published to the isolated uid and
+     * their proxy constructors throw; that must not kill the guest child
+     * process before it can bind.
+     */
+    /**
+     * Injectors an isolated guest child process needs to bind its
+     * Application and service. Isolated uid processes cannot reach most
+     * system services anyway; constructing the full injector set there
+     * only delays the bind (under load past the caller's child-process
+     * timeout, which then falls back and drops the connection).
+     */
+    private static final java.util.Set<String> ISOLATED_INJECTORS = new java.util.HashSet<>(
+            java.util.Arrays.asList(
+                    "OsStub", "IActivityManagerProxy", "IPackageManagerProxy",
+                    "HCallbackProxy", "IAppOpsManagerProxy", "ContentServiceStub",
+                    "IWindowManagerProxy", "ContentResolverProxy",
+                    "SystemLibraryProxy", "ReLinkerProxy", "SQLiteDatabaseProxy",
+                    "ClassLoaderProxy", "FileSystemProxy", "LevelDbProxy",
+                    "IStorageManagerProxy", "IAttributionSourceProxy",
+                    "IContentProviderProxy", "ISettingsProviderProxy",
+                    "ISettingsSystemProxy", "AppInstrumentation",
+                    "INetworkManagementServiceProxy", "INetworkPolicyManagerProxy",
+                    "ApkAssetsProxy", "ResourcesManagerProxy",
+                    "IActivityClientProxy", "IPermissionManagerProxy",
+                    "IActivityTaskManagerProxy", "IDisplayManagerProxy",
+                    "ILocationManagerProxy", "IAccountManagerProxy",
+                    "IJobSchedulerProxy", "IAudioServiceProxy",
+                    "IUserManagerProxy", "IPowerManagerProxy"));
+
+    void tryAdd(String name, java.util.function.Supplier<IInjectHook> supplier) {
+        if (top.niunaijun.blackbox.BlackBoxCore.isIsolatedProcess()
+                && !ISOLATED_INJECTORS.contains(name)) {
+            return;
+        }
+        try {
+            IInjectHook hook = supplier.get();
+            if (hook != null) addInjector(hook);
+        } catch (Throwable error) {
+            Slog.w(TAG, "injector unavailable in this process, skipping: " + error);
+        }
     }
 
     void injectAll() {

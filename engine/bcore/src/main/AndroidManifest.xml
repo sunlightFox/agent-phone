@@ -1345,6 +1345,57 @@
             android:exported="false"
             android:process=":p49" />
 
+        <service
+            android:name=".proxy.ProxyService$Iso0"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":iso0" />
+        <service
+            android:name=".proxy.ProxyService$Iso1"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":iso1" />
+        <service
+            android:name=".proxy.ProxyService$Iso2"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":iso2" />
+        <service
+            android:name=".proxy.ProxyService$Iso3"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":iso3" />
+        <service
+            android:name=".proxy.ProxyService$Iso4"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":iso4" />
+        <service
+            android:name=".proxy.ProxyService$Iso5"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":iso5" />
+        <service
+            android:name=".proxy.ProxyService$Iso6"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":iso6" />
+        <service
+            android:name=".proxy.ProxyService$Iso7"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":iso7" />
+        <service
+            android:name=".proxy.ProxyService$Iso8"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":iso8" />
+        <service
+            android:name=".proxy.ProxyService$Iso9"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":iso9" />
+
 
         <provider
             android:name=".proxy.ProxyContentProvider$P0"

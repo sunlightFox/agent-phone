@@ -29,6 +29,11 @@ public class ServiceManager {
     public static final String LOCATION_MANAGER = "location_manager";
     public static final String NOTIFICATION_MANAGER = "notification_manager";
 
+    public static final String[] SERVICE_NAMES = {
+            ACTIVITY_MANAGER, JOB_MANAGER, PACKAGE_MANAGER, STORAGE_MANAGER,
+            USER_MANAGER, ACCOUNT_MANAGER, LOCATION_MANAGER, NOTIFICATION_MANAGER,
+    };
+
     private final Map<String, IBinder> mCaches = new HashMap<>();
 
     public static ServiceManager get() {

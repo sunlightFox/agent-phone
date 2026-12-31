@@ -58,6 +58,24 @@ public class BindServicePolicyTest {
     }
 
     @Test
+    public void isolatedFlagDetection() {
+        assertTrue(BindServicePolicy.isIsolatedService(
+                BindServicePolicy.FLAG_ISOLATED_PROCESS));
+        assertTrue(BindServicePolicy.isIsolatedService(
+                BindServicePolicy.FLAG_ISOLATED_PROCESS | 0x1));
+        assertFalse(BindServicePolicy.isIsolatedService(0));
+        assertFalse(BindServicePolicy.isIsolatedService(0x1));
+    }
+
+    @Test
+    public void isolatedInstanceNameIsUniquePerSlotAndKeepsGuestInstance() {
+        assertEquals("bpid3_0", BindServicePolicy.isolatedInstanceName("bpid3", "0"));
+        assertEquals("bpid4_0", BindServicePolicy.isolatedInstanceName("bpid4", "0"));
+        assertEquals("bpid3", BindServicePolicy.isolatedInstanceName("bpid3", null));
+        assertEquals("bpid3_a_b", BindServicePolicy.isolatedInstanceName("bpid3", "a/b"));
+    }
+
+    @Test
     public void absorbedResultIsPlainNotBound() {
         // 0 -> ContextImpl returns false; negative would throw.
         assertEquals(0, BindServicePolicy.ABSORBED_RESULT);
