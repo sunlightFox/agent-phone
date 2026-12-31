@@ -15,7 +15,6 @@ import android.util.Log;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import top.niunaijun.blackbox.BlackBoxCore;
@@ -210,7 +209,20 @@ public class ActiveServices {
                 isolated ? ProxyManifest.getProxyIsolatedService(processRecord.bpid)
                         : ProxyManifest.getProxyService(processRecord.bpid));
         stub.setComponent(stubComp);
-        stub.setAction(UUID.randomUUID().toString());
+        // Deterministic action: a guest binding the same service twice
+        // with one connection must dedup in the system exactly like a
+        // native bind. A random action per bind created duplicate
+        // bindings, duplicate connected deliveries, and guest teardown
+        // of both bindings (child-process services exited immediately).
+        stub.setAction(top.niunaijun.blackbox.fake.service.StubIntentIdentity
+                .stubAction(processRecord.userId, serviceInfo.packageName,
+                        serviceInfo.name, serviceInfo.processName,
+                        targetIntent.getAction(),
+                        targetIntent.getDataString(),
+                        targetIntent.getType(),
+                        targetIntent.getCategories() == null ? null
+                                : new java.util.ArrayList<>(
+                                        targetIntent.getCategories())));
         ProxyServiceRecord.saveStub(stub, targetIntent, serviceInfo, runningServiceRecord, processRecord.userId, runningServiceRecord.mStartId.get());
         if (isolated) {
             // The system forks the isolated stub for this bind; it has no

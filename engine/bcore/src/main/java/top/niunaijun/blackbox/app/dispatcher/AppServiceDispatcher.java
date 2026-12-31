@@ -27,6 +27,20 @@ public class AppServiceDispatcher {
 
     private Map<Intent.FilterComparison, ServiceRecord> mService = new HashMap<>();
 
+    // Secondary index by guest service component. A stub process hosts
+    // one guest process; recreating the same guest service class in the
+    // same process is illegal for child-process style services (their
+    // onCreate throws on reuse) and wrong in general: native semantics
+    // keep one service instance per component per process. If a rebind
+    // arrives with a non-identical intent, reuse the live instance.
+    private final Map<String, ServiceRecord> mServiceByComponent =
+            new HashMap<>();
+
+    // Guest processes already initialized in this (isolated) process;
+    // a duplicate bind must not re-run initProcess and reset state.
+    private final java.util.Set<String> mInitializedGuests =
+            new java.util.HashSet<>();
+
     public static AppServiceDispatcher get() {
         return sServiceDispatcher;
     }
@@ -166,6 +180,7 @@ public class AppServiceDispatcher {
             }
         }
         mService.clear();
+        mServiceByComponent.clear();
 
     }
 
@@ -234,7 +249,7 @@ public class AppServiceDispatcher {
                 if (destroy) {
                     service.onDestroy();
                     BlackBoxCore.getBActivityManager().onServiceDestroy(proxyIntent, BlackBoxCore.getUserId());
-                    mService.remove(new Intent.FilterComparison(intent));
+                    removeRecord(intent);
                 }
                 record.setRebind(true);
 
@@ -265,7 +280,7 @@ public class AppServiceDispatcher {
                 if (destroy) {
                     mHandler.post(() -> record.getService().onDestroy());
                     BlackBoxCore.getBActivityManager().onServiceDestroy(intent, BlackBoxCore.getUserId());
-                    mService.remove(new Intent.FilterComparison(intent));
+                    removeRecord(intent);
                 }
             } catch (Throwable e) {
                 e.printStackTrace();
@@ -310,6 +325,14 @@ public class AppServiceDispatcher {
         return mService.get(new Intent.FilterComparison(intent));
     }
 
+    private void removeRecord(Intent intent) {
+        ServiceRecord removed =
+                mService.remove(new Intent.FilterComparison(intent));
+        if (removed != null) {
+            mServiceByComponent.values().removeIf(r -> r == removed);
+        }
+    }
+
     /**
      * Isolated stub processes are forked by the system for the bind itself,
      * so no init_process provider call ever reaches them. The stub intent
@@ -341,6 +364,17 @@ public class AppServiceDispatcher {
                 top.niunaijun.blackbox.EngineDiag.log("compat",
                         "stage=isolated_init_no_config pid=" + android.os.Process.myPid());
                 return;
+            }
+            String guestKey = config.packageName + "|" + config.processName
+                    + "|" + config.bpid;
+            synchronized (mInitializedGuests) {
+                if (!mInitializedGuests.add(guestKey)) {
+                    // Duplicate bind in the same isolated process: the
+                    // guest is already initialized; re-running
+                    // initProcess resets state mid-handshake.
+                    reportIsolatedAttach(config);
+                    return;
+                }
             }
             BlackBoxCore.currentActivityThread().initProcess(config);
             top.niunaijun.blackbox.EngineDiag.log("compat",
@@ -383,12 +417,26 @@ public class AppServiceDispatcher {
         if (record != null && record.getService() != null) {
             return record.getService();
         }
+        String componentKey = serviceInfo.packageName + "/" + serviceInfo.name;
+        ServiceRecord byComponent = mServiceByComponent.get(componentKey);
+        if (byComponent != null && byComponent.getService() != null) {
+            // Same guest service already live in this process under a
+            // non-identical intent: reuse it instead of recreating
+            // (recreation is illegal for child-process services and
+            // splits binder state for the rest).
+            mService.put(new Intent.FilterComparison(intent), byComponent);
+            top.niunaijun.blackbox.EngineDiag.log("compat",
+                    "stage=service_reuse_component component=" + componentKey
+                            + " pid=" + android.os.Process.myPid());
+            return byComponent.getService();
+        }
         Service service = BlackBoxCore.currentActivityThread().createService(serviceInfo, token);
         if (service == null)
             return null;
         record = new ServiceRecord();
         record.setService(service);
         mService.put(new Intent.FilterComparison(intent), record);
+        mServiceByComponent.put(componentKey, record);
         return service;
     }
 }

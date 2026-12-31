@@ -570,6 +570,7 @@ public class IActivityManagerProxy extends ClassInvocationStub {
             BlackBoxCore.getBActivityManager().unbindService(iServiceConnection.asBinder(), BActivityThread.getUserId());
             ServiceConnectionDelegate delegate = ServiceConnectionDelegate.getDelegate(iServiceConnection.asBinder());
             if (delegate != null) {
+                delegate.resetConnectedState();
                 args[0] = delegate;
             }
             return method.invoke(who, args);
