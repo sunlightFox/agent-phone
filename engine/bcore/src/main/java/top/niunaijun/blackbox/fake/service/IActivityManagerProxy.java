@@ -466,6 +466,21 @@ public class IActivityManagerProxy extends ClassInvocationStub {
                     systemInvoked = true;
                     return method.invoke(who, args);
                 default: // PASSTHROUGH_ORIGINAL: host/open/external/implicit
+                    // Present the host package as caller: this process
+                    // runs under the host uid, and uid/package validators
+                    // reject the guest package as unknown, leaving
+                    // callers awaiting the connection hung.
+                    if (callingPackageIndex >= 0
+                            && callingPackageIndex < args.length
+                            && args[callingPackageIndex] instanceof String) {
+                        args[callingPackageIndex] =
+                                BindServicePolicy.presentCallingPackage(
+                                        (String) args[callingPackageIndex],
+                                        guestPkg,
+                                        BlackBoxCore.getHostPkg());
+                    }
+                    rewriteGuestPackageExtras(intent, guestPkg,
+                            BlackBoxCore.getHostPkg());
                     systemInvoked = true;
                     return method.invoke(who, args);
             }
@@ -501,6 +516,32 @@ public class IActivityManagerProxy extends ClassInvocationStub {
                 return BindServicePolicy.ABSORBED_RESULT;
             }
             throw cause;
+        }
+    }
+
+    /**
+     * External service brokers often read the client package from intent
+     * extras as well as the calling-package argument; rewrite string
+     * extras that exactly name the guest package to the host package so
+     * both present the identity that matches the calling uid.
+     */
+    private static void rewriteGuestPackageExtras(Intent intent,
+                                                  String guestPkg,
+                                                  String hostPkg) {
+        if (intent == null || guestPkg == null || hostPkg == null
+                || guestPkg.equals(hostPkg)) {
+            return;
+        }
+        try {
+            android.os.Bundle extras = intent.getExtras();
+            if (extras == null) return;
+            for (String key : extras.keySet()) {
+                Object value = extras.get(key);
+                if (guestPkg.equals(value)) {
+                    intent.putExtra(key, hostPkg);
+                }
+            }
+        } catch (Throwable ignored) {
         }
     }
 

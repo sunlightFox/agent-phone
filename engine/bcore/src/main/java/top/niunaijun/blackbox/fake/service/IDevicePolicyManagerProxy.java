@@ -10,7 +10,10 @@ import black.android.app.admin.BRIDevicePolicyManagerStub;
 import black.android.os.BRServiceManager;
 import top.niunaijun.blackbox.fake.hook.BinderInvocationStub;
 import top.niunaijun.blackbox.fake.hook.MethodHook;
+import top.niunaijun.blackbox.BlackBoxCore;
+import top.niunaijun.blackbox.app.BActivityThread;
 import top.niunaijun.blackbox.fake.hook.ProxyMethod;
+import top.niunaijun.blackbox.utils.Slog;
 import top.niunaijun.blackbox.utils.MethodParameterUtils;
 
 
@@ -32,6 +35,35 @@ public class IDevicePolicyManagerProxy extends BinderInvocationStub {
     @Override
     public boolean isBadEnv() {
         return false;
+    }
+
+    /**
+     * Unhooked DPM queries (isDeviceOwnerApp, getProfileOwner,
+     * getPasswordQuality, ...) validate the presented package against the
+     * calling UID or require device/profile-owner identity and throw
+     * SecurityException for a guest package under the host UID. Rewrite
+     * the guest package to the host identity and forward (the platform
+     * still decides; no admin/owner state is fabricated), absorbing a
+     * residual SecurityException as the ordinary failure value.
+     * ComponentName-typed admin arguments are not rewritten: isAdminActive
+     * for a guest component truthfully answers false.
+     */
+    @Override
+    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+        IdentityAbsorptionPolicy.rewriteGuestPackage(args,
+                BActivityThread.getAppPackageName(), BlackBoxCore.getHostPkg());
+        try {
+            return super.invoke(proxy, method, args);
+        } catch (Throwable e) {
+            Throwable cause = IdentityAbsorptionPolicy.unwrap(e);
+            if (cause instanceof SecurityException) {
+                Slog.w("IDevicePolicyManagerProxy",
+                        "Absorbed DPM SecurityException " + method.getName(),
+                        (SecurityException) cause);
+                return IdentityAbsorptionPolicy.safeDefault(method.getReturnType());
+            }
+            throw cause;
+        }
     }
 
     @ProxyMethod("getStorageEncryptionStatus")

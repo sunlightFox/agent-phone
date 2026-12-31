@@ -88,6 +88,26 @@ public final class BindServicePolicy {
      *                             (including the legacy failure mode of handing
      *                             the original guest intent back)
      */
+    /**
+     * Calling package to present to the system for a bind leaving the
+     * guest. The guest process runs under the host uid, so presenting
+     * the guest package makes uid/package validators (system service
+     * brokers, account/GMS-style clients) reject the bind with
+     * "unknown calling package" and callers that await the connection
+     * hang instead of degrading. The host package is the truthful
+     * identity for the calling uid. Other calling packages (already
+     * host, or a genuinely different caller) pass through unchanged.
+     */
+    public static String presentCallingPackage(String callingPackage,
+                                               String guestPackage,
+                                               String hostPackage) {
+        if (callingPackage != null && callingPackage.equals(guestPackage)
+                && hostPackage != null) {
+            return hostPackage;
+        }
+        return callingPackage;
+    }
+
     public static Decision decide(String targetPackage, String guestPackage,
                                   String hostPackage, boolean resolvedInGuest,
                                   boolean openPackage, String proxyComponentPackage) {

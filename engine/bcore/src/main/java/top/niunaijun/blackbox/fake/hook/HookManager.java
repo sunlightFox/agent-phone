@@ -17,6 +17,8 @@ import top.niunaijun.blackbox.fake.service.IActivityClientProxy;
 import top.niunaijun.blackbox.fake.service.IActivityManagerProxy;
 import top.niunaijun.blackbox.fake.service.IActivityTaskManagerProxy;
 import top.niunaijun.blackbox.fake.service.IAlarmManagerProxy;
+import top.niunaijun.blackbox.fake.service.IClipboardProxy;
+import top.niunaijun.blackbox.fake.service.IInputMethodManagerProxy;
 import top.niunaijun.blackbox.fake.service.IJobSchedulerProxy;
 import top.niunaijun.blackbox.fake.service.ILocaleManagerProxy;
 import top.niunaijun.blackbox.fake.service.IAppOpsManagerProxy;
@@ -165,6 +167,8 @@ public class HookManager {
             tryAdd("INetworkManagementServiceProxy", () -> new INetworkManagementServiceProxy());
             tryAdd("INetworkPolicyManagerProxy", () -> new INetworkPolicyManagerProxy());
             tryAdd("IJobSchedulerProxy", () -> new IJobSchedulerProxy());
+            tryAdd("IClipboardProxy", () -> new IClipboardProxy());
+            tryAdd("IInputMethodManagerProxy", () -> new IInputMethodManagerProxy());
             tryAdd("ILocaleManagerProxy", () -> new ILocaleManagerProxy());
             tryAdd("ApkAssetsProxy", () -> new ApkAssetsProxy());
             tryAdd("ResourcesManagerProxy", () -> new ResourcesManagerProxy());

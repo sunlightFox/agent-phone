@@ -13,7 +13,9 @@ import java.util.List;
 
 import black.android.app.BRNotificationManager;
 import black.android.content.pm.BRParceledListSlice;
+import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.app.BActivityThread;
+import top.niunaijun.blackbox.utils.Slog;
 import top.niunaijun.blackbox.fake.frameworks.BNotificationManager;
 import top.niunaijun.blackbox.fake.hook.BinderInvocationStub;
 import top.niunaijun.blackbox.fake.hook.MethodHook;
@@ -43,9 +45,27 @@ public class INotificationManagerProxy extends BinderInvocationStub {
 
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-
         MethodParameterUtils.replaceAllAppPkg(args);
-        return super.invoke(proxy, method, args);
+        // Unhooked state queries (areNotificationsEnabled(pkg, uid),
+        // canUseFullScreenIntent(pkg, uid), getImportance, ...) also
+        // carry the guest virtual UID/appId, which cannot match the host
+        // calling UID; rewrite it for those named methods only so a
+        // notification id is never mistaken for a UID.
+        if (IdentityAbsorptionPolicy.isNotificationUidMethod(method.getName())) {
+            IdentityAbsorptionPolicy.rewriteGuestUid(args, BlackBoxCore.getBUid(),
+                    BActivityThread.getBAppId(), BlackBoxCore.getHostUid());
+        }
+        try {
+            return super.invoke(proxy, method, args);
+        } catch (Throwable e) {
+            Throwable cause = IdentityAbsorptionPolicy.unwrap(e);
+            if (cause instanceof SecurityException) {
+                Slog.w(TAG, "Absorbed notification SecurityException "
+                        + method.getName(), (SecurityException) cause);
+                return IdentityAbsorptionPolicy.safeDefault(method.getReturnType());
+            }
+            throw cause;
+        }
     }
 
     @Override

@@ -14,6 +14,7 @@ import top.niunaijun.blackbox.fake.hook.BinderInvocationStub;
 import top.niunaijun.blackbox.fake.hook.MethodHook;
 import top.niunaijun.blackbox.fake.hook.ProxyMethod;
 import top.niunaijun.blackbox.fake.hook.ProxyMethods;
+import top.niunaijun.blackbox.utils.Slog;
 
 
 public class IUserManagerProxy extends BinderInvocationStub {
@@ -55,6 +56,30 @@ public class IUserManagerProxy extends BinderInvocationStub {
     @Override
     public boolean isBadEnv() {
         return false;
+    }
+
+    /**
+     * Unhooked user queries (getUserInfo/isUserUnlocked/getProfileIds for
+     * the virtual userId, ...) can fail the platform's
+     * INTERACT_ACROSS_USERS / other-user check under the host UID.
+     * Absorb that SecurityException as the ordinary failure value
+     * (false/0/empty list/null) instead of crashing the guest; no user
+     * state is fabricated and restriction queries stay local below.
+     */
+    @Override
+    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+        try {
+            return super.invoke(proxy, method, args);
+        } catch (Throwable e) {
+            Throwable cause = IdentityAbsorptionPolicy.unwrap(e);
+            if (cause instanceof SecurityException) {
+                Slog.w("IUserManagerProxy",
+                        "Absorbed UserManager SecurityException " + method.getName(),
+                        (SecurityException) cause);
+                return IdentityAbsorptionPolicy.safeDefault(method.getReturnType());
+            }
+            throw cause;
+        }
     }
 
     // Restriction queries are answered locally: forwarding them fails the

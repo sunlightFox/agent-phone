@@ -76,6 +76,21 @@ public class BindServicePolicyTest {
     }
 
     @Test
+    public void externalBindPresentsHostCallingPackage() {
+        // Guest process runs under host uid; presenting the guest
+        // package makes broker uid/package validation reject the bind.
+        assertEquals(HOST, BindServicePolicy.presentCallingPackage(
+                GUEST, GUEST, HOST));
+        assertEquals(HOST, BindServicePolicy.presentCallingPackage(
+                HOST, GUEST, HOST));
+        assertEquals("com.example.other",
+                BindServicePolicy.presentCallingPackage(
+                        "com.example.other", GUEST, HOST));
+        assertEquals(null, BindServicePolicy.presentCallingPackage(
+                null, GUEST, HOST));
+    }
+
+    @Test
     public void absorbedResultIsPlainNotBound() {
         // 0 -> ContextImpl returns false; negative would throw.
         assertEquals(0, BindServicePolicy.ABSORBED_RESULT);
