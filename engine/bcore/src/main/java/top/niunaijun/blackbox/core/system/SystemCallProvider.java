@@ -27,6 +27,7 @@ public class SystemCallProvider extends ContentProvider {
             top.niunaijun.blackbox.BcoreRuntime.require(getContext());
             Slog.d(TAG, "SystemCallProvider onCreate called");
             ready = initSystem();
+            if (ready) DaemonService.ensureStarted(getContext());
             return ready;
         } catch (Throwable e) {
             Slog.e(TAG, "Error in SystemCallProvider onCreate: "
@@ -53,6 +54,7 @@ public class SystemCallProvider extends ContentProvider {
         try {
             Slog.d(TAG, "call: " + method + ", " + extras);
             if (ready && "VM".equals(method)) {
+                DaemonService.ensureStarted(getContext());
                 Bundle bundle = new Bundle();
                 if (extras != null) {
                     String name = extras.getString("_B_|_server_name_");

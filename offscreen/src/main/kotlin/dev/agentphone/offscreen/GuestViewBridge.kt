@@ -268,7 +268,7 @@ class GuestViewBridge(
             // windows report isShown=false tree-wide while in-process
             // dispatch stays live. A truly hidden (GONE/INVISIBLE chain)
             // or disabled target still rejects.
-            if (view.rootView !== root || !chainVisible(view) || !view.isEnabled) return@onMain ActionResult.Rejected(ErrorCode.UNSUPPORTED_SEMANTICS, "Target is hidden or disabled")
+            if (view.rootView !== root || !chainVisible(view, root) || !view.isEnabled) return@onMain ActionResult.Rejected(ErrorCode.UNSUPPORTED_SEMANTICS, "Target is hidden or disabled")
             var virtualInfo: AccessibilityNodeInfo? = null
             if (actualTarget is GuestTarget.VirtualTarget) {
                 virtualInfo = resolveVirtualInfo(actualTarget.host, actualTarget.childPath)
@@ -348,10 +348,12 @@ class GuestViewBridge(
         else ActionResult.DispatchedUnverified("No semantic tree change observed before deadline")
     }
     /** Own-visibility chain below decor; root decor flag is system-owned when backgrounded. */
-    private fun chainVisible(view: View): Boolean {
+    private fun chainVisible(view: View, root: View): Boolean {
         var current: View? = view
         while (current != null && current.parent != null) {
-            if (current.visibility != View.VISIBLE) return false
+            // Root decor: system sets it INVISIBLE on moveTaskToBack while
+            // the tree stays operable (same exemption as snapshot).
+            if (current !== root && current.visibility != View.VISIBLE) return false
             current = current.parent as? View
         }
         return true

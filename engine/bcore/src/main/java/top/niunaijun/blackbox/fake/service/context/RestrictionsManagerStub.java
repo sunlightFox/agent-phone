@@ -40,6 +40,8 @@ public class RestrictionsManagerStub extends BinderInvocationStub {
             // Local empty bundle: forwarding fails the other-user/app
             // check under the host UID (guest crash). See
             // UserRestrictionsPolicy.
+            android.util.Log.i("RestrictionsStub",
+                    "getApplicationRestrictions -> empty (guest)");
             return new Bundle();
         }
     }

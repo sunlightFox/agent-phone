@@ -21,6 +21,7 @@ import top.niunaijun.blackbox.fake.service.IClipboardProxy;
 import top.niunaijun.blackbox.fake.service.IInputMethodManagerProxy;
 import top.niunaijun.blackbox.fake.service.IJobSchedulerProxy;
 import top.niunaijun.blackbox.fake.service.ILocaleManagerProxy;
+import top.niunaijun.blackbox.fake.service.IRoleManagerProxy;
 import top.niunaijun.blackbox.fake.service.IAppOpsManagerProxy;
 import top.niunaijun.blackbox.fake.service.IAppWidgetManagerProxy;
 import top.niunaijun.blackbox.fake.service.IAttributionSourceProxy;
@@ -170,6 +171,7 @@ public class HookManager {
             tryAdd("IClipboardProxy", () -> new IClipboardProxy());
             tryAdd("IInputMethodManagerProxy", () -> new IInputMethodManagerProxy());
             tryAdd("ILocaleManagerProxy", () -> new ILocaleManagerProxy());
+            tryAdd("IRoleManagerProxy", () -> new IRoleManagerProxy());
             tryAdd("ApkAssetsProxy", () -> new ApkAssetsProxy());
             tryAdd("ResourcesManagerProxy", () -> new ResourcesManagerProxy());
             

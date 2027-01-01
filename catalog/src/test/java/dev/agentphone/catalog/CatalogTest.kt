@@ -622,6 +622,36 @@ class BootstrapCoordinatorTest {
         assertTrue(store.snapshot().entries.none { it.appId == BuiltInApps.QQ_DOWNLOADER.appId })
     }
 
+    @Test fun marketDownloadWithOnly32BitSupportedAbiFailsInsteadOfFalseReady() {
+        // final28 wqf: x86_64 emulator also lists 32-bit x86 as
+        // supported, and the downloaded APK carries arm64-v8a + x86
+        // libraries. The union gate passed it READY; the 64-bit guest
+        // launch gate then rejected it WRONG_ABI. A supported 64-bit
+        // ABI is required.
+        val (store, coordinator) = fixture(
+            host = FakeHost(supportedAbis = setOf("x86_64", "x86")), config = marketConfig,
+            archive = { packageInfo(marketConfig.packageName)
+                .copy(abis = setOf("arm64-v8a", "armeabi-v7a", "x86")) })
+        coordinator.retry(BuiltInApps.QQ_DOWNLOADER.appId)
+        val state = requireNotNull(store.state(BuiltInApps.QQ_DOWNLOADER.appId))
+        assertEquals(BootstrapPhase.FAILED, state.phase)
+        assertEquals("ABI_MISMATCH", state.error?.code)
+    }
+
+    @Test fun abiGateRequiresShared64BitAbiAcrossNativeApks() {
+        val supports = { abi: String -> abi in setOf("x86_64", "x86", "arm64-v8a") }
+        // Base and split disagree on 64-bit ABI: no shared launch ABI.
+        assertTrue(!abiLaunchable(setOf("arm64-v8a", "x86_64"),
+            listOf(setOf("arm64-v8a"), setOf("x86_64")), null, supports))
+        // Shared x86_64 across native APKs, empty split ignored.
+        assertTrue(abiLaunchable(setOf("x86_64", "x86"),
+            listOf(setOf("x86_64", "x86"), emptySet(), setOf("x86_64")), "x86_64", supports))
+        // 32-bit primaryCpuAbi cannot run in the 64-bit guest process.
+        assertTrue(!abiLaunchable(setOf("x86_64"), emptyList(), "x86", supports))
+        // No native facts: pure-Java / unknown stays launchable.
+        assertTrue(abiLaunchable(emptySet(), emptyList(), null, supports))
+    }
+
     @Test fun marketDownloadWithoutNativeLibrariesIsReadyOnAnyAbi() {
         // Empty abis = no native libraries seen (pure-Java package);
         // the ABI gate must not reject it.

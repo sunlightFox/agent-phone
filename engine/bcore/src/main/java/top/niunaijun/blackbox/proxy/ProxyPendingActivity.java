@@ -18,14 +18,19 @@ public class ProxyPendingActivity extends Activity {
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        finish();
         ProxyPendingRecord pendingActivityRecord = ProxyPendingRecord.create(getIntent());
         Slog.d(TAG, "ProxyPendingActivity: " + pendingActivityRecord);
-        if (pendingActivityRecord.mTarget == null)
-            return;
-        pendingActivityRecord.mTarget.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        pendingActivityRecord.mTarget.setExtrasClassLoader(BlackBoxCore.getApplication().getClassLoader());
-        startActivity(pendingActivityRecord.mTarget);
+        if (pendingActivityRecord.mTarget != null) {
+            // Start the target while this proxy is still the resumed
+            // activity: finishing first lets the desktop task resume
+            // and the relaunched guest task lands in the background.
+            pendingActivityRecord.mTarget.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+            pendingActivityRecord.mTarget.setExtrasClassLoader(
+                    BlackBoxCore.getApplication().getClassLoader());
+            startActivity(pendingActivityRecord.mTarget);
+        }
+        finish();
     }
 
     public static class P0 extends ProxyPendingActivity {

@@ -31,13 +31,25 @@ class AndroidHostPackageProbe(private val context: Context) : HostPackageProbe, 
             // persisted READY for an unsupported-ABI guest (arm64-only
             // on x86_64) must not restore and fail later as WRONG_ABI.
             record.matchesHost(metadata) &&
-                (metadata.abis.isEmpty() || metadata.abis.any(::supportsAbi)) &&
-                (metadata.primaryCpuAbi == null || supportsAbi(metadata.primaryCpuAbi))
+                abiLaunchable(metadata.abis, metadata.apkAbis, metadata.primaryCpuAbi, ::supportsAbi)
         } catch (_: PackageManager.NameNotFoundException) {
             false
         }
     }
-    override fun supportsAbi(abi: String) = Build.SUPPORTED_ABIS.contains(abi)
+    // Mirror the launch gate (SingleAdapterEngine.processAbis): the
+    // guest runs in this 64-bit host process, so only the process ABI
+    // counts. Build.SUPPORTED_ABIS also lists translation ABIs (e.g.
+    // arm64-v8a on an x86_64 emulator), which let an arm64-only guest
+    // publish READY and then die at launch as WRONG_ABI (final28/29).
+    override fun supportsAbi(abi: String): Boolean {
+        if (!android.os.Process.is64Bit()) return false
+        val processAbi = when (System.getProperty("os.arch")) {
+            "aarch64", "arm64" -> "arm64-v8a"
+            "x86_64", "amd64" -> "x86_64"
+            else -> return false
+        }
+        return abi == processAbi && Build.SUPPORTED_64_BIT_ABIS.contains(abi)
+    }
     override fun abis(file: File): Set<String> = apkAbisIn(file.absolutePath)
     override fun inspect(file: File): HostPackageInfo? = try {
         val p = archivePackageInfo(file.absolutePath)
@@ -64,7 +76,11 @@ class AndroidHostPackageProbe(private val context: Context) : HostPackageProbe, 
             primaryCpuAbi = primaryCpuAbiOf(app), nativeLibraryDir = app?.nativeLibraryDir)
         val apkPaths = listOfNotNull(app?.sourceDir) + splits
         val splitNames = p.splitNames?.toList().orEmpty() + splits.map { File(it).name }
-        val apkAbis = apkPaths.flatMapTo(mutableSetOf()) { apkAbisIn(it) }
+        // Per-APK ABI sets for the launch-gate mirror: a supported
+        // 64-bit ABI must be shared by every native-bearing APK, not
+        // merely present somewhere in the union.
+        val perApkAbis = apkPaths.map { apkAbisIn(it) }
+        val apkAbis = perApkAbis.flatMapTo(mutableSetOf()) { it }
         apkAbis += abisFromSplitNames(splitNames)
         val label = try { app?.loadLabel(pm)?.toString() ?: pkg } catch (_: Exception) { pkg }
         // Generic split/ABI facts for the pre-launch gate: aligned split
@@ -75,6 +91,7 @@ class AndroidHostPackageProbe(private val context: Context) : HostPackageProbe, 
         @Suppress("DEPRECATION")
         val sharedLibraryPaths = app?.sharedLibraryFiles?.toList().orEmpty()
         return HostPackageInfo(pkg, label, p.versionName, code, app?.sourceDir ?: "", splits, signer, apkAbis,
+            apkAbis = perApkAbis,
             splitNames = alignedSplitNames,
             primaryCpuAbi = primaryCpuAbiOf(app),
             nativeLibraryDir = app?.nativeLibraryDir,

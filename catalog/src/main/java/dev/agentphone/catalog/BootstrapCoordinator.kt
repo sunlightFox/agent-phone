@@ -9,6 +9,8 @@ import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.concurrent.Executor
 
 data class HostPackageInfo(val packageName: String, val label: String, val versionName: String?, val versionCode: Long, val sourceDir: String, val splitSourceDirs: List<String>, val signerSha256: String?, val abis: Set<String>,
+    /** Native ABIs per APK (base first, then splits); empty = unknown. */
+    val apkAbis: List<Set<String>> = emptyList(),
     /** Split names aligned with [splitSourceDirs]; empty when unknown. */
     val splitNames: List<String> = emptyList(),
     /** ApplicationInfo.primaryCpuAbi / nativeLibraryDir, when known. */
@@ -28,9 +30,35 @@ interface HostPackageProbe {
         // guest, so a persisted READY must not be restored. Empty abis
         // means no native libraries were seen (pure-Java package).
         return record.matchesHost(current) &&
-            (current.abis.isEmpty() || current.abis.any(::supportsAbi)) &&
-            (current.primaryCpuAbi == null || supportsAbi(current.primaryCpuAbi))
+            abiLaunchable(current.abis, current.apkAbis, current.primaryCpuAbi, ::supportsAbi)
     }
+}
+
+private val ABI_64_BIT = setOf("arm64-v8a", "x86_64")
+
+/**
+ * Mirrors the launch gate (PackageSetValidator): a guest runs in a
+ * 64-bit host process, so some device-supported 64-bit ABI must be
+ * present in EVERY native-bearing APK of the set (base + splits).
+ * The union rule this replaces let a package carrying e.g. arm64-v8a
+ * plus 32-bit x86 publish READY on x86_64 and then die at launch as
+ * WRONG_ABI. Empty facts mean no native libraries were seen
+ * (pure-Java package) or the facts are unknown; both stay launchable.
+ * Generic: keyed only on ABI facts, no package branching.
+ */
+internal fun abiLaunchable(
+    abis: Set<String>,
+    apkAbis: List<Set<String>>,
+    primaryCpuAbi: String?,
+    supportsAbi: (String) -> Boolean,
+): Boolean {
+    fun supported64(abi: String) = abi in ABI_64_BIT && supportsAbi(abi)
+    if (primaryCpuAbi != null && !supported64(primaryCpuAbi)) return false
+    val nativeApks = apkAbis.filter { it.isNotEmpty() }
+    if (nativeApks.isNotEmpty()) {
+        return ABI_64_BIT.any { abi -> supported64(abi) && nativeApks.all { abi in it } }
+    }
+    return abis.isEmpty() || abis.any(::supported64)
 }
 
 internal fun CatalogRecord.matchesHost(current: HostPackageInfo) =
@@ -207,11 +235,10 @@ class BootstrapCoordinator(
      * to every guest package, keyed only on ABI facts.
      */
     private fun abiMismatch(abis: Set<String>): Boolean =
-        abis.isNotEmpty() && abis.none(host::supportsAbi)
+        !abiLaunchable(abis, emptyList(), null, host::supportsAbi)
 
     private fun abiMismatch(info: HostPackageInfo): Boolean =
-        abiMismatch(info.abis) ||
-            (info.primaryCpuAbi != null && !host.supportsAbi(info.primaryCpuAbi))
+        !abiLaunchable(info.abis, info.apkAbis, info.primaryCpuAbi, host::supportsAbi)
 
     private fun hostStillValid(record: CatalogRecord): Boolean {
         val trusted = when (record.appId) {
@@ -318,7 +345,7 @@ class BootstrapCoordinator(
                     info == null || info.packageName != pkg -> unavailable("PACKAGE_MISMATCH", "应用包不可解析或包名不符")
                     info.signerSha256.isNullOrBlank() || info.signerSha256 != saved.signerSha256 ->
                         unavailable("SIGNATURE_MISMATCH", "应用签名不连续")
-                    abiMismatch(info.abis) -> unavailable("ABI_MISMATCH", "设备不支持应用 ABI")
+                    abiMismatch(info) -> unavailable("ABI_MISMATCH", "设备不支持应用 ABI")
                     info.versionCode != saved.versionCode -> unavailable("VERSION_CHANGED", "来源版本已变化，请重新装入")
                     else -> store.upsert(if (archive) record else fromHost(record, info,
                         info.label.ifBlank { record.displayName }, saved.source), BootstrapState(id,

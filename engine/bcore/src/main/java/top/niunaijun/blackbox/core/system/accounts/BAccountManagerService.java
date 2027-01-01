@@ -263,6 +263,8 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
 
     @Override
     public void getAccountByTypeAndFeatures(IAccountManagerResponse response, String accountType, String[] features, int userId) throws RemoteException {
+        Log.i(TAG, "getAccountByTypeAndFeatures type=" + accountType
+                + " features=" + Arrays.toString(features));
         if (response == null) throw new IllegalArgumentException("response is null");
         if (accountType == null) throw new IllegalArgumentException("accountType is null");
 
@@ -310,6 +312,8 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
 
     @Override
     public void getAccountsByFeatures(IAccountManagerResponse response, String type, String[] features, int userId) throws RemoteException {
+        Log.i(TAG, "getAccountsByFeatures type=" + type
+                + " features=" + Arrays.toString(features));
         if (response == null) throw new IllegalArgumentException("response is null");
         if (type == null) throw new IllegalArgumentException("accountType is null");
 
@@ -1382,6 +1386,7 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
         generateServicesMap(
                 mPms.queryIntentServices(intent, PackageManager.GET_META_DATA, BUserHandle.USER_ALL),
                 mAuthenticatorCache.authenticators, new RegisteredServicesParser());
+        Log.i(TAG, "authenticator cache types=" + mAuthenticatorCache.authenticators.keySet());
     }
 
     private void generateServicesMap(List<ResolveInfo> services, Map<String, AuthenticatorInfo> map,
@@ -1590,6 +1595,26 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
             }
         }
 
+        @Override
+        public void onNullBinding(ComponentName name) {
+            // The authenticator service exists in the host image but is
+            // not installed in the guest space, so the bind is absorbed
+            // and answered with a null binding. Without completing the
+            // response here the caller waits forever on a callback that
+            // can never arrive; complete it with the standard remote
+            // error so the client takes its degradation path.
+            Log.i(TAG, "session null binding type=" + mAccountType
+                    + " component=" + name);
+            onError(AccountManager.ERROR_CODE_REMOTE_EXCEPTION, "null binding");
+        }
+
+        @Override
+        public void onBindingDied(ComponentName name) {
+            Log.i(TAG, "session binding died type=" + mAccountType
+                    + " component=" + name);
+            onError(AccountManager.ERROR_CODE_REMOTE_EXCEPTION, "binding died");
+        }
+
         public abstract void run() throws RemoteException;
 
         public void onTimedOut() {
@@ -1746,6 +1771,18 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
 
 
 
+
+            if (!mPms.isInstalled(authenticatorInfo.serviceInfo.packageName,
+                    mAccounts.userId)) {
+                // Authenticator is visible in the host image but not
+                // installed in the guest space: binding it can only be
+                // absorbed or leak host identity. Fail bounded so the
+                // session completes with a standard error instead of
+                // hanging on a connection callback.
+                Log.i(TAG, "authenticator not in guest type=" + authenticatorType
+                        + " package=" + authenticatorInfo.serviceInfo.packageName);
+                return false;
+            }
 
             Intent intent = new Intent();
             intent.setAction(AccountManager.ACTION_AUTHENTICATOR_INTENT);

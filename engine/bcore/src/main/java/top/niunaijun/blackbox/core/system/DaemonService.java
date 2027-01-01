@@ -1,3 +1,4 @@
+// Agent Phone: foreground keep-alive for the :black registry process.
 package top.niunaijun.blackbox.core.system;
 
 import android.app.Notification;
@@ -6,22 +7,63 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.core.app.NotificationCompat;
 
-import top.niunaijun.blackbox.BlackBoxCore;
-import top.niunaijun.blackbox.utils.compat.BuildCompat;
+import top.niunaijun.blackbox.EngineDiag;
 
-
+/**
+ * Keeps the :black server process schedulable while the container runs.
+ *
+ * <p>The server process owns the guest package/process registry and
+ * answers synchronous binder calls from guest main and isolated child
+ * processes. It hosts no activity and no bound service, so without a
+ * foreground component the system classifies it cached-empty and
+ * freezes it even while a guest is in the foreground. Frozen-process
+ * sync transactions fail with DeadObjectException, which collapses
+ * child-process binds (package-info lookup returns null mid-bind) and
+ * can crash the guest. A special-use foreground service is the
+ * platform-supported way to keep this registry process alive; it is
+ * started when the server process initializes and retried (throttled)
+ * on later service requests if a background-start restriction denied
+ * the first attempt.
+ */
 public class DaemonService extends Service {
     public static final String TAG = "DaemonService";
-    private static final int NOTIFY_ID = BlackBoxCore.getHostPkg().hashCode();
-    private static final String CHANNEL_ID = "blackbox_daemon_channel";
-    private static final String CHANNEL_NAME = "BlackBox Daemon Service";
-    private static final String CHANNEL_DESCRIPTION = "Keeps BlackBox core services running";
+    private static final int NOTIFY_ID = 0x41475048; // "AGPH"
+    private static final String CHANNEL_ID = "agentphone_container";
+    private static final long START_RETRY_INTERVAL_MS = 30_000L;
+
+    private static volatile boolean sRunning;
+    private static volatile long sLastStartAttemptMs;
+
+    /** Throttled, best-effort start; safe to call on every server request. */
+    public static void ensureStarted(Context context) {
+        if (context == null || sRunning) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now - sLastStartAttemptMs < START_RETRY_INTERVAL_MS) return;
+        sLastStartAttemptMs = now;
+        try {
+            Intent intent = new Intent(context, DaemonService.class);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent);
+            } else {
+                context.startService(intent);
+            }
+            EngineDiag.log("daemon", "stage=start_requested");
+        } catch (Throwable error) {
+            // Background FGS-start restrictions can deny this when the
+            // container is woken without a visible activity. The next
+            // server request retries after the throttle interval; guest
+            // binder calls still work while :black stays unfrozen.
+            EngineDiag.log("daemon", "stage=start_denied", error);
+        }
+    }
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -31,148 +73,53 @@ public class DaemonService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        Log.d(TAG, "DaemonService onCreate");
-        
-        
-        if (BuildCompat.isOreo()) {
-            createNotificationChannel();
+        createNotificationChannel();
+        try {
+            Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setContentTitle("agent-phone")
+                    .setContentText("容器运行中")
+                    .setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setPriority(NotificationCompat.PRIORITY_LOW)
+                    .setOngoing(true)
+                    .setAutoCancel(false)
+                    .build();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIFY_ID, notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(NOTIFY_ID, notification);
+            }
+            sRunning = true;
+            EngineDiag.log("daemon", "stage=foreground pid=" + android.os.Process.myPid());
+        } catch (Throwable error) {
+            Log.e(TAG, "startForeground failed", error);
+            EngineDiag.log("daemon", "stage=foreground_failed", error);
+            stopSelf();
         }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        Log.d(TAG, "DaemonService onStartCommand");
-        
-        try {
-            
-            Intent innerIntent = new Intent(this, DaemonInnerService.class);
-            startService(innerIntent);
-            
-            
-            if (BuildCompat.isOreo()) {
-                if (!startForegroundService()) {
-                    Log.w(TAG, "Failed to start foreground service, falling back to regular service");
-                    return START_STICKY;
-                }
-            }
-            
-            Log.d(TAG, "DaemonService started successfully");
-            return START_STICKY;
-            
-        } catch (Exception e) {
-            Log.e(TAG, "Error starting DaemonService: " + e.getMessage(), e);
-            
-            return START_STICKY;
-        }
+        return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
-        Log.d(TAG, "DaemonService onDestroy");
+        sRunning = false;
+        EngineDiag.log("daemon", "stage=destroyed");
         super.onDestroy();
     }
 
-    
     private void createNotificationChannel() {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID,
-                    CHANNEL_NAME,
-                    NotificationManager.IMPORTANCE_LOW
-                );
-                channel.setDescription(CHANNEL_DESCRIPTION);
-                channel.setShowBadge(false);
-                channel.setSound(null, null);
-                channel.enableVibration(false);
-                
-                NotificationManager notificationManager = getSystemService(NotificationManager.class);
-                if (notificationManager != null) {
-                    notificationManager.createNotificationChannel(channel);
-                    Log.d(TAG, "Notification channel created successfully");
-                }
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "Failed to create notification channel: " + e.getMessage(), e);
-        }
-    }
-
-    
-    private boolean startForegroundService() {
-        try {
-            Notification notification = createNotification();
-            if (notification != null) {
-                startForeground(NOTIFY_ID, notification);
-                Log.d(TAG, "Foreground service started successfully");
-                return true;
-            } else {
-                Log.e(TAG, "Failed to create notification");
-                return false;
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "Failed to start foreground service: " + e.getMessage(), e);
-            return false;
-        }
-    }
-
-    
-    private Notification createNotification() {
-        try {
-            NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
-                .setContentTitle("BlackBox Core")
-                .setContentText("Core services are running")
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
-                .setOngoing(true)
-                .setAutoCancel(false);
-            
-            return builder.build();
-        } catch (Exception e) {
-            Log.e(TAG, "Failed to create notification: " + e.getMessage(), e);
-            return null;
-        }
-    }
-
-    
-    public static class DaemonInnerService extends Service {
-        @Override
-        public void onCreate() {
-            Log.i(TAG, "DaemonInnerService -> onCreate");
-            super.onCreate();
-        }
-
-        @Override
-        public int onStartCommand(Intent intent, int flags, int startId) {
-            Log.i(TAG, "DaemonInnerService -> onStartCommand");
-            
-            try {
-                
-                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                if (nm != null) {
-                    nm.cancel(NOTIFY_ID);
-                    Log.d(TAG, "Notification cancelled successfully");
-                }
-                
-                
-                stopSelf();
-                return START_NOT_STICKY;
-                
-            } catch (Exception e) {
-                Log.e(TAG, "Error in DaemonInnerService: " + e.getMessage(), e);
-                stopSelf();
-                return START_NOT_STICKY;
-            }
-        }
-
-        @Override
-        public IBinder onBind(Intent intent) {
-            return null;
-        }
-
-        @Override
-        public void onDestroy() {
-            Log.i(TAG, "DaemonInnerService -> onDestroy");
-            super.onDestroy();
-        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager == null) return;
+        NotificationChannel channel = new NotificationChannel(
+                CHANNEL_ID, "agent-phone 容器", NotificationManager.IMPORTANCE_LOW);
+        channel.setDescription("容器后台运行时保持注册表进程可用");
+        channel.setShowBadge(false);
+        channel.setSound(null, null);
+        channel.enableVibration(false);
+        manager.createNotificationChannel(channel);
     }
 }

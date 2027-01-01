@@ -53,6 +53,13 @@ public class ActivityStack {
     private final ActivityManager mAms;
     private final Map<Integer, TaskRecord> mTasks = new LinkedHashMap<>();
     private final Set<ActivityRecord> mLaunchingActivities = new HashSet<>();
+    // Activities marked finished by singleTask/clearTask relaunch whose
+    // host finish must wait until the replacement activity is created:
+    // finishing the old proxy activity first empties the host task, and
+    // the shadow start then reuses the finishing record instead of
+    // creating the target (task closes, guest lands on the launcher).
+    private final Map<Integer, List<ActivityRecord>> mDeferredFinishes =
+            new LinkedHashMap<>();
 
     public static final int LAUNCH_TIME_OUT = 0;
     private final Handler mHandler = new Handler(Looper.getMainLooper()) {
@@ -246,12 +253,23 @@ public class ActivityStack {
             notStartToFront = true;
         }
 
+        ActivityRecord shortcutTop = taskRecord.getTopActivityRecord();
         boolean startTaskToFront = !notStartToFront
                 && ComponentUtils.intentFilterEquals(taskRecord.rootIntent, intent)
-                && taskRecord.rootIntent.getFlags() == intent.getFlags();
+                && taskRecord.rootIntent.getFlags() == intent.getFlags()
+                && shortcutTop != null
+                && shortcutTop.component.equals(
+                        ComponentUtils.toComponentName(activityInfo));
 
         if (startTaskToFront)
             return 0;
+        // Root-intent relaunch whose target activity is no longer on
+        // top (e.g. a flow-completion pending intent relaunching the
+        // launcher activity above a first-run page): the bring-to-front
+        // shortcut must not swallow the intent. Fall through to the
+        // launch-mode handling below so the target is actually created
+        // or receives onNewIntent and activities above it are cleared
+        // per singleTask/clearTop semantics.
 
         ActivityRecord topActivityRecord = taskRecord.getTopActivityRecord();
         ActivityRecord targetActivityRecord = findActivityRecordByComponentName(userId, ComponentUtils.toComponentName(activityInfo));
@@ -297,14 +315,15 @@ public class ActivityStack {
         }
 
         if (activityInfo.launchMode == ActivityInfo.LAUNCH_SINGLE_TASK && !clearTop) {
-            if (ComponentUtils.intentFilterEquals(topActivityRecord.intent, intent)) {
+            if (topActivityRecord != null
+                    && topActivityRecord.component.equals(
+                            ComponentUtils.toComponentName(activityInfo))
+                    && ComponentUtils.intentFilterEquals(topActivityRecord.intent, intent)) {
                 newIntentRecord = topActivityRecord;
             } else {
                 ActivityRecord record = findActivityRecordByComponentName(userId, ComponentUtils.toComponentName(activityInfo));
                 if (record != null) {
-                    
                     newIntentRecord = record;
-                    
                     synchronized (taskRecord.activities) {
                         for (int i = taskRecord.activities.size() - 1; i >= 0; i--) {
                             ActivityRecord next = taskRecord.activities.get(i);
@@ -315,6 +334,21 @@ public class ActivityStack {
                             }
                         }
                     }
+                    deferFinishAllActivity(taskRecord);
+                } else if (rootIntentEquals) {
+                    // SingleTask root instance is gone but its task
+                    // lives on with other activities on top (root
+                    // activity finished into a sub-flow, e.g. first
+                    // run). Relaunching the task root intent clears
+                    // the task back to a fresh root instance on the
+                    // platform; mirror that instead of stacking the
+                    // root above the sub-flow or swallowing the intent.
+                    synchronized (taskRecord.activities) {
+                        for (ActivityRecord next : taskRecord.activities) {
+                            next.finished = true;
+                        }
+                    }
+                    deferFinishAllActivity(taskRecord);
                 }
             }
         }
@@ -328,13 +362,12 @@ public class ActivityStack {
             for (ActivityRecord activity : taskRecord.activities) {
                 activity.finished = true;
             }
-            finishAllActivity(userId);
+            deferFinishAllActivity(taskRecord);
         }
-        
 
         if (newIntentRecord != null) {
-            
             deliverNewIntentLocked(newIntentRecord, intent);
+            flushDeferredFinishes(taskRecord.id, newIntentRecord);
             return 0;
         } else if (ignore) {
             return 0;
@@ -351,8 +384,16 @@ public class ActivityStack {
                 resultTo = top.token;
             }
         }
-        return startActivityInSourceTask(intent,
+        int result = startActivityInSourceTask(intent,
                 resolvedType, resultTo, resultWho, requestCode, flags, options, userId, topActivityRecord, activityInfo, launchModeFlags);
+        if (result == 0 && (hasForegroundLease
+                || taskRecord.displayId == android.view.Display.DEFAULT_DISPLAY)) {
+            // The pre-start bring-to-front can be undone when the
+            // finishing proxy activity's task resumes; re-assert the
+            // guest task in front once the target start is issued.
+            bringTaskToFront(taskRecord);
+        }
+        return result;
     }
 
     /**
@@ -511,7 +552,20 @@ public class ActivityStack {
             return rejectCrashCircuitLaunch(selfRecord, activityInfo.packageName);
         }
         shadow.setAction(UUID.randomUUID().toString());
+        // No document identity here: NEW_DOCUMENT+REORDER with the same
+        // stub component makes the system deliver onNewIntent to the
+        // existing proxy activity instead of creating the target guest
+        // activity.
         shadow.addFlags(launchMode);
+        if (resultTo == null && sourceRecord != null) {
+            // Anchor to the source activity so the replacement is
+            // created in the guest task. FLAG_ACTIVITY_NEW_TASK with
+            // the same stub component/affinity instead reuses the
+            // existing proxy activity and the target never creates.
+            resultTo = sourceRecord.token;
+        }
+        EngineDiag.log("ams", "stage=source_task_start pkg="
+                + activityInfo.packageName + " resultToNull=" + (resultTo == null));
         if (resultTo == null) {
             shadow.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         }
@@ -586,18 +640,77 @@ public class ActivityStack {
         return shadow;
     }
 
-    private void finishAllActivity(int userId) {
-        for (TaskRecord task : mTasks.values()) {
-            for (ActivityRecord activity : task.activities) {
-                if (activity.userId == userId) {
-                    if (activity.finished) {
-                        try {
-                            activity.processRecord.bActivityThread.finishActivity(activity.token);
-                        } catch (RemoteException ignored) {
-                        }
+    private void deferFinishAllActivity(TaskRecord taskRecord) {
+        synchronized (mDeferredFinishes) {
+            List<ActivityRecord> pending = mDeferredFinishes.computeIfAbsent(
+                    taskRecord.id, id -> new LinkedList<>());
+            synchronized (taskRecord.activities) {
+                for (ActivityRecord activity : taskRecord.activities) {
+                    if (activity.finished && !pending.contains(activity)) {
+                        pending.add(activity);
                     }
                 }
             }
+            EngineDiag.log("ams", "stage=defer_finish task=" + taskRecord.id
+                    + " pending=" + pending.size());
+        }
+    }
+
+    private int flushDeferredFinishes(int taskId, ActivityRecord keep) {
+        List<ActivityRecord> pending;
+        synchronized (mDeferredFinishes) {
+            pending = mDeferredFinishes.remove(taskId);
+        }
+        if (pending == null) return 0;
+        int flushed = 0;
+        for (ActivityRecord activity : pending) {
+            if (activity == keep || activity.token == null
+                    || activity.processRecord == null
+                    || activity.processRecord.bActivityThread == null) {
+                continue;
+            }
+            try {
+                activity.processRecord.bActivityThread.finishActivity(activity.token);
+                flushed++;
+                EngineDiag.log("ams", "stage=deferred_finish task=" + taskId
+                        + " component=" + activity.component);
+            } catch (RemoteException ignored) {
+            }
+        }
+        return flushed;
+    }
+
+    /**
+     * The replacement activity can land in a different host task than
+     * the sub-flow it replaces; flush that guest's deferred finishes
+     * wherever they were queued and bring the replacement task front.
+     */
+    private void flushDeferredFinishesFor(ActivityRecord created) {
+        List<Integer> taskIds;
+        synchronized (mDeferredFinishes) {
+            taskIds = new LinkedList<>(mDeferredFinishes.keySet());
+        }
+        int flushed = 0;
+        for (int taskId : taskIds) {
+            List<ActivityRecord> pending;
+            synchronized (mDeferredFinishes) {
+                pending = mDeferredFinishes.get(taskId);
+            }
+            if (pending == null) continue;
+            boolean sameGuest = false;
+            for (ActivityRecord activity : pending) {
+                if (activity.userId == created.userId
+                        && activity.component.getPackageName()
+                                .equals(created.component.getPackageName())) {
+                    sameGuest = true;
+                    break;
+                }
+            }
+            if (sameGuest) flushed += flushDeferredFinishes(taskId, created);
+        }
+        if (flushed > 0 && created.task != null
+                && created.displayId == android.view.Display.DEFAULT_DISPLAY) {
+            bringTaskToFront(created.task);
         }
     }
 
@@ -618,7 +731,8 @@ public class ActivityStack {
         for (TaskRecord next : mTasks.values()) {
             if (userId == next.userId) {
                 for (ActivityRecord activity : next.activities) {
-                    if (activity.component.equals(componentName)) {
+                    if (!activity.finished
+                            && activity.component.equals(componentName)) {
                         record = activity;
                         break;
                     }
@@ -690,6 +804,7 @@ public class ActivityStack {
             taskRecord.addTopActivity(record);
             Log.d(TAG, "onActivityCreated : " + record.component.toString());
         }
+        flushDeferredFinishesFor(record);
     }
 
     public void onActivityResumed(int userId, IBinder token) {

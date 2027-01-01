@@ -26,6 +26,7 @@
     <uses-permission android:name="android.permission.READ_SYNC_SETTINGS" />
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.DISABLE_KEYGUARD" />
     <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
@@ -69,6 +70,26 @@
             android:process="@string/black_box_service_name" />
 
         
+        <!--
+          The :black server process owns every guest's package/process
+          registry and serves synchronous binder calls from guest and
+          isolated child processes. Without a foreground component the
+          system classifies it cached-empty and freezes it while a guest
+          is foreground; sync transactions then fail with
+          DeadObjectException and child-process binds collapse. A
+          special-use foreground service keeps the registry process
+          schedulable for exactly as long as the container runs.
+        -->
+        <service
+            android:name="top.niunaijun.blackbox.core.system.DaemonService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:process="@string/black_box_service_name">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Virtual container registry process serving guest applications" />
+        </service>
+
         <provider
             android:name=".fake.provider.FileProvider"
             android:authorities="${applicationId}.blackbox.FileProvider"

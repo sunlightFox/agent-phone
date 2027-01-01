@@ -251,36 +251,64 @@ public class BPackageManager extends BlackManager<IBPackageManagerService> {
     }
 
     public ApplicationInfo getApplicationInfo(String packageName, int flags, int userId) {
-        try {
-            IBPackageManagerService service = getServiceWithFallback();
-            if (service == null) {
-                Log.w(TAG, "PackageManager service is null for getApplicationInfo");
+        // Bounded retry: a sync transaction to a just-frozen :black
+        // process fails with DeadObjectException even though the
+        // process is alive; the failed transaction (or the provider
+        // rebind in getService) wakes it, so one retry after a short
+        // pause usually succeeds. Returning null here instead poisons
+        // guest bindApplication and crashes child-process launchers
+        // that dereference ApplicationInfo.sourceDir.
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                IBPackageManagerService service = getServiceWithFallback();
+                if (service == null) {
+                    Log.w(TAG, "PackageManager service is null for getApplicationInfo");
+                } else {
+                    return service.getApplicationInfo(packageName, flags, userId);
+                }
+            } catch (RemoteException e) {
+                Log.e(TAG, "RemoteException in getApplicationInfo for " + packageName
+                        + " attempt=" + attempt, e);
+                clearServiceCache();
+            } catch (Exception e) {
+                Log.e(TAG, "Exception in getApplicationInfo for " + packageName, e);
                 return null;
             }
-            return service.getApplicationInfo(packageName, flags, userId);
-        } catch (RemoteException e) {
-            Log.e(TAG, "RemoteException in getApplicationInfo for " + packageName, e);
-            return null;
-        } catch (Exception e) {
-            Log.e(TAG, "Exception in getApplicationInfo for " + packageName, e);
-            return null;
+            if (!sleepBeforeRetry(attempt)) break;
         }
+        return null;
     }
 
     public PackageInfo getPackageInfo(String packageName, int flags, int userId) {
-        try {
-            IBPackageManagerService service = getServiceWithFallback();
-            if (service == null) {
-                Log.w(TAG, "PackageManager service is null for getPackageInfo");
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                IBPackageManagerService service = getServiceWithFallback();
+                if (service == null) {
+                    Log.w(TAG, "PackageManager service is null for getPackageInfo");
+                } else {
+                    return service.getPackageInfo(packageName, flags, userId);
+                }
+            } catch (RemoteException e) {
+                Log.e(TAG, "RemoteException in getPackageInfo for " + packageName
+                        + " attempt=" + attempt, e);
+                clearServiceCache();
+            } catch (Exception e) {
+                Log.e(TAG, "Exception in getPackageInfo for " + packageName, e);
                 return null;
             }
-            return service.getPackageInfo(packageName, flags, userId);
-        } catch (RemoteException e) {
-            Log.e(TAG, "RemoteException in getPackageInfo for " + packageName, e);
-            return null;
-        } catch (Exception e) {
-            Log.e(TAG, "Exception in getPackageInfo for " + packageName, e);
-            return null;
+            if (!sleepBeforeRetry(attempt)) break;
+        }
+        return null;
+    }
+
+    private boolean sleepBeforeRetry(int attempt) {
+        if (attempt >= 2) return false;
+        try {
+            Thread.sleep(300L * (attempt + 1));
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 

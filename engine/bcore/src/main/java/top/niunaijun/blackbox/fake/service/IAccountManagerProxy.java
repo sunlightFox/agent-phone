@@ -46,7 +46,16 @@ public class IAccountManagerProxy extends BinderInvocationStub {
 
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-        Slog.d(TAG, "call " + method.getName());
+        String arg0 = "";
+        if (args != null) {
+            for (Object a : args) {
+                if (a instanceof String) { arg0 = " arg=" + a; break; }
+                if (a instanceof android.accounts.Account) {
+                    arg0 = " arg=" + ((android.accounts.Account) a).type; break;
+                }
+            }
+        }
+        Slog.d(TAG, "call " + method.getName() + arg0);
         try {
             return super.invoke(proxy, method, args);
         } catch (Throwable e) {

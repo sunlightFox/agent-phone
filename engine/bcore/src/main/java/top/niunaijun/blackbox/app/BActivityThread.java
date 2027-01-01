@@ -672,7 +672,7 @@ public class BActivityThread extends IBActivityThread.Stub {
         try {
             
             PackageInfo packageInfo = BlackBoxCore.getBPackageManager().getPackageInfo(packageName, PackageManager.GET_PROVIDERS, getUserId());
-            ApplicationInfo applicationInfo = packageInfo.applicationInfo;
+            ApplicationInfo applicationInfo = packageInfo == null ? null : packageInfo.applicationInfo;
             
             
             
@@ -700,6 +700,14 @@ public class BActivityThread extends IBActivityThread.Stub {
         final long probeBindStart = ColdStartProbe.now();
         ColdStartProbe.mark(packageName, "bind_start", "process=" + processName);
         PackageInfo packageInfo = BlackBoxCore.getBPackageManager().getPackageInfo(packageName, PackageManager.GET_PROVIDERS, BActivityThread.getUserId());
+        if (packageInfo == null || packageInfo.applicationInfo == null) {
+            // Registry unreachable (e.g. :black frozen/dead mid-bind).
+            // Fail the bind cleanly so the caller sees a failed service
+            // connection instead of a half-bound guest whose null
+            // ApplicationInfo crashes the launcher thread.
+            throw new IllegalStateException(
+                    "Package info unavailable for guest bind: " + packageName);
+        }
         ApplicationInfo applicationInfo = packageInfo.applicationInfo;
         if (packageInfo.providers == null) {
             packageInfo.providers = new ProviderInfo[]{};

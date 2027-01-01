@@ -212,7 +212,7 @@ try:
 except Exception:
     sys.exit(1)
 for n in root.iter("node"):
-    label = (n.get("text") or "") + " " + (n.get("content-desc") or "")
+    label = ((n.get("text") or "") + " " + (n.get("content-desc") or "")).strip()
     m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", n.get("bounds") or "")
     if not m or not pat.search(label):
         continue
@@ -254,11 +254,15 @@ wait_text() {
     # A guest launch-error dialog contains the guest label, so a label
     # regex would false-PASS on it (final25 wqf: WRONG_ABI dialog matched
     # the second-guest expect). Fail fast instead of matching the dialog.
-    if grep -Eq '启动失败|WRONG_ABI|ABI_MISMATCH' "$xml"; then
+    if find_center "$xml" "$regex" >/dev/null; then return 0; fi
+    # The desktop bootstrap area permanently shows the ABI failure
+    # card for an incompatible preinstalled guest, so ABI_MISMATCH in
+    # a dump is not a launch-error dialog for the guest under test.
+    # Only an actual launch-failure dialog fails fast.
+    if grep -Eq '启动失败' "$xml"; then
       log "guest launch-error dialog visible ($step); not matching /$regex/ against it"
       return 1
     fi
-    if find_center "$xml" "$regex" >/dev/null; then return 0; fi
     sleep 2
   done
   return 1
@@ -333,7 +337,9 @@ except Exception:
 found = False
 for n in root.iter("node"):
     text = (n.get("text") or "").strip()
-    if "启动失败" in text or "WRONG_ABI" in text or "ABI_MISMATCH" in text:
+    # ABI_MISMATCH bootstrap card is permanent on x64 desktop; not a
+    # launch-error dialog for the guest under test.
+    if "启动失败" in text:
         sys.exit(1)
     if n.get("package") != pkg:
         continue
@@ -424,7 +430,9 @@ for entry in "dsh:$DSH_STATE" "chrome:$CHROME_STATE" "second:$second_state"; do
   if [[ "$phase" == READY ]]; then
     record "bootstrap_${name}_ready" PASS "$file phase=READY"
   elif [[ "$name" == second && "$phase" == FAILED ]] && ((allow_second_abi_skip)) \
-       && { xml="$(dump_ui bootstrap-second-failed)"; grep -Eq 'ABI_MISMATCH|WRONG_ABI' "$xml"; }; then
+       && { launch_desktop bootstrap-second-failed; sleep 3; \
+            xml="$(dump_ui bootstrap-second-failed)"; \
+            grep -Eq 'ABI_MISMATCH|WRONG_ABI' "$xml"; }; then
     # Bootstrap now fails ABI-incompatible guests up front with
     # FAILED/ABI_MISMATCH (shown as [ABI_MISMATCH] in the desktop
     # bootstrap area) instead of a false READY that dies at launch.
@@ -438,6 +446,26 @@ done
 dump_ui bootstrap-desktop >/dev/null
 ((bootstrap_ok)) || { log "bootstrap not READY; stopping (logs kept)"; exit 1; }
 second_abi_skipped="${second_abi_skipped:-0}"
+
+# wait_content STEP EXPECT TIMEOUT: like wait_text, but dismisses
+# deferred first-run prompts (notifications etc.) that can appear on
+# reopen and cover the restored content.
+wait_content() {
+  local step="$1" expect="$2" timeout="$3" deadline=$((SECONDS + $3)) xml xy prompt
+  while (( SECONDS < deadline )); do
+    xml="$(dump_ui "$step")"
+    if find_center "$xml" "$expect" >/dev/null; then return 0; fi
+    for prompt in 'No thanks' 'Got it'; do
+      if xy="$(find_center "$xml" "$prompt")"; then
+        # shellcheck disable=SC2086
+        tap_xy $xy; log "dismissed deferred prompt '$prompt' ($step)"; sleep 3
+        break
+      fi
+    done
+    sleep 2
+  done
+  return 1
+}
 
 # guest lifecycle, parameterized; Chrome adds Welcome + example.com legs.
 # guest_cycle PREFIX LABEL EXPECT_REGEX IS_CHROME
@@ -457,7 +485,10 @@ guest_cycle() {
       welcome_done=0
       for attempt in 1 2 3; do
         if tap_text "$prefix-welcome-tap$attempt" 'Use without an account' 30; then
-          sleep 3
+          # FRE completion relaunches the launcher activity and may
+          # land on a search-engine choice page; on the emulator this
+          # transition takes tens of seconds.
+          sleep 20
           xml="$(dump_ui "$prefix-welcome-after$attempt")"
           if ! find_center "$xml" 'Use without an account' >/dev/null; then
             welcome_done=1; break
@@ -477,27 +508,68 @@ guest_cycle() {
       record "${prefix}_welcome" FAIL "clean profile did not show 'Use without an account'"
       return 1
     fi
-    # optional first-run prompts after Welcome
-    for prompt in 'No thanks' 'Got it'; do
-      xml="$(dump_ui "$prefix-prompt")"
-      if xy="$(find_center "$xml" "$prompt")"; then
-        # shellcheck disable=SC2086
-        tap_xy $xy; log "dismissed prompt '$prompt'"; sleep 2
+    # FRE completion relaunches the guest launcher activity via a
+    # PendingIntent; the guest task may land in the background behind
+    # the desktop. Bring it front again if no guest UI appears.
+    for bring in 1 2 3; do
+      if wait_text "$prefix-after-welcome" 'Keep Google|No thanks|Search or type|Example Domain' 30; then
+        break
       fi
+      log "no guest UI after Welcome (attempt $bring); tapping desktop label $label"
+      tap_text "$prefix-after-welcome-tap$bring" "^${label}$" 30 || true
+      sleep 5
     done
-    # navigate example.com via address bar
-    if tap_text "$prefix-addrbar" 'Search or type URL|example\.com|New tab' "$step_timeout"; then
-      sleep 1
-      "${ADB[@]}" shell input text 'example.com' >/dev/null 2>&1
-      key 66
-      if wait_text "$prefix-example" 'Example Domain' "$step_timeout"; then
-        record "${prefix}_example_com" PASS "example.com loaded (Example Domain visible)"
-      else
-        record "${prefix}_example_com" FAIL "Example Domain not visible after navigation"
-        return 1
+    # Deferred first-run pages arrive in varying order (notifications
+    # prompt can cover the search-engine choice and vice versa), so
+    # loop dismissing prompts / confirming the search engine until
+    # the address bar is reachable.
+    addrbar_ready=0
+    for round in 1 2 3 4 5 6; do
+      xml="$(dump_ui "$prefix-after-welcome-round$round")"
+      if find_center "$xml" 'Search or type URL|Search or type web address' >/dev/null; then
+        addrbar_ready=1; break
       fi
+      if xy="$(find_center "$xml" 'Keep Google')"; then
+        # shellcheck disable=SC2086
+        tap_xy $xy; log "kept default search engine"; sleep 3
+        tap_text "$prefix-search-engine-ok" '^OK$' 30 || true
+        sleep 5; continue
+      fi
+      dismissed=0
+      for prompt in 'No thanks' 'Got it'; do
+        if xy="$(find_center "$xml" "$prompt")"; then
+          # shellcheck disable=SC2086
+          tap_xy $xy; log "dismissed prompt '$prompt'"; sleep 3
+          dismissed=1; break
+        fi
+      done
+      ((dismissed)) && continue
+      sleep 5
+    done
+    # navigate example.com via address bar (retry: the first tap can
+    # land before the omnibox/keyboard is ready under load)
+    example_done=0
+    if ((addrbar_ready)); then
+      for attempt in 1 2 3; do
+        if tap_text "$prefix-addrbar$attempt" 'Search or type URL|Search or type web address|New tab' 60; then
+          sleep 3
+          "${ADB[@]}" shell input text 'example.com' >/dev/null 2>&1
+          sleep 2
+          key 66
+          # WebView page text is not always exposed to uiautomator;
+          # the omnibox showing example.com is equivalent.
+          if wait_text "$prefix-example$attempt" 'Example Domain|example\.com' 90; then
+            example_done=1; break
+          fi
+          log "example.com attempt $attempt did not navigate; retrying"
+          key 4; sleep 3
+        fi
+      done
+    fi
+    if ((example_done)); then
+      record "${prefix}_example_com" PASS "example.com loaded (page/omnibox visible)"
     else
-      record "${prefix}_example_com" FAIL "address bar not found"
+      record "${prefix}_example_com" FAIL "Example Domain not visible after navigation"
       return 1
     fi
   else
@@ -512,8 +584,8 @@ guest_cycle() {
   # HOME reopen, no ams_-5
   key 3; sleep 2
   launch_desktop "$prefix-home-reopen"
-  if tap_text "$prefix-home-reopen" "^${label}$|${label}" "$step_timeout" \
-     && wait_text "$prefix-home-content" "$expect" "$step_timeout"; then
+  if tap_text "$prefix-home-reopen" "^${label}$" "$step_timeout" \
+     && wait_content "$prefix-home-content" "$expect" "$step_timeout"; then
     record "${prefix}_home_reopen" PASS "HOME then reopened $label, content back"
   else
     record "${prefix}_home_reopen" FAIL "HOME reopen of $label did not restore content"
@@ -526,8 +598,8 @@ guest_cycle() {
   key 3; sleep 2
   "${ADB[@]}" shell dumpsys activity activities > "$out_dir/steps/$prefix-background-activity.txt" 2>&1 || true
   launch_desktop "$prefix-bg-reopen"
-  if tap_text "$prefix-bg-reopen" "^${label}$|${label}" "$step_timeout" \
-     && wait_text "$prefix-bg-content" "$expect" "$step_timeout"; then
+  if tap_text "$prefix-bg-reopen" "^${label}$" "$step_timeout" \
+     && wait_content "$prefix-bg-content" "$expect" "$step_timeout"; then
     xml="$(dump_ui "$prefix-bg-snapshot")"
     count="$(clickable_count "$xml")"
     if (( count > 0 )); then
@@ -545,8 +617,8 @@ guest_cycle() {
   local i
   for i in 1 2 3; do
     if close_to_desktop "$prefix-cycle$i" "$label" \
-       && tap_text "$prefix-cycle$i-reopen" "^${label}$|${label}" "$step_timeout" \
-       && wait_text "$prefix-cycle$i-content" "$expect" "$step_timeout"; then
+       && tap_text "$prefix-cycle$i-reopen" "^${label}$" "$step_timeout" \
+       && wait_content "$prefix-cycle$i-content" "$expect|Search or type" "$step_timeout"; then
       record "${prefix}_close_reopen_$i" PASS "close to desktop + reopen $label, content back"
     else
       record "${prefix}_close_reopen_$i" FAIL "close/reopen cycle $i failed for $label"

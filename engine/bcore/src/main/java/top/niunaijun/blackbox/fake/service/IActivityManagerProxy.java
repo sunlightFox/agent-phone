@@ -451,6 +451,38 @@ public class IActivityManagerProxy extends ClassInvocationStub {
                                     + " component=" + intent.getComponent()
                                     + " resolvedInGuest=" + resolvedInGuest
                                     + " process=" + BActivityThread.getAppProcessName());
+                    if (targetSystemPackage && connection != null
+                            && intent.getComponent() != null) {
+                        // A platform broker that is not installed in the
+                        // guest space can never connect. Answering plain
+                        // "not bound" leaves broker clients that already
+                        // saw the package present waiting on a connection
+                        // callback that never arrives (first-run flows
+                        // hang). Deliver the platform's standard
+                        // null-binding callback instead so the client
+                        // takes its service-unavailable degradation path,
+                        // and report bound so the dispatcher stays alive
+                        // to receive it.
+                        try {
+                            // Real IServiceConnection.connected gained a
+                            // "dead" flag on newer platform versions; call
+                            // whichever shape the runtime exposes.
+                            try {
+                                connection.getClass().getMethod("connected",
+                                                ComponentName.class, IBinder.class, boolean.class)
+                                        .invoke(connection, intent.getComponent(), null, false);
+                            } catch (NoSuchMethodException e) {
+                                connection.connected(intent.getComponent(), null);
+                            }
+                            top.niunaijun.blackbox.EngineDiag.log("compat",
+                                    "stage=bind_absorbed_null_binding target=" + targetPkg
+                                            + " component=" + intent.getComponent());
+                            return 1;
+                        } catch (Throwable t) {
+                            Slog.w(TAG, "null-binding callback failed target="
+                                    + targetPkg + ": " + t);
+                        }
+                    }
                     return BindServicePolicy.ABSORBED_RESULT;
                 case PROXY_STUB:
                     if (connection != null) {
@@ -959,7 +991,20 @@ public class IActivityManagerProxy extends ClassInvocationStub {
 
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            return 0;
+            // PendingIntent.send() from a guest must actually dispatch:
+            // the intent inside was already shadow-rewritten at
+            // getIntentSender time (activity senders route through
+            // ProxyPendingActivity back into the guest space), so
+            // forwarding to the real AMS is the closed loop. Swallowing
+            // the send silently breaks every guest flow that completes
+            // via a pending intent (first-run relaunch, notification
+            // actions, alarm/activity callbacks) while reporting
+            // success to the caller.
+            Object result = method.invoke(who, args);
+            top.niunaijun.blackbox.EngineDiag.log("compat",
+                    "stage=send_intent_sender result=" + result
+                            + " process=" + BActivityThread.getAppProcessName());
+            return result;
         }
     }
 

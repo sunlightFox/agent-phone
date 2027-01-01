@@ -149,6 +149,18 @@ class DshWebActivity : Activity() {
     }
 
     private inner class LocalPageClient : WebViewClient() {
+        // Older WebView providers (e.g. Chromium 113) lack AbortSignal.any
+        // and friends that the dsh web frontend calls; without them the
+        // workspace list never loads. Inject small standard polyfills as
+        // early as the client callbacks allow and again on finish.
+        override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+            view.evaluateJavascript(WEB_POLYFILLS, null)
+        }
+
+        override fun onPageFinished(view: WebView, url: String) {
+            view.evaluateJavascript(WEB_POLYFILLS, null)
+        }
+
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
             blockNavigation(request.url)
 
@@ -223,6 +235,35 @@ class DshWebActivity : Activity() {
         super.onDestroy()
     }
 }
+
+private const val WEB_POLYFILLS = """
+(function(){
+  try{
+    if(typeof AbortSignal!=='undefined' && typeof AbortSignal.any!=='function'){
+      AbortSignal.any=function(signals){
+        var c=new AbortController();
+        function onAbort(){try{c.abort(this.reason);}catch(e){c.abort();}}
+        for(var i=0;i<signals.length;i++){
+          var s=signals[i];
+          if(s.aborted){try{c.abort(s.reason);}catch(e){c.abort();}break;}
+          s.addEventListener('abort',onAbort,{once:true});
+        }
+        return c.signal;
+      };
+    }
+    if(typeof Promise!=='undefined' && typeof Promise.withResolvers!=='function'){
+      Promise.withResolvers=function(){
+        var resolve,reject;
+        var promise=new Promise(function(res,rej){resolve=res;reject=rej;});
+        return {promise:promise,resolve:resolve,reject:reject};
+      };
+    }
+    if(typeof URL!=='undefined' && typeof URL.canParse!=='function'){
+      URL.canParse=function(u,b){try{new URL(u,b);return true;}catch(e){return false;}};
+    }
+  }catch(e){}
+})();
+"""
 
 private fun isLoopback(url: String): Boolean {
     val parsed = runCatching { URI(url) }.getOrNull() ?: return false
